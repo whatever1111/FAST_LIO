@@ -32,17 +32,19 @@ public:
         ingress_(std::move(ingress))
   {
     using fast_lio_interfaces::isLidarCustodyQos;
+    using fast_lio_interfaces::isLidarCustodyReaderQos;
     using fast_lio_interfaces::kLidarAckDepth;
     using fast_lio_interfaces::kLidarDataDepth;
     using fast_lio_interfaces::lidarCustodyQos;
+    using fast_lio_interfaces::lidarCustodyReaderQos;
     static_assert(kLidarDataDepth == kLidarCustodyDepth);
     ack_ = node_.create_publisher<Ack>(endpoint_ + "/ack", lidarCustodyQos(kLidarAckDepth));
     if (compatible) {
       input_ = node_.create_subscription<Window>(endpoint_ + "/window",
-                                                 lidarCustodyQos(kLidarDataDepth),
+                                                 lidarCustodyReaderQos(kLidarDataDepth),
                                                  [this](Window::UniquePtr msg) { receive(std::move(msg)); });
     }
-    if (!input_ || !isLidarCustodyQos(input_->get_actual_qos(), kLidarDataDepth) ||
+    if (!input_ || !isLidarCustodyReaderQos(input_->get_actual_qos(), kLidarDataDepth) ||
         !isLidarCustodyQos(ack_->get_actual_qos(), kLidarAckDepth)) {
       state_.fail("incompatible_fast_input_qos_or_type");
     }

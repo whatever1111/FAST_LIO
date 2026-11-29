@@ -380,6 +380,17 @@ TEST(StreamContract, DepthCoversTheBurstAndEverySampleOfTheRetention)
   EXPECT_EQ(withoutBound.retentionNs(), 7151000000LL);
 }
 
+TEST(StreamContract, ProgressHistoryCoversOneExitingProducerWithinTheServiceBound)
+{
+  auto t = terms(200.0, 1, 7151.0);
+  // One period slot, the record delivered late and the end record.
+  EXPECT_EQ(deriveStreamDepth("imu", t).progressUnreadOnExit(), 3U);
+  t.consumerServiceBoundMs = 2141.94;
+  EXPECT_EQ(deriveStreamDepth("imu", t).progressUnreadOnExit(), 6U);
+  t.consumerServiceBoundMs = 2000.0;
+  EXPECT_EQ(deriveStreamDepth("imu", t).progressUnreadOnExit(), 5U);
+}
+
 TEST(StreamContract, WholeSampleCountsGainNothingFromRounding)
 {
   EXPECT_EQ(deriveStreamDepth("gnss", terms(10.0, 1, 100.0)).depth, 2U);
@@ -415,5 +426,15 @@ TEST(StreamContract, InvalidTermsRefuse)
   t.consumerServiceBoundMs = -5.0;
   EXPECT_THROW(deriveStreamDepth("imu", t), std::invalid_argument);
   EXPECT_THROW(deriveStreamDepth("imu", terms(1e12, 1, 1e12)), std::invalid_argument);
+  // A rate this low keeps the data depth small, but the service bound still sizes the progress history.
+  t = terms(1e-9, 1, 0.0);
+  t.consumerServiceBoundMs = 1e13;
+  try {
+    deriveStreamDepth("imu", t);
+    FAIL() << "a progress history beyond the middleware's limit was sized";
+  } catch (const std::invalid_argument & error) {
+    EXPECT_NE(std::string(error.what()).find(fast_lio_interfaces::kConsumerServiceBoundKey), std::string::npos)
+      << error.what();
+  }
 }
 }  // namespace

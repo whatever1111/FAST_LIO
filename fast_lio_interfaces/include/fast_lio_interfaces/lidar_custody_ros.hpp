@@ -18,6 +18,10 @@ inline rclcpp::QoS lidarCustodyQos(std::size_t depth)
 {
   return completeSequenceQos(depth);
 }
+inline rclcpp::QoS lidarCustodyReaderQos(std::size_t depth)
+{
+  return completeSequenceReaderQos(depth);
+}
 
 inline bool isLidarCustodyQos(const rclcpp::QoS & qos, std::size_t depth)
 {
@@ -25,6 +29,10 @@ inline bool isLidarCustodyQos(const rclcpp::QoS & qos, std::size_t depth)
   return profile.history == RMW_QOS_POLICY_HISTORY_KEEP_LAST && profile.depth == depth &&
          profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE &&
          profile.durability == RMW_QOS_POLICY_DURABILITY_VOLATILE;
+}
+inline bool isLidarCustodyReaderQos(const rclcpp::QoS & qos, std::size_t depth)
+{
+  return isLidarCustodyQos(qos, depth + kReaderHistoryMargin);
 }
 
 inline std::array<std::uint8_t, 16> newLidarInstance()

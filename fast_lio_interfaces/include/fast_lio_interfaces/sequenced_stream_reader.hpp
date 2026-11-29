@@ -207,7 +207,7 @@ public:
       detail::withQosEvents(logger_, progressTopic(topic_), snapshot, [&](const rclcpp::SubscriptionOptions & o) {
         return node.template create_subscription<msg::StreamProgress>(
           progressTopic(topic_),
-          snapshotQos(),
+          snapshotReaderQos(depth.progressUnreadOnExit()),
           [this](msg::StreamProgress::ConstSharedPtr progress) { onProgress(*progress); },
           o);
       });
@@ -466,7 +466,7 @@ public:
                             [&](const rclcpp::SubscriptionOptions & o) {
                               return node.template create_subscription<Envelope>(
                                 reader_.envelopeTopic(),
-                                completeSequenceQos(depth.depth),
+                                completeSequenceReaderQos(depth.depth),
                                 [this](std::unique_ptr<Envelope> envelope, const rclcpp::MessageInfo & info) {
                                   if (reader_.admit(envelope->sequence))
                                     callback_(std::move(envelope), info);

@@ -155,11 +155,12 @@ constexpr std::size_t kLivoxInputDepth = 20;
 // The legacy shm allpoint input: a few buffered ~8 MB clouds, as the lidar adapter's ingress.
 constexpr std::size_t kAllpointInputDepth = 5;
 
-// Every endpoint names its QoS class (fast_lio_interfaces/stream_qos.hpp).
+// Every endpoint names its QoS class (fast_lio_interfaces/stream_qos.hpp); a reader takes its reader form.
 using fast_lio_interfaces::completeSequenceQos;
-using fast_lio_interfaces::controlQos;
+using fast_lio_interfaces::completeSequenceReaderQos;
+using fast_lio_interfaces::controlReaderQos;
 using fast_lio_interfaces::latestValueQos;
-using fast_lio_interfaces::snapshotQos;
+using fast_lio_interfaces::snapshotReaderQos;
 }  // namespace
 
 struct FileCloser
@@ -3923,7 +3924,7 @@ public:
     }
     if (offline_step_en_) {
       subOfflineStep_ = this->create_subscription<std_msgs::msg::Empty>(
-        "/lio/offline_step", controlQos(kOfflineStepDepth), [this](std_msgs::msg::Empty::UniquePtr) {
+        "/lio/offline_step", controlReaderQos(kOfflineStepDepth), [this](std_msgs::msg::Empty::UniquePtr) {
           size_t queued = 0;
           {
             std::lock_guard<std::mutex> lk(mtx_buffer);
@@ -4381,13 +4382,13 @@ private:
     } else if (p_pre->lidar_type == AVIA) {
       sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(
         startup.lid_topic,
-        completeSequenceQos(kLivoxInputDepth),
+        completeSequenceReaderQos(kLivoxInputDepth),
         [this](livox_ros_driver2::msg::CustomMsg::UniquePtr msg) { livox_pcl_cbk(std::move(msg), lidar_input_lead_); });
     } else if (p_pre->lidar_type == ALLPOINT) {
       // /pre/all_point is published RELIABLE with fixed 8MB messages; a small
       // reliable KeepLast queue matches the bag publisher and bounds memory
       // (a few buffered scans) while avoiding silent drops of whole scans.
-      const auto shm_qos = completeSequenceQos(kAllpointInputDepth);
+      const auto shm_qos = completeSequenceReaderQos(kAllpointInputDepth);
       sub_pcl_shm_ = this->create_subscription<shm_msgs::msg::PointCloud8mAndPose>(
         startup.lid_topic, shm_qos, [this](shm_msgs::msg::PointCloud8mAndPose::UniquePtr msg) {
           shm_allpoint_cbk(std::move(msg), lidar_input_lead_);
@@ -4407,7 +4408,7 @@ private:
       // node is co-composed with the adapter. FLIO_LIDAR_QDEPTH keeps the best-effort deep-queue
       // diagnostic override.
       rclcpp::QoS pc_qos = qdepth > 0 ? rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qdepth))).best_effort()
-                                      : completeSequenceQos(contractDepth("lidar").depth);
+                                      : completeSequenceReaderQos(contractDepth("lidar").depth);
       sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
         startup.lid_topic, pc_qos, [this](sensor_msgs::msg::PointCloud2::UniquePtr msg) {
           standard_pcl_cbk(std::move(msg), lidar_input_lead_, admissionObserver());
@@ -4519,7 +4520,7 @@ private:
     // Mapping pause/resume: latched (transient_local) subscription so we
     // pick up the most recent state even if PGO published before we
     // started.  The PGO node is the sole publisher; we only read.
-    auto mapping_qos = snapshotQos();
+    auto mapping_qos = snapshotReaderQos();
     // transient_local durability is incompatible with intra-process comms, which
     // this node enables for the point-cloud zero-copy path. This latched gate is a
     // tiny, low-rate Bool from the (separate-process) PGO node, so force it onto the
@@ -4549,7 +4550,7 @@ private:
       align_sub_opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
       prior_map_align_sub_ = this->create_subscription<geometry_msgs::msg::TransformStamped>(
         "/relocalization/result",
-        snapshotQos(),
+        snapshotReaderQos(),
         [this](geometry_msgs::msg::TransformStamped::SharedPtr msg) {
           const auto & q = msg->transform.rotation;
           const auto & t = msg->transform.translation;

@@ -23,11 +23,6 @@
 
 namespace fast_lio_interfaces
 {
-// The producer re-announces its progress at the stage-health heartbeat cadence (LIO-SLAM
-// stage_telemetry.hpp, periodSec 1 s). It bounds how long an unreceived tail stays unnoticed
-// beyond the stream's lateness bound.
-inline constexpr std::chrono::seconds kStreamProgressPeriod{1};
-
 // Binds every sample to its stream position before the first publish and announces the
 // cumulative progress as a snapshot. publish() never waits for a reader: the KeepLast history
 // drops its oldest unacknowledged sample instead, and a call that throws is counted and

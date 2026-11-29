@@ -19,6 +19,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time')
     config_path = LaunchConfiguration('config_path')
     config_file = LaunchConfiguration('config_file')
+    interfaces_file = LaunchConfiguration('interfaces_file')
     rviz_use = LaunchConfiguration('rviz')
     rviz_cfg = LaunchConfiguration('rviz_cfg')
 
@@ -34,6 +35,13 @@ def generate_launch_description():
         'config_file', default_value='mid360.yaml',
         description='Config file'
     )
+    # The front end reads its IMU, wheel and point streams as the sequenced envelopes the input
+    # adapters write, and sizes each from the profile's source contract (stream_contract.*). It
+    # refuses to start without the contract of a stream it reads, so the argument has no default.
+    declare_interfaces_file_cmd = DeclareLaunchArgument(
+        'interfaces_file',
+        description='The profile interfaces.yaml holding the stream source contracts'
+    )
     declare_rviz_cmd = DeclareLaunchArgument(
         'rviz', default_value='true',
         description='Use RViz to monitor results'
@@ -47,6 +55,7 @@ def generate_launch_description():
         package='fast_lio',
         executable='fastlio_mapping',
         parameters=[PathJoinSubstitution([config_path, config_file]),
+                    interfaces_file,
                     {'use_sim_time': use_sim_time}],
         output='screen'
     )
@@ -61,6 +70,7 @@ def generate_launch_description():
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_config_path_cmd)
     ld.add_action(decalre_config_file_cmd)
+    ld.add_action(declare_interfaces_file_cmd)
     ld.add_action(declare_rviz_cmd)
     ld.add_action(declare_rviz_config_path_cmd)
 

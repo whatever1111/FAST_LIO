@@ -112,10 +112,15 @@ Connect to your PC to Livox LiDAR by following  [Livox-ros-driver2 installation]
 ```bash
 cd <ros2_ws>
 . install/setup.bash # use setup.zsh if use zsh
-ros2 launch fast_lio mapping.launch.py config_file:=avia.yaml
+ros2 launch fast_lio mapping.launch.py config_file:=avia.yaml interfaces_file:=<profile>/interfaces.yaml
 ```
 
 Change `config_file` parameter to other yaml file under config directory as you need.
+
+In this fork the front end reads its IMU, wheel and point streams as the sequenced envelopes
+(`<topic>/sequenced`) that LIO-SLAM's input adapters write, not the raw driver topics, and sizes each
+from the profile's source contract. `interfaces_file` (required) is that profile's `interfaces.yaml`;
+the front end refuses to start without the contract of a stream it reads.
 
 Launch livox ros driver. Use MID360 as an example.
 
@@ -162,7 +167,7 @@ Files: Can be downloaded from [google drive](https://drive.google.com/drive/fold
 
 Run:
 ```bash
-ros2 launch fast_lio mapping.launch.py config_path:=<path_to_your_config_file>
+ros2 launch fast_lio mapping.launch.py config_path:=<path_to_your_config_file> interfaces_file:=<profile>/interfaces.yaml
 ros2 bag play <your_bag_dir>
 
 ```

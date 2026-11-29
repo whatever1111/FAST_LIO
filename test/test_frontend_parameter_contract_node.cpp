@@ -1635,8 +1635,8 @@ TEST(FrontendParameterContract, WheelVarianceTopic)
   setOverride(c, rclcpp::Parameter("wheel_lever_sigma", 0.04));
   std::string record;
   checkCase(c, &record);
-  EXPECT_NE(record.find("\nlog INFO laser_mapping \"Wheel speed variances subscribed: topic=/wheel_odom/twist_cov "
-                        "depth=250, paired with /wheel_odom/twist by stamp"),
+  EXPECT_NE(record.find("\nlog INFO laser_mapping \"Wheel speed variances subscribed: "
+                        "topic=/wheel_odom/twist_cov/sequenced depth=250, paired with /wheel_odom/twist by stamp"),
             std::string::npos)
     << record;
   EXPECT_EQ(effectiveValue(record, "wheel_odom_en"), "1");

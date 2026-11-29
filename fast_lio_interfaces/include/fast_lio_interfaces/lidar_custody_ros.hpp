@@ -4,8 +4,10 @@
 
 #include <array>
 #include <cstdint>
-#include <random>
 #include <string>
+
+#include "fast_lio_interfaces/sequence_ledger.hpp"
+#include "fast_lio_interfaces/stream_qos.hpp"
 
 namespace fast_lio_interfaces
 {
@@ -14,7 +16,7 @@ inline constexpr std::size_t kLidarAckDepth = 1;
 
 inline rclcpp::QoS lidarCustodyQos(std::size_t depth)
 {
-  return rclcpp::QoS(rclcpp::KeepLast(depth)).reliable().durability_volatile();
+  return completeSequenceQos(depth);
 }
 
 inline bool isLidarCustodyQos(const rclcpp::QoS & qos, std::size_t depth)
@@ -27,25 +29,11 @@ inline bool isLidarCustodyQos(const rclcpp::QoS & qos, std::size_t depth)
 
 inline std::array<std::uint8_t, 16> newLidarInstance()
 {
-  std::random_device random;
-  std::array<std::uint8_t, 16> id;
-  for (auto & byte : id)
-    byte = static_cast<std::uint8_t>(random());
-  // Reserve the all-zero sentinel, including on implementations with UUID bits.
-  id[6] = static_cast<std::uint8_t>((id[6] & 0x0fU) | 0x40U);
-  id[8] = static_cast<std::uint8_t>((id[8] & 0x3fU) | 0x80U);
-  return id;
+  return newSourceInstance();
 }
 
 inline std::string lidarInstanceText(const std::array<std::uint8_t, 16> & id)
 {
-  constexpr char kHex[] = "0123456789abcdef";
-  std::string value;
-  value.reserve(id.size() * 2);
-  for (const auto byte : id) {
-    value.push_back(kHex[byte >> 4U]);
-    value.push_back(kHex[byte & 0x0fU]);
-  }
-  return value;
+  return sourceInstanceText(id);
 }
 }  // namespace fast_lio_interfaces

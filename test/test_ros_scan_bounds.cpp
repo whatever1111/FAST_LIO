@@ -24,6 +24,7 @@
 #include "imu_process_outcome.hpp"
 #include "laser_mapping_test_hooks.hpp"
 #include "preprocess.h"
+#include "stream_test_support.hpp"
 
 #ifdef FASTLIO_PCD_WRITER_TEST
 extern std::atomic<bool> pcd_writer_running;
@@ -35,6 +36,14 @@ namespace
 {
 // The class name RCLCPP_COMPONENTS_REGISTER_NODE(LaserMappingNode) registers.
 constexpr const char * kLaserMappingFactory = "rclcpp_components::NodeFactoryTemplate<LaserMappingNode>";
+
+// The overrides with the node fixtures' input source contracts appended.
+std::vector<rclcpp::Parameter> withStreamContract(std::vector<rclcpp::Parameter> overrides)
+{
+  const auto contract = fast_lio_test::streamContractForTest();
+  overrides.insert(overrides.end(), contract.begin(), contract.end());
+  return overrides;
+}
 
 #ifdef FASTLIO_PCD_WRITER_TEST
 class PcdWriterLifecycle : public ::testing::Test
@@ -55,11 +64,11 @@ TEST_F(PcdWriterLifecycle, ComponentDestructionStopsAndJoinsWriter)
   class_loader::ClassLoader loader(FASTLIO_TEST_COMPONENT_PATH);
   auto factory = loader.createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
   rclcpp::NodeOptions options;
-  options.parameter_overrides(
+  options.parameter_overrides(withStreamContract(
     {rclcpp::Parameter("mapping.extrinsic_T", std::vector<double>{0.0, 0.0, 0.0}),
      rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}),
      rclcpp::Parameter("pcd_save.pcd_save_en", true),
-     rclcpp::Parameter("runtime_pos_log_enable", false)});
+     rclcpp::Parameter("runtime_pos_log_enable", false)}));
   {
     auto subject = factory->create_node_instance(options);
     EXPECT_TRUE(pcd_writer_running.load());
@@ -69,6 +78,9 @@ TEST_F(PcdWriterLifecycle, ComponentDestructionStopsAndJoinsWriter)
   EXPECT_FALSE(pcd_writer_thread.joinable());
 }
 #else
+// The fixture's IMU history: every sample it publishes before a spin stays queued.
+constexpr std::size_t kImuPublisherDepth = 1000;
+
 struct ScanEvidence
 {
   std::size_t count;
@@ -120,7 +132,7 @@ protected:
     factory = loader->createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
     rclcpp::NodeOptions options;
     options.use_intra_process_comms(true);
-    options.parameter_overrides(
+    options.parameter_overrides(withStreamContract(
       {rclcpp::Parameter("mapping.extrinsic_T", std::vector<double>{0.0, 0.0, 0.0}),
        rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}),
        rclcpp::Parameter("common.lid_topic", "/test_scan_bounds/points"),
@@ -138,13 +150,12 @@ protected:
 #endif
        rclcpp::Parameter("publish.scan_publish_en", false),
        rclcpp::Parameter("publish.path_en", false),
-       rclcpp::Parameter("runtime_pos_log_enable", false)});
+       rclcpp::Parameter("runtime_pos_log_enable", false)}));
     subject.emplace(factory->create_node_instance(options));
     rclcpp::NodeOptions observerOptions;
     observerOptions.use_intra_process_comms(true);
     observer = std::make_shared<rclcpp::Node>("scan_bounds_observer", observerOptions);
-    imu = observer->create_publisher<sensor_msgs::msg::Imu>("/test_scan_bounds/imu",
-                                                            rclcpp::QoS(rclcpp::KeepLast(1000)).reliable());
+    imu.emplace(*observer, "/test_scan_bounds/imu", kImuPublisherDepth);
     lidar = observer->create_publisher<sensor_msgs::msg::PointCloud2>("/test_scan_bounds/points",
                                                                       rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
     odom = observer->create_subscription<nav_msgs::msg::Odometry>(
@@ -324,7 +335,7 @@ protected:
   std::optional<rclcpp_components::NodeInstanceWrapper> subject;
   rclcpp::Node::SharedPtr observer;
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor;
-  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu;
+  std::optional<fast_lio_test::FixtureStream<fast_lio_interfaces::msg::ImuSample>> imu;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom;
   std::vector<ScanEvidence> prepared, modeled;

@@ -81,6 +81,7 @@
 #include "preprocess.h"
 #include "reanchor_gate.hpp"
 #include "reference_health_contract.hpp"
+#include "stream_test_support.hpp"
 
 namespace
 {
@@ -89,6 +90,9 @@ constexpr const char * kLaserMappingFactory = "rclcpp_components::NodeFactoryTem
 constexpr const char * kImuTopic = "/test_anchor_lifecycle/imu";
 constexpr const char * kLidarTopic = "/test_anchor_lifecycle/points";
 constexpr const char * kWheelTopic = "/test_anchor_lifecycle/twist";
+// The fixture's input histories: every sample it publishes before a spin stays queued.
+constexpr std::size_t kImuPublisherDepth = 1000;
+constexpr std::size_t kWheelPublisherDepth = 100;
 constexpr const char * kTypedTopic = "/lio_slam/frontend_observation";
 constexpr const char * kRelocalizationTopic = "/relocalization/result";
 constexpr double kFirstScan = 1.0;    // s, start of the first scan
@@ -448,6 +452,8 @@ Scenario baseParams(const std::string & name, bool trace)
         rclcpp::Parameter("zupt_anchor_trace_en", trace)}) {
     setParam(s, p);
   }
+  for (const auto & p : fast_lio_test::streamContractForTest())
+    setParam(s, p);
   return s;
 }
 
@@ -631,8 +637,7 @@ public:
     rclcpp::NodeOptions observer_options;
     observer_options.use_intra_process_comms(scenario_.external_pose_ack < 0);
     observer_ = std::make_shared<rclcpp::Node>("anchor_lifecycle_observer", observer_options);
-    imu_ =
-      observer_->create_publisher<sensor_msgs::msg::Imu>(kImuTopic, rclcpp::QoS(rclcpp::KeepLast(1000)).reliable());
+    imu_.emplace(*observer_, kImuTopic, kImuPublisherDepth);
     lidar_ = observer_->create_publisher<sensor_msgs::msg::PointCloud2>(kLidarTopic,
                                                                         rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
     odom_ = observer_->create_subscription<nav_msgs::msg::Odometry>(
@@ -640,8 +645,7 @@ public:
         odom_by_ms_[msKey(rclcpp::Time(msg->header.stamp).seconds())] = *msg;
         odom_ns_.push_back(rclcpp::Time(msg->header.stamp).nanoseconds());
       });
-    wheel_ = observer_->create_publisher<geometry_msgs::msg::TwistStamped>(
-      kWheelTopic, rclcpp::QoS(rclcpp::KeepLast(100)).reliable());
+    wheel_.emplace(*observer_, kWheelTopic, kWheelPublisherDepth);
     if (scenario_.typed) {
       typed_ = observer_->create_subscription<fast_lio_interfaces::msg::FrontendObservation>(
         kTypedTopic,
@@ -1530,9 +1534,9 @@ private:
   std::optional<rclcpp_components::NodeInstanceWrapper> subject_;
   rclcpp::Node::SharedPtr observer_;
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
-  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_;
+  std::optional<fast_lio_test::FixtureStream<fast_lio_interfaces::msg::ImuSample>> imu_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_;
-  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr wheel_;
+  std::optional<fast_lio_test::FixtureStream<fast_lio_interfaces::msg::TwistSample>> wheel_;
   rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr relocalization_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_;
   rclcpp::Subscription<fast_lio_interfaces::msg::FrontendObservation>::SharedPtr typed_;

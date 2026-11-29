@@ -9,9 +9,16 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ReferenceHealth.msg"
   "msg/LidarWindow.msg"
   "msg/LidarWindowAck.msg"
+  "msg/StreamSequence.msg"
+  "msg/StreamProgress.msg"
+  "msg/ImuSample.msg"
+  "msg/TwistSample.msg"
+  "msg/TwistCovarianceSample.msg"
   "srv/BindLidarCustody.srv"
   "srv/LidarCustodyStatus.srv"
   DEPENDENCIES geometry_msgs sensor_msgs)
+# Header-only ROS helpers shared with LIO-SLAM: LiDAR custody, complete-sequence streams and their
+# QoS classes. sequence_ledger.hpp and stream_contract.hpp are pure standard C++.
 add_library(lidar_custody_ros INTERFACE)
 target_include_directories(lidar_custody_ros INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

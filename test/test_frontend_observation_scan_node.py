@@ -19,15 +19,51 @@ from pathlib import Path
 
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from fast_lio_interfaces.msg import FrontendObservation
+from fast_lio_interfaces.msg import FrontendObservation, ImuSample
 from nav_msgs.msg import Odometry
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu, PointCloud2, PointField
 
+# The subject's input source contracts: one sample per period, as deep as the fixture's histories, no lateness. The
+# lidar input is a plain PointCloud2 stream with the complete-sequence QoS class.
+STREAM_CONTRACT = {
+    f"stream_contract.{stream}.{term}": value
+    for stream, burst in (("imu", "1000"), ("wheel_twist", "2000"), ("lidar", "5"))
+    for term, value in (("rate_max_hz", "1.0"), ("burst", burst), ("lateness_ms", "0.0"))
+}
+
 
 def stamp_ns(stamp):
     return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+class ImuStream:
+    """The IMU input as the adapter sends it: one producer instance, contiguous sequences, and a new clock epoch
+    whenever the stamp runs backwards."""
+
+    def __init__(self, node, topic, qos):
+        self.publisher = node.create_publisher(ImuSample, topic + "/sequenced", qos)
+        self.source = list(uuid.uuid4().bytes)
+        self.sequence = 0
+        self.epoch = 0
+        self.last_stamp_ns = None
+
+    def publish(self, imu):
+        now_ns = stamp_ns(imu.header.stamp)
+        if self.last_stamp_ns is not None and now_ns < self.last_stamp_ns:
+            self.epoch += 1
+        self.last_stamp_ns = now_ns
+        self.sequence += 1
+        sample = ImuSample()
+        sample.sequence.source_instance = self.source
+        sample.sequence.clock_epoch = self.epoch
+        sample.sequence.sequence = self.sequence
+        sample.imu = imu
+        self.publisher.publish(sample)
+
+    def get_subscription_count(self):
+        return self.publisher.get_subscription_count()
 
 
 def qos(depth, reliable=True):
@@ -110,7 +146,7 @@ def test_real_scans_idle_duplicate_rollback_restart():
     samples, odometry = deque(maxlen=256), deque(maxlen=128)
     subscription = observer.create_subscription(FrontendObservation, prefix + "/typed", samples.append, qos(64, False))
     odom_subscription = observer.create_subscription(Odometry, prefix + "/odom", odometry.append, qos(32))
-    imu = observer.create_publisher(Imu, prefix + "/imu", qos(1000))
+    imu = ImuStream(observer, prefix + "/imu", qos(1000))
     lidar = observer.create_publisher(PointCloud2, prefix + "/points", qos(10))
     binary = Path(get_package_prefix("fast_lio")) / "lib/fast_lio/fastlio_mapping"
     domain = "fixture_scan_clock"
@@ -149,6 +185,7 @@ def test_real_scans_idle_duplicate_rollback_restart():
             "publish.frontend_clock_domain": domain,
             "mapping.extrinsic_T": "[0.0, 0.0, 0.0]",
             "mapping.extrinsic_R": "[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]",
+            **STREAM_CONTRACT,
         }
         args = [str(binary), "--ros-args", "-r", f"__node:=scan_subject_{index}"]
         for key, value in parameters.items():

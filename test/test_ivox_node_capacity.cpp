@@ -10,6 +10,7 @@
 
 #include "ivox/ivox.hpp"
 #include "laser_mapping_test_types.hpp"
+#include "stream_test_support.hpp"
 
 extern lio_ivox::IVox<PointType> ikdtree;
 
@@ -35,10 +36,13 @@ protected:
     ASSERT_NE(std::find(names.begin(), names.end(), kLaserMappingFactory), names.end());
     auto factory = loader.createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
     rclcpp::NodeOptions options;
-    options.parameter_overrides(
-      {rclcpp::Parameter("ivox_max_voxels", requested),
-       rclcpp::Parameter("mapping.extrinsic_T", std::vector<double>{0.0, 0.0, 0.0}),
-       rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0})});
+    std::vector<rclcpp::Parameter> overrides{
+      rclcpp::Parameter("ivox_max_voxels", requested),
+      rclcpp::Parameter("mapping.extrinsic_T", std::vector<double>{0.0, 0.0, 0.0}),
+      rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0})};
+    const auto contract = fast_lio_test::streamContractForTest();
+    overrides.insert(overrides.end(), contract.begin(), contract.end());
+    options.parameter_overrides(overrides);
     if (requested < 0) {
       // The refusal has to name the parameter an operator must fix, not just fail.
       try {

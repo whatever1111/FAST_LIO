@@ -552,6 +552,12 @@ ${sanitizer_tests}
   if(TARGET test_lidar_custody_receiver)
     target_include_directories(test_lidar_custody_receiver PRIVATE include)
   endif()
+  # The complete-sequence ledger and source-contract depth: pure C++ headers of fast_lio_interfaces.
+  ament_add_gtest(test_sequence_ledger test/test_sequence_ledger.cpp)
+  if(TARGET test_sequence_ledger)
+    target_link_libraries(test_sequence_ledger fast_lio_interfaces::lidar_custody_ros)
+    target_compile_features(test_sequence_ledger PRIVATE cxx_std_17)
+  endif()
   target_include_directories(test_time_admission_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(test_time_admission_policy PRIVATE cxx_std_17)
   ament_add_gtest(test_population_moments test/test_population_moments.cpp)

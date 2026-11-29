@@ -75,6 +75,7 @@
 #include <vector>
 
 #include "laser_mapping_test_hooks.hpp"
+#include "stream_test_support.hpp"
 
 namespace
 {
@@ -399,6 +400,14 @@ void setOverride(ParameterCase & c, const rclcpp::Parameter & parameter)
   c.overrides.push_back(parameter);
 }
 
+// The inputs' source contracts: no profile here declares them (the parent repository's interfaces layer does), and
+// the node refuses to start without them, so every case gives the node fixtures' contract.
+void setStreamContract(ParameterCase & c)
+{
+  for (const auto & parameter : fast_lio_test::streamContractForTest())
+    setOverride(c, parameter);
+}
+
 // The two extrinsics have empty defaults, and the constructor indexes both without a size check
 // (VEC_FROM_ARRAY(extrinT), MAT_FROM_ARRAY(extrinR)): with the declared defaults it reads past two empty vectors.
 // That is not a configuration a case can record, so every case that does not take them from a profile gives the
@@ -411,6 +420,7 @@ ParameterCase overridesCase(const std::string & name, Expect expect)
   setOverride(c, rclcpp::Parameter("mapping.extrinsic_T", std::vector<double>{0.0, 0.0, 0.0}));
   setOverride(
     c, rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}));
+  setStreamContract(c);
   return c;
 }
 
@@ -421,6 +431,7 @@ ParameterCase profileCase(const std::string & name, const std::string & file, co
   c.expect = Expect::kConstructed;
   c.params_file = file;
   c.applied.emplace_back("common.lid_topic", quote(lidar_topic));
+  setStreamContract(c);
   return c;
 }
 
@@ -1481,6 +1492,22 @@ TEST(FrontendParameterContract, InputEpochOnFaultUnknown)
   checkRefused("input_epoch_on_fault_unknown",
                "input_epoch_on_fault",
                {rclcpp::Parameter("input_epoch_on_fault", std::string("reset_map"))});
+}
+
+// A profile that does not declare an input's source contract: the node refuses to start and names the missing term,
+// rather than sizing the stream with a guessed depth.
+TEST(FrontendParameterContract, StreamContractMissing)
+{
+  ParameterCase c = overridesCase("stream_contract_missing", Expect::kRejected);
+  c.overrides.erase(std::remove_if(c.overrides.begin(),
+                                   c.overrides.end(),
+                                   [](const rclcpp::Parameter & parameter) {
+                                     return parameter.get_name() == "stream_contract.imu.lateness_ms";
+                                   }),
+                    c.overrides.end());
+  std::string record;
+  checkCase(c, &record);
+  expectRefused(record, "stream 'imu' has no source contract term stream_contract.imu.lateness_ms");
 }
 
 TEST(FrontendParameterContract, InputEpochOnFaultExit)

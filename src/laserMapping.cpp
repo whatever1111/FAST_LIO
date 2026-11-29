@@ -80,7 +80,12 @@
 #include <cstring>
 #include <deque>
 #include <fast_lio_interfaces/msg/frontend_observation.hpp>
+#include <fast_lio_interfaces/msg/imu_sample.hpp>
 #include <fast_lio_interfaces/msg/reference_health.hpp>
+#include <fast_lio_interfaces/msg/twist_covariance_sample.hpp>
+#include <fast_lio_interfaces/msg/twist_sample.hpp>
+#include <fast_lio_interfaces/sequenced_stream_reader.hpp>
+#include <fast_lio_interfaces/stream_qos.hpp>
 #include <fixposition_driver_msgs/msg/fpa_imu.hpp>
 #include <fixposition_driver_msgs/msg/fpa_imubias.hpp>
 #include <fstream>
@@ -141,21 +146,20 @@
 
 namespace
 {
+// Complete-sequence outputs to PGO, fusion and NDT. Their source lateness (FE output arrival
+// minus stamp) is not measured, so these capacities are not derived yet: they wait for L_FE.
 constexpr std::size_t kMappingOutputDepth = 20;
+constexpr std::size_t kFrontendObservationDepth = 1;
 constexpr std::size_t kOfflineStepDepth = 100;
 constexpr std::size_t kLivoxInputDepth = 20;
-constexpr std::size_t kImuInputDepth = 1000;
-constexpr std::size_t kWheelInputDepth = 2000;
+// The legacy shm allpoint input: a few buffered ~8 MB clouds, as the lidar adapter's ingress.
+constexpr std::size_t kAllpointInputDepth = 5;
 
-rclcpp::QoS reliableKeepLastQos(std::size_t depth)
-{
-  return rclcpp::QoS(rclcpp::KeepLast(depth)).reliable().durability_volatile();
-}
-
-rclcpp::QoS latestLatchedQos()
-{
-  return reliableKeepLastQos(1).transient_local();
-}
+// Every endpoint names its QoS class (fast_lio_interfaces/stream_qos.hpp).
+using fast_lio_interfaces::completeSequenceQos;
+using fast_lio_interfaces::controlQos;
+using fast_lio_interfaces::latestValueQos;
+using fast_lio_interfaces::snapshotQos;
 }  // namespace
 
 struct FileCloser
@@ -3886,11 +3890,11 @@ public:
 #ifdef FASTLIO_TEST_HOOKS
     constructionStageForTest("subscriptions");
 #endif
-    const auto mappingOutputQos = reliableKeepLastQos(kMappingOutputDepth);
+    const auto mappingOutputQos = completeSequenceQos(kMappingOutputDepth);
     pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", mappingOutputQos);
     pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", mappingOutputQos);
-    pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", mappingOutputQos);
-    pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", mappingOutputQos);
+    pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", latestValueQos());
+    pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", latestValueQos());
 #ifdef FASTLIO_TEST_HOOKS
     constructionStageForTest("cloud_publishers");
 #endif
@@ -3899,7 +3903,7 @@ public:
       throw std::invalid_argument("frontend observation frame identifiers must contain 1..64 bytes");
     }
     pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", mappingOutputQos);
-    pubPath_ = this->create_publisher<nav_msgs::msg::Path>("/path", mappingOutputQos);
+    pubPath_ = this->create_publisher<nav_msgs::msg::Path>("/path", latestValueQos());
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 #ifdef FASTLIO_TEST_HOOKS
     constructionStageForTest("odometry_publishers");
@@ -3919,7 +3923,7 @@ public:
     }
     if (offline_step_en_) {
       subOfflineStep_ = this->create_subscription<std_msgs::msg::Empty>(
-        "/lio/offline_step", reliableKeepLastQos(kOfflineStepDepth), [this](std_msgs::msg::Empty::UniquePtr) {
+        "/lio/offline_step", controlQos(kOfflineStepDepth), [this](std_msgs::msg::Empty::UniquePtr) {
           size_t queued = 0;
           {
             std::lock_guard<std::mutex> lk(mtx_buffer);
@@ -4250,14 +4254,13 @@ private:
       frontend_instance.fill(0);
       RCLCPP_ERROR(this->get_logger(), "Frontend activation UUID unavailable; typed identity remains unknown");
     }
-    const auto frontendQos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
     frontend_publisher = this->create_publisher<fast_lio_interfaces::msg::FrontendObservation>(
-      "/lio_slam/frontend_observation", frontendQos);
+      "/lio_slam/frontend_observation", completeSequenceQos(kFrontendObservationDepth));
     if (reference_health_en) {
       reference_progress = fast_lio::ReferenceHealthProgress{};
       reference_publication_guard = fast_lio::FrontendPublicationGuard{};
-      reference_publisher =
-        this->create_publisher<fast_lio_interfaces::msg::ReferenceHealth>("/lio_slam/reference_health", frontendQos);
+      reference_publisher = this->create_publisher<fast_lio_interfaces::msg::ReferenceHealth>(
+        "/lio_slam/reference_health", latestValueQos());
     }
   }
 
@@ -4377,14 +4380,14 @@ private:
 #endif
     } else if (p_pre->lidar_type == AVIA) {
       sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(
-        startup.lid_topic, reliableKeepLastQos(kLivoxInputDepth), [this](livox_ros_driver2::msg::CustomMsg::UniquePtr msg) {
-          livox_pcl_cbk(std::move(msg), lidar_input_lead_);
-        });
+        startup.lid_topic,
+        completeSequenceQos(kLivoxInputDepth),
+        [this](livox_ros_driver2::msg::CustomMsg::UniquePtr msg) { livox_pcl_cbk(std::move(msg), lidar_input_lead_); });
     } else if (p_pre->lidar_type == ALLPOINT) {
       // /pre/all_point is published RELIABLE with fixed 8MB messages; a small
       // reliable KeepLast queue matches the bag publisher and bounds memory
       // (a few buffered scans) while avoiding silent drops of whole scans.
-      rclcpp::QoS shm_qos(rclcpp::KeepLast(5));
+      const auto shm_qos = completeSequenceQos(kAllpointInputDepth);
       sub_pcl_shm_ = this->create_subscription<shm_msgs::msg::PointCloud8mAndPose>(
         startup.lid_topic, shm_qos, [this](shm_msgs::msg::PointCloud8mAndPose::UniquePtr msg) {
           shm_allpoint_cbk(std::move(msg), lidar_input_lead_);
@@ -4397,16 +4400,14 @@ private:
       // the single-thread executor's processing spikes buffer scans instead of
       // dropping them. Eliminating real-time scan drops makes the front-end process
       // an identical scan sequence every run — required to turn the metastable bag2
-      // raw-Z into a repeatable, measurable metric. Unset → SensorDataQoS (depth 5),
-      // the production default. best_effort stays compatible with the bag publisher.
-      // Default RELIABLE KeepLast(5) to MATCH the lidar_adapter publisher
-      // (it publishes canonical /lio/points reliable so no 8MB scan is silently
-      // dropped). The matched reliable+volatile+keep_last pair is also what lets
-      // the intra-process manager do the zero-copy unique_ptr handoff when this
-      // node is co-composed with the adapter. FLIO_LIDAR_QDEPTH keeps the
-      // best-effort deep-queue diagnostic override.
+      // raw-Z into a repeatable, measurable metric.
+      // Default: the complete-sequence class of the lidar_adapter's /lio/points, with the depth
+      // the profile's lidar source contract gives. The matched reliable+volatile+keep_last pair
+      // is also what lets the intra-process manager do the zero-copy unique_ptr handoff when this
+      // node is co-composed with the adapter. FLIO_LIDAR_QDEPTH keeps the best-effort deep-queue
+      // diagnostic override.
       rclcpp::QoS pc_qos = qdepth > 0 ? rclcpp::QoS(rclcpp::KeepLast(static_cast<size_t>(qdepth))).best_effort()
-                                      : rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
+                                      : completeSequenceQos(contractDepth("lidar").depth);
       sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
         startup.lid_topic, pc_qos, [this](sensor_msgs::msg::PointCloud2::UniquePtr msg) {
           standard_pcl_cbk(std::move(msg), lidar_input_lead_, admissionObserver());
@@ -4426,22 +4427,54 @@ private:
                   startup.imu_bias_topic.c_str(),
                   imu_time_offset);
     } else {
-      sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(
-        startup.imu_topic, reliableKeepLastQos(kImuInputDepth), [this](sensor_msgs::msg::Imu::UniquePtr msg) {
-          imu_cbk(std::move(msg), imu_input_lead_, admissionObserver());
+      sub_imu_ = streamSubscription<fast_lio_interfaces::msg::ImuSample>(
+        "imu", startup.imu_topic, [this](std::unique_ptr<fast_lio_interfaces::msg::ImuSample> sample) {
+          imu_cbk(
+            std::make_unique<sensor_msgs::msg::Imu>(std::move(sample->imu)), imu_input_lead_, admissionObserver());
         });
-      RCLCPP_INFO(this->get_logger(), "Standard IMU mode: topic=%s", startup.imu_topic.c_str());
+      RCLCPP_INFO(this->get_logger(), "Standard IMU mode: topic=%s", sub_imu_->reader().envelopeTopic().c_str());
     }
-    // The static hold reads the wheel speed as parked evidence, so the twist is always subscribed.
+    // The static hold reads the wheel speed as parked evidence, so the twist is subscribed whenever the
+    // profile has a wheel stream; an empty wheel_topic says it has none.
     attachWheelSpeedInput(startup);
-    sub_twist_ = this->create_subscription<geometry_msgs::msg::TwistStamped>(
-      startup.wheel_topic, reliableKeepLastQos(kWheelInputDepth), twist_cbk);
+    if (startup.wheel_topic.empty()) {
+      if (params_.values().wheel_odom_en)
+        throw std::invalid_argument("wheel_odom_en needs a wheel_topic");
+      RCLCPP_INFO(this->get_logger(), "Wheel twist: none in this profile (wheel_topic empty)");
+      return;
+    }
+    sub_twist_ = streamSubscription<fast_lio_interfaces::msg::TwistSample>(
+      "wheel_twist", startup.wheel_topic, [](std::unique_ptr<fast_lio_interfaces::msg::TwistSample> sample) {
+        twist_cbk(std::make_unique<geometry_msgs::msg::TwistStamped>(std::move(sample->twist)));
+      });
     RCLCPP_INFO(this->get_logger(),
                 "Wheel twist subscribed: topic=%s scale=%.3f (fusion %s, parked hold %s)",
-                startup.wheel_topic.c_str(),
+                sub_twist_->reader().envelopeTopic().c_str(),
                 params_.values().wheel_speed_scale,
                 params_.values().wheel_odom_en ? "on" : "off",
                 params_.values().parked_hold.enabled ? "on" : "off");
+  }
+
+  // The source contract of one input stream; the node refuses to start when the profile lacks it.
+  fast_lio_interfaces::StreamDepth contractDepth(const char * stream)
+  {
+    const auto depth =
+      fast_lio_interfaces::loggedStreamDepth(*this->get_node_parameters_interface(), this->get_logger(), stream);
+#ifdef FASTLIO_TEST_HOOKS
+    stream_depths_for_test_.emplace_back(stream, depth);
+#endif
+    return depth;
+  }
+
+  // The envelope subscription of a complete-sequence input with this consumer's own ledger; the callback receives
+  // only what the ledger admits. Its reader holds no lock: this node's one mutually exclusive callback group, the
+  // default, carries its envelope and progress callbacks, and nothing else reads its state.
+  template<typename Envelope, typename Callback>
+  std::unique_ptr<fast_lio_interfaces::GroupSerializedSubscription<Envelope>>
+  streamSubscription(const char * stream, const std::string & topic, Callback callback)
+  {
+    return std::make_unique<fast_lio_interfaces::GroupSerializedSubscription<Envelope>>(
+      *this, std::string("laser_mapping.") + stream, topic, contractDepth(stream), std::move(callback));
   }
 
   // The wheel update's input (wheel_speed_input.hpp): where its variances come from, the pointer the wheel callbacks
@@ -4465,16 +4498,18 @@ private:
                   p.wheel_vel_noise_vy);
       return;
     }
-    // Reliable like the bridge's publisher (rclcpp::QoS(10)), and as deep as the ring: every sample of the longest
-    // stall the front end rides through (kWheelSampleCapacity), since an unpaired sample is a lost update.
-    const rclcpp::QoS cov_qos = rclcpp::SensorDataQoS(rclcpp::KeepLast(fast_lio::kWheelSampleCapacity)).reliable();
-    sub_twist_cov_ = this->create_subscription<geometry_msgs::msg::TwistWithCovarianceStamped>(
-      p.wheel_cov_topic, cov_qos, twist_cov_cbk);
+    // The variance stream's own source contract sizes it; an unpaired sample is a lost update.
+    sub_twist_cov_ = streamSubscription<fast_lio_interfaces::msg::TwistCovarianceSample>(
+      "wheel_twist_cov",
+      p.wheel_cov_topic,
+      [](std::unique_ptr<fast_lio_interfaces::msg::TwistCovarianceSample> sample) {
+        twist_cov_cbk(std::make_unique<geometry_msgs::msg::TwistWithCovarianceStamped>(std::move(sample->twist)));
+      });
     RCLCPP_INFO(this->get_logger(),
                 "Wheel speed variances subscribed: topic=%s depth=%zu, paired with %s by stamp; forward sigma "
                 "floor %.3f m/s",
-                p.wheel_cov_topic.c_str(),
-                fast_lio::kWheelSampleCapacity,
+                sub_twist_cov_->reader().envelopeTopic().c_str(),
+                sub_twist_cov_->reader().depth().depth,
                 startup.wheel_topic.c_str(),
                 p.wheel_vel_noise_vx);
   }
@@ -4484,7 +4519,7 @@ private:
     // Mapping pause/resume: latched (transient_local) subscription so we
     // pick up the most recent state even if PGO published before we
     // started.  The PGO node is the sole publisher; we only read.
-    auto mapping_qos = latestLatchedQos();
+    auto mapping_qos = snapshotQos();
     // transient_local durability is incompatible with intra-process comms, which
     // this node enables for the point-cloud zero-copy path. This latched gate is a
     // tiny, low-rate Bool from the (separate-process) PGO node, so force it onto the
@@ -4514,7 +4549,7 @@ private:
       align_sub_opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
       prior_map_align_sub_ = this->create_subscription<geometry_msgs::msg::TransformStamped>(
         "/relocalization/result",
-        latestLatchedQos(),
+        snapshotQos(),
         [this](geometry_msgs::msg::TransformStamped::SharedPtr msg) {
           const auto & q = msg->transform.rotation;
           const auto & t = msg->transform.translation;
@@ -4783,6 +4818,20 @@ private:
     record.value("derived:lost_recovery:lost_recovery_params.enabled", lost_recovery_params.enabled);
     record.value("derived:lost_recovery:lost_recovery_params.stable_ns", lost_recovery_params.stable_ns);
   }
+  // The source contracts the inputs were sized with, under their parameter names, and each derived depth.
+  void effectiveStreamsForTest(fast_lio_test::EffectiveRecorder & record)
+  {
+    for (const auto & entry : stream_depths_for_test_) {
+      const auto & depth = entry.second;
+      record.value(fast_lio_interfaces::streamContractKey(entry.first, "rate_max_hz"), depth.rateMaxHz);
+      record.value(fast_lio_interfaces::streamContractKey(entry.first, "burst"), depth.burst);
+      record.value(fast_lio_interfaces::streamContractKey(entry.first, "lateness_ms"), depth.latenessMs);
+      record.value("derived:stream_contract:" + entry.first + ".depth", depth.depth);
+    }
+    if (!stream_depths_for_test_.empty() && stream_depths_for_test_.front().second.consumerBoundProven)
+      record.value(fast_lio_interfaces::kConsumerServiceBoundKey,
+                   stream_depths_for_test_.front().second.consumerServiceBoundMs);
+  }
 
   // Called once, as the constructor's last statement: a constructor that throws reports its stage events only.
   void reportEffectiveForTest()
@@ -4794,6 +4843,7 @@ private:
     effectiveOutputForTest(record);
     effectiveMeasurementForTest(record);
     effectiveInputForTest(record);
+    effectiveStreamsForTest(record);
     effectiveConstraintsForTest(record);
     effectiveDiagnosticsForTest(record);
     effectiveRecoveryForTest(record);
@@ -7273,7 +7323,7 @@ private:
   // callbacks use it, under mtx_buffer.
   fast_lio::InputLeadFilter lidar_input_lead_;
   fast_lio::InputLeadFilter imu_input_lead_;
-  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
+  std::unique_ptr<fast_lio_interfaces::GroupSerializedSubscription<fast_lio_interfaces::msg::ImuSample>> sub_imu_;
   rclcpp::Subscription<fixposition_driver_msgs::msg::FpaImu>::SharedPtr sub_imu_fpa_;
   rclcpp::Subscription<fixposition_driver_msgs::msg::FpaImubias>::SharedPtr sub_imu_bias_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
@@ -7283,8 +7333,13 @@ private:
 #endif
   rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
   rclcpp::Subscription<shm_msgs::msg::PointCloud8mAndPose>::SharedPtr sub_pcl_shm_;
-  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr sub_twist_;
-  rclcpp::Subscription<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr sub_twist_cov_;
+  std::unique_ptr<fast_lio_interfaces::GroupSerializedSubscription<fast_lio_interfaces::msg::TwistSample>> sub_twist_;
+  std::unique_ptr<fast_lio_interfaces::GroupSerializedSubscription<fast_lio_interfaces::msg::TwistCovarianceSample>>
+    sub_twist_cov_;
+#ifdef FASTLIO_TEST_HOOKS
+  // The source contract each input was sized with, for the effective-configuration record.
+  std::vector<std::pair<std::string, fast_lio_interfaces::StreamDepth>> stream_depths_for_test_;
+#endif
 
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr timer_;

@@ -15,11 +15,46 @@ from pathlib import Path
 
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from fast_lio_interfaces.msg import FrontendObservation
+from fast_lio_interfaces.msg import FrontendObservation, ImuSample
 from rcl_interfaces.msg import Log
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu
+
+# The subject's input source contracts: one sample per period, as deep as the fixture's histories, no lateness.
+STREAM_CONTRACT = {
+    f"stream_contract.{stream}.{term}": value
+    for stream, burst in (("imu", "1000"), ("wheel_twist", "2000"))
+    for term, value in (("rate_max_hz", "1.0"), ("burst", burst), ("lateness_ms", "0.0"))
+}
+
+
+class ImuStream:
+    """The IMU input as the adapter sends it: one producer instance, contiguous sequences, and a new clock epoch
+    whenever the stamp runs backwards."""
+
+    def __init__(self, node, topic, qos):
+        self.publisher = node.create_publisher(ImuSample, topic + "/sequenced", qos)
+        self.source = list(uuid.uuid4().bytes)
+        self.sequence = 0
+        self.epoch = 0
+        self.last_stamp_ns = None
+
+    def publish(self, imu):
+        stamp_ns = imu.header.stamp.sec * 1_000_000_000 + imu.header.stamp.nanosec
+        if self.last_stamp_ns is not None and stamp_ns < self.last_stamp_ns:
+            self.epoch += 1
+        self.last_stamp_ns = stamp_ns
+        self.sequence += 1
+        sample = ImuSample()
+        sample.sequence.source_instance = self.source
+        sample.sequence.clock_epoch = self.epoch
+        sample.sequence.sequence = self.sequence
+        sample.imu = imu
+        self.publisher.publish(sample)
+
+    def get_subscription_count(self):
+        return self.publisher.get_subscription_count()
 
 
 def test_frontend_idle_and_restart(tmp_path):
@@ -38,8 +73,8 @@ def test_frontend_idle_and_restart(tmp_path):
         durability=DurabilityPolicy.VOLATILE,
     )
     subscription = observer.create_subscription(FrontendObservation, observation_topic, samples.append, qos)
-    # The subject's envelope writer is best effort, volatile and keeps one sample, so an
-    # envelope it publishes before it has matched the reader above reaches no one; the
+    # The subject's envelope writer is volatile and keeps one sample, so an envelope it
+    # publishes before it has matched the reader above reaches no one; the
     # graph shows only this side of that match. The subject learns this node's readers from
     # its subscription announcements, which it receives reliably and in order, and this
     # /rosout reader is announced after the envelope reader: a /rosout message from the
@@ -58,7 +93,7 @@ def test_frontend_idle_and_restart(tmp_path):
         reliability=ReliabilityPolicy.RELIABLE,
         durability=DurabilityPolicy.VOLATILE,
     )
-    publisher = observer.create_publisher(Imu, imu_topic, imu_qos)
+    publisher = ImuStream(observer, imu_topic, imu_qos)
     binary = Path(get_package_prefix("fast_lio")) / "lib/fast_lio/fastlio_mapping"
 
     def spin_until(predicate, timeout=8.0):
@@ -84,6 +119,7 @@ def test_frontend_idle_and_restart(tmp_path):
             "mapping.extrinsic_R": "[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]",
             "publish.frontend_clock_domain": "fixture_sensor_epoch_1",
             "pcd_save.pcd_save_en": "false",
+            **STREAM_CONTRACT,
         }
         if enabled:
             parameters["publish.frontend_observation"] = "true"

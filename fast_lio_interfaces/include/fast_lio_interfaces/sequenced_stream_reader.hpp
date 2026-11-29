@@ -159,11 +159,12 @@ private:
 };
 
 // One consumer's ledger of a complete-sequence stream, fed by the envelopes the consumer
-// receives and by the producer's progress snapshot. It logs each join and each closed gap and
-// hands every gap to an optional sink for the node's health output. BasicSequencedSubscription
-// owns one together with the envelope subscription, and the progress subscription joins that
-// subscription's callback group. Lock guards ledger_ only and is never held across a log or the
-// sink: std::mutex where calls may overlap, CallbackGroupSerialized where they cannot.
+// receives and by the producer's progress snapshot. It logs each join, each closed gap and each
+// run of samples that arrived after their gap had closed, and hands every gap to an optional sink
+// for the node's health output. BasicSequencedSubscription owns one together with the envelope
+// subscription, and the progress subscription joins that subscription's callback group. Lock
+// guards ledger_ and lateRun_ only and is never held across a log or the sink: std::mutex where
+// calls may overlap, CallbackGroupSerialized where they cannot.
 template<typename Lock>
 class BasicSequencedStreamReader
 {
@@ -186,9 +187,11 @@ public:
         depth_(depth),
         sink_(std::move(sink)),
         now_(std::move(now)),
-        // One call closes at most every interval the window holds, the announced tail, one
-        // overflow and one retired tail, so nothing is dropped between two reports.
-        ledger_(depth.depth, depth.latenessNs(), depth.depth + 3)
+        // A gap a newer sample shows closes after L_src, one only the producer's progress announced
+        // after T_ret, the horizon the depth covers. One call closes at most every interval the
+        // window holds, the announced tail, one overflow and one retired tail, so nothing is
+        // dropped between two reports.
+        ledger_(depth.depth, depth.latenessNs(), depth.retentionNs(), depth.depth + 3)
   {
     if constexpr (std::is_same_v<Lock, CallbackGroupSerialized>) {
       const auto serializing = group ? group : node.get_node_base_interface()->get_default_callback_group();
@@ -225,7 +228,8 @@ public:
     return options;
   }
 
-  // Whether the consumer processes this sample: not a duplicate, not of a retired producer.
+  // Whether the consumer processes this sample: not a duplicate, not late after its gap closed, not
+  // of a retired producer.
   bool admit(const msg::StreamSequence & sequence)
   {
     const auto source = detail::instanceOf(sequence);
@@ -237,6 +241,8 @@ public:
       admission = ledger_.observe(source, sequence.clock_epoch, sequence.sequence, now_());
       if (!known && ledger_.hasSource() && ledger_.source() == source)
         report.joined = JoinReport{source, sequence.sequence};
+      if (admission == StreamAdmission::LateAfterGap)
+        late(report, source, sequence.clock_epoch, sequence.sequence);
       collect(report);
     }
     publish(report);
@@ -311,18 +317,46 @@ private:
     StreamSourceInstance source;
     std::uint64_t first;
   };
+  // Consecutive samples of one source and epoch that arrived after their gap had closed.
+  struct LateRun
+  {
+    StreamSourceInstance source;
+    std::uint32_t epoch;
+    std::uint64_t first, last;
+  };
   struct Report
   {
     std::optional<JoinReport> joined;
+    std::optional<LateRun> lateRun;  // a run that ended, to log
+    bool lateContinues = false;      // this call's sample extends or opens the current run
     std::vector<StreamGap> gaps;
     StreamLedgerCounts counts;
   };
 
+  // A late sample joins the current run when it follows it directly, otherwise it ends that run and
+  // opens its own. A run is logged once when it ends, so a burst of late samples in a high-rate
+  // callback logs one line; the count is exact either way.
+  void late(Report & report, const StreamSourceInstance & source, std::uint32_t epoch, std::uint64_t sequence)
+  {
+    report.lateContinues = true;
+    if (lateRun_ && lateRun_->source == source && lateRun_->epoch == epoch && sequence == lateRun_->last + 1) {
+      lateRun_->last = sequence;
+      return;
+    }
+    report.lateRun = lateRun_;
+    lateRun_ = LateRun{source, epoch, sequence, sequence};
+  }
+
+  // Every call but a late sample that continues the run ends it.
   void collect(Report & report)
   {
     ledger_.expire(now_());
     report.gaps = ledger_.takeGaps();
     report.counts = ledger_.counts();
+    if (!report.lateContinues && lateRun_) {
+      report.lateRun = lateRun_;
+      lateRun_.reset();
+    }
   }
 
   // Outside the ledger lock: the log and the node's sink never run under it.
@@ -336,6 +370,19 @@ private:
                   sourceInstanceText(report.joined->source).c_str(),
                   static_cast<unsigned long long>(report.joined->first),
                   static_cast<unsigned long long>(report.joined->first - 1));
+    if (report.lateRun)
+      RCLCPP_WARN(logger_,
+                  "stream_late_after_gap consumer=%s stream=%s source=%s epoch=%u first_seq=%llu last_seq=%llu "
+                  "count=%llu late_after_gap=%llu: these samples arrived after their gap had closed as missing and "
+                  "were not processed",
+                  consumer_.c_str(),
+                  sequencedTopic(topic_).c_str(),
+                  sourceInstanceText(report.lateRun->source).c_str(),
+                  report.lateRun->epoch,
+                  static_cast<unsigned long long>(report.lateRun->first),
+                  static_cast<unsigned long long>(report.lateRun->last),
+                  static_cast<unsigned long long>(report.lateRun->last - report.lateRun->first + 1),
+                  static_cast<unsigned long long>(report.counts.lateAfterGap));
     for (const auto & gap : report.gaps) {
       const auto & c = report.counts;
       const std::string last = gap.countKnown ? std::to_string(gap.lastSequence) : "unknown";
@@ -381,8 +428,9 @@ private:
   const StreamDepth depth_;
   const GapSink sink_;
   const Now now_;
-  mutable Lock lock_;  // leaf lock: guards ledger_ only
+  mutable Lock lock_;  // leaf lock: guards ledger_ and lateRun_ only
   SequenceLedger ledger_;
+  std::optional<LateRun> lateRun_;  // the run of late samples not yet logged
   std::atomic<std::uint64_t> incompatible_{0};
   rclcpp::Subscription<msg::StreamProgress>::SharedPtr progress_;
 };

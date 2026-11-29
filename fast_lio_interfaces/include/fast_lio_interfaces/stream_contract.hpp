@@ -36,6 +36,10 @@ struct StreamDepth
   bool consumerBoundProven = false;
   double consumerServiceBoundMs = 0.0;
   std::int64_t latenessNs() const { return static_cast<std::int64_t>(std::ceil(latenessMs * 1e6)); }
+  // T_ret, the horizon the depth covers: L_src plus the consumer service bound, L_src alone while
+  // that bound is not proven (the depth's description says so).
+  double retentionMs() const { return latenessMs + (consumerBoundProven ? consumerServiceBoundMs : 0.0); }
+  std::int64_t retentionNs() const { return static_cast<std::int64_t>(std::ceil(retentionMs() * 1e6)); }
 };
 
 inline std::string streamContractKey(const std::string & stream, const char * term)
@@ -74,15 +78,13 @@ inline StreamDepth deriveStreamDepth(const std::string & stream, const StreamCon
   out.rateMaxHz = *terms.rateMaxHz;
   out.burst = *terms.burst;
   out.latenessMs = *terms.latenessMs;
-  double retentionMs = out.latenessMs;
   if (terms.consumerServiceBoundMs) {
     if (!std::isfinite(*terms.consumerServiceBoundMs) || *terms.consumerServiceBoundMs < 0.0)
       throw invalid(kConsumerServiceBoundKey, "must be finite and not negative");
     out.consumerBoundProven = true;
     out.consumerServiceBoundMs = *terms.consumerServiceBoundMs;
-    retentionMs += out.consumerServiceBoundMs;
   }
-  double samples = out.rateMaxHz * retentionMs / 1000.0;
+  double samples = out.rateMaxHz * out.retentionMs() / 1000.0;
   // Decimal inputs whose product is a whole number must not gain a sample from binary rounding.
   const double nearest = std::nearbyint(samples);
   if (std::fabs(samples - nearest) <= 4.0 * std::numeric_limits<double>::epsilon() * std::fmax(1.0, nearest))

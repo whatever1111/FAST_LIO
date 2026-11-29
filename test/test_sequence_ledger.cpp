@@ -20,6 +20,7 @@ using fast_lio_interfaces::StreamSourceInstance;
 
 constexpr std::size_t kWindow = 4;
 constexpr std::int64_t kLatenessNs = 1000;
+constexpr std::int64_t kRetentionNs = 3000;
 constexpr std::size_t kRecords = 16;
 
 StreamSourceInstance source(std::uint8_t tag)
@@ -32,7 +33,7 @@ StreamSourceInstance source(std::uint8_t tag)
 
 SequenceLedger ledger()
 {
-  return SequenceLedger(kWindow, kLatenessNs, kRecords);
+  return SequenceLedger(kWindow, kLatenessNs, kRetentionNs, kRecords);
 }
 
 void feed(SequenceLedger & l, const StreamSourceInstance & s, std::uint64_t first, std::uint64_t last, std::int64_t now)
@@ -103,8 +104,26 @@ TEST(SequenceLedger, MissingSequenceClosesOnceTheReorderWindowHasPassed)
   ASSERT_EQ(gaps.size(), 1U);
   EXPECT_EQ(gaps[0].firstSequence, 2U);
   EXPECT_EQ(gaps[0].lastSequence, 2U);
-  // Once closed, the late sample is not processed against its own gap record.
+  // Closed this far below the newest, the range is not remembered: a sample there counts as a duplicate.
   EXPECT_EQ(l.observe(source(1), 0, 2, 1), StreamAdmission::Duplicate);
+}
+
+TEST(SequenceLedger, LateSampleIsToldApartWithinTheWindowAndCountsAsDuplicateBeyondIt)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 1, 0);
+  ASSERT_EQ(l.observe(source(1), 0, 3, 0), StreamAdmission::Process);
+  l.expire(kLatenessNs);
+  ASSERT_EQ(l.takeGaps().size(), 1U);
+  EXPECT_EQ(l.observe(source(1), 0, 2, kLatenessNs), StreamAdmission::LateAfterGap);
+  feed(l, source(1), 4, 2 + kWindow, kLatenessNs);
+  EXPECT_EQ(l.observe(source(1), 0, 2, kLatenessNs), StreamAdmission::LateAfterGap);
+  feed(l, source(1), 3 + kWindow, 3 + kWindow, kLatenessNs);
+  EXPECT_EQ(l.observe(source(1), 0, 2, kLatenessNs), StreamAdmission::Duplicate);
+  EXPECT_EQ(l.counts().lateAfterGap, 2U);
+  EXPECT_EQ(l.counts().duplicates, 1U);
+  EXPECT_EQ(l.counts().missing, 1U);
+  EXPECT_EQ(l.counts().processed, 3U + kWindow - 1U);
 }
 
 TEST(SequenceLedger, ProducerRestartRetiresTheOldInstance)
@@ -147,8 +166,10 @@ TEST(SequenceLedger, LostTailIsFoundFromTheProducerProgress)
   feed(l, source(1), 1, 5, 0);
   // The last three samples never arrive; only the cumulative progress says they existed.
   l.progress(source(1), 0, 8, 0, true, 100);
+  // An announcement may overtake its samples, so its gap waits for the retention, not the lateness bound.
+  l.expire(100 + kRetentionNs - 1);
   EXPECT_TRUE(l.takeGaps().empty());
-  l.expire(100 + kLatenessNs);
+  l.expire(100 + kRetentionNs);
   const auto gaps = l.takeGaps();
   ASSERT_EQ(gaps.size(), 1U);
   EXPECT_EQ(gaps[0].firstSequence, 6U);
@@ -156,6 +177,91 @@ TEST(SequenceLedger, LostTailIsFoundFromTheProducerProgress)
   EXPECT_EQ(gaps[0].count, 3U);
   EXPECT_TRUE(l.endOfStream());
   EXPECT_EQ(l.highestContiguous(), 8U);
+}
+
+TEST(SequenceLedger, AnnouncedSequenceArrivingWithinTheRetentionIsProcessed)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 5, 0);
+  l.progress(source(1), 0, 8, 0, false, 100);
+  feed(l, source(1), 6, 8, 100 + kRetentionNs - 1);
+  l.expire(10 * kRetentionNs);
+  EXPECT_TRUE(l.takeGaps().empty());
+  EXPECT_EQ(l.counts().processed, 8U);
+  EXPECT_EQ(l.counts().lateAfterGap, 0U);
+  EXPECT_EQ(l.highestContiguous(), 8U);
+}
+
+TEST(SequenceLedger, AnnouncedSequenceArrivingAfterTheRetentionIsLateAfterItsGap)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 5, 0);
+  l.progress(source(1), 0, 8, 0, false, 100);
+  l.expire(100 + kRetentionNs);
+  ASSERT_EQ(l.takeGaps().size(), 1U);
+  EXPECT_EQ(l.observe(source(1), 0, 7, 100 + kRetentionNs), StreamAdmission::LateAfterGap);
+  EXPECT_EQ(l.counts().lateAfterGap, 1U);
+  EXPECT_EQ(l.counts().missing, 3U);
+  EXPECT_EQ(l.counts().processed, 5U);
+  EXPECT_EQ(l.counts().duplicates, 0U);
+  EXPECT_EQ(l.highestContiguous(), 8U);
+  EXPECT_EQ(l.observe(source(1), 0, 9, 100 + kRetentionNs), StreamAdmission::Process);
+  EXPECT_EQ(l.observe(source(1), 0, 6, 100 + kRetentionNs), StreamAdmission::LateAfterGap);
+}
+
+TEST(SequenceLedger, ReorderedArrivalKeepsEachGapsOwnClosingTime)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 3, 0);
+  ASSERT_EQ(l.observe(source(1), 0, 5, 10), StreamAdmission::Process);
+  l.progress(source(1), 0, 9, 0, false, 20);
+  // A reentrant group hands 8 over first; the announced gap it splits keeps its closing time.
+  ASSERT_EQ(l.observe(source(1), 0, 8, 30), StreamAdmission::Process);
+  l.expire(10 + kLatenessNs);
+  const auto gaps = l.takeGaps();
+  ASSERT_EQ(gaps.size(), 1U);
+  EXPECT_EQ(gaps[0].firstSequence, 4U);
+  EXPECT_EQ(gaps[0].lastSequence, 4U);
+  feed(l, source(1), 6, 7, 20 + kRetentionNs - 1);
+  feed(l, source(1), 9, 9, 20 + kRetentionNs - 1);
+  l.expire(10 * kRetentionNs);
+  EXPECT_TRUE(l.takeGaps().empty());
+  EXPECT_EQ(l.counts().lateFills, 2U);
+  EXPECT_EQ(l.counts().missing, 1U);
+  EXPECT_EQ(l.counts().processed, 8U);
+  EXPECT_EQ(l.highestContiguous(), 9U);
+}
+
+TEST(SequenceLedger, NewerSamplesBeyondTheWindowCloseAnAnnouncedGapBeforeItsRetention)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 5, 0);
+  l.progress(source(1), 0, 8, 0, false, 0);
+  feed(l, source(1), 9, 8 + kWindow, 1);
+  EXPECT_TRUE(l.takeGaps().empty());
+  feed(l, source(1), 9 + kWindow, 9 + kWindow, 1);
+  const auto gaps = l.takeGaps();
+  ASSERT_EQ(gaps.size(), 1U);
+  EXPECT_EQ(gaps[0].firstSequence, 6U);
+  EXPECT_EQ(gaps[0].lastSequence, 8U);
+}
+
+TEST(SequenceLedger, AHigherGapMayCloseBeforeALowerOne)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 2, 0);
+  l.progress(source(1), 0, 4, 0, false, 0);
+  ASSERT_EQ(l.observe(source(1), 0, 7, 0), StreamAdmission::Process);
+  l.expire(kLatenessNs);
+  const auto gaps = l.takeGaps();
+  ASSERT_EQ(gaps.size(), 1U);
+  EXPECT_EQ(gaps[0].firstSequence, 5U);
+  EXPECT_EQ(gaps[0].lastSequence, 6U);
+  // The announced gap below is still open, so nothing above it is contiguous yet.
+  EXPECT_EQ(l.highestContiguous(), 2U);
+  feed(l, source(1), 3, 4, kLatenessNs);
+  EXPECT_EQ(l.highestContiguous(), 7U);
+  EXPECT_EQ(l.observe(source(1), 0, 5, kLatenessNs), StreamAdmission::LateAfterGap);
 }
 
 TEST(SequenceLedger, ProgressOvertakingItsSamplesIsNotAGap)
@@ -221,7 +327,7 @@ TEST(SequenceLedger, UnsequencedSampleIsNeverProcessed)
 
 TEST(SequenceLedger, CountsStayExactBeyondTheRetainedRecords)
 {
-  SequenceLedger l(0, kLatenessNs, 2);
+  SequenceLedger l(0, kLatenessNs, kRetentionNs, 2);
   std::uint64_t q = 1;
   for (int i = 0; i < 5; ++i, q += 2)
     ASSERT_EQ(l.observe(source(1), 0, q, 0), StreamAdmission::Process);
@@ -270,6 +376,8 @@ TEST(StreamContract, DepthCoversTheBurstAndEverySampleOfTheRetention)
   EXPECT_TRUE(withBound.consumerBoundProven);
   EXPECT_EQ(withBound.depth, 1U + 1859U);  // ceil(200 * 9.29294) = ceil(1858.588)
   EXPECT_EQ(withBound.latenessNs(), 7151000000LL);
+  EXPECT_EQ(withBound.retentionNs(), 9292940000LL);
+  EXPECT_EQ(withoutBound.retentionNs(), 7151000000LL);
 }
 
 TEST(StreamContract, WholeSampleCountsGainNothingFromRounding)

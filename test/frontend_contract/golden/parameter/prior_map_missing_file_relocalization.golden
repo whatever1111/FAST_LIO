@@ -1,15 +1,27 @@
 # frontend contract golden: parameter/prior_map_missing_file_relocalization
-# fork_sha: bbf0f7d9c350eddde34c977148033bf0be93945d
+# fork_sha: d3a197e0c03598bfb5a077a8876e12dd3b4edb84
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case prior_map_missing_file_relocalization
 config overrides-only
-overrides 4
+overrides 16
 override mapping.extrinsic_R type=double_array value=[1,0,0,0,1,0,0,0,1]
 override mapping.extrinsic_T type=double_array value=[0,0,0]
 override prior_map_align type=string value="relocalization"
 override prior_map_pcd type=string value="/nonexistent/fastlio_contract/prior.pcd"
+override stream_contract.imu.burst type=integer value=1000
+override stream_contract.imu.lateness_ms type=double value=0
+override stream_contract.imu.rate_max_hz type=double value=1
+override stream_contract.lidar.burst type=integer value=5
+override stream_contract.lidar.lateness_ms type=double value=0
+override stream_contract.lidar.rate_max_hz type=double value=1
+override stream_contract.wheel_twist.burst type=integer value=2000
+override stream_contract.wheel_twist.lateness_ms type=double value=0
+override stream_contract.wheel_twist.rate_max_hz type=double value=1
+override stream_contract.wheel_twist_cov.burst type=integer value=250
+override stream_contract.wheel_twist_cov.lateness_ms type=double value=0
+override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
 outcome constructed
 event.v1 declare_front declared=102 names_sha256=5d49e9c62055cd12fa09d48cc6ad097a22c7884c43b2aae9c757e9825a2d64e9
 event.v1 typed_outputs declared=106 names_sha256=dfa1225d30c0f84c1de9bc54abd99bb62a0dd155d0c0e87483d0aa2ded650d70
@@ -25,22 +37,24 @@ log INFO laser_mapping "p_pre->lidar_type 1"
 event.v1 read_inputs declared=179 names_sha256=e43dba00e55756a8e4e319a64f458ab253c6e50c7c82deead6985d930d5d4ef2
 log WARN laser_mapping "IMU tilt reference unavailable: scan window must be positive"
 event.v1 filter_init declared=179 names_sha256=e43dba00e55756a8e4e319a64f458ab253c6e50c7c82deead6985d930d5d4ef2
-log INFO laser_mapping "Standard IMU mode: topic=/livox/imu"
-log INFO laser_mapping "Wheel twist subscribed: topic=/lio/twist scale=1.000 (fusion off, parked hold off)"
-event.v1 subscriptions declared=179 names_sha256=e43dba00e55756a8e4e319a64f458ab253c6e50c7c82deead6985d930d5d4ef2
-event.v1 cloud_publishers declared=179 names_sha256=e43dba00e55756a8e4e319a64f458ab253c6e50c7c82deead6985d930d5d4ef2
-event.v1 odometry_publishers declared=183 names_sha256=b80e7fab207647a4d20a6f6871bdfd13429d65d99cf0f1e0db23e7d8c4371db6
-event.v1 scan_timer declared=183 names_sha256=b80e7fab207647a4d20a6f6871bdfd13429d65d99cf0f1e0db23e7d8c4371db6
-event.v1 map_timer declared=183 names_sha256=b80e7fab207647a4d20a6f6871bdfd13429d65d99cf0f1e0db23e7d8c4371db6
+log INFO laser_mapping "stream imu: KeepLast(1000) = B 1000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
+log INFO laser_mapping "Standard IMU mode: topic=/livox/imu/sequenced"
+log INFO laser_mapping "stream wheel_twist: KeepLast(2000) = B 2000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
+log INFO laser_mapping "Wheel twist subscribed: topic=/lio/twist/sequenced scale=1.000 (fusion off, parked hold off)"
+event.v1 subscriptions declared=185 names_sha256=090dd8204069f75ab3db7d4f6d8a299b564c3e34a7e91e47fd41709778dbfd5a
+event.v1 cloud_publishers declared=185 names_sha256=090dd8204069f75ab3db7d4f6d8a299b564c3e34a7e91e47fd41709778dbfd5a
+event.v1 odometry_publishers declared=189 names_sha256=63d4158bd3050c83579e4183ef029b94533fee0e6a3352604a67cfc2ecfbda81
+event.v1 scan_timer declared=189 names_sha256=63d4158bd3050c83579e4183ef029b94533fee0e6a3352604a67cfc2ecfbda81
+event.v1 map_timer declared=189 names_sha256=63d4158bd3050c83579e4183ef029b94533fee0e6a3352604a67cfc2ecfbda81
 log INFO laser_mapping "[ASYNC_MAP] off-thread ikd-tree Add enabled (FLIO_ASYNC_MAP!=0)."
 log INFO laser_mapping "[PRIOR-MAP] waiting for /relocalization/result before loading /nonexistent/fastlio_contract/prior.pcd"
-event.v1 config_id declared=183 names_sha256=b80e7fab207647a4d20a6f6871bdfd13429d65d99cf0f1e0db23e7d8c4371db6
+event.v1 config_id declared=189 names_sha256=63d4158bd3050c83579e4183ef029b94533fee0e6a3352604a67cfc2ecfbda81
 log INFO laser_mapping "Node init finished."
-event.v1 constructed declared=183 names_sha256=b80e7fab207647a4d20a6f6871bdfd13429d65d99cf0f1e0db23e7d8c4371db6
-parameters 183
+event.v1 constructed declared=189 names_sha256=63d4158bd3050c83579e4183ef029b94533fee0e6a3352604a67cfc2ecfbda81
+parameters 189
 param prior_map_align type=string value="relocalization" read_only=0 descriptor_type=4
 param prior_map_pcd type=string value="/nonexistent/fastlio_contract/prior.pcd" read_only=0 descriptor_type=4
-effective.v1.count 242
+effective.v1.count 250
 effective.v1 derived:prior_alignment:prior_map_align_ enum<int32> 1
 effective.v1 derived:prior_startup:recovery_state.cold_start_eligible bool 0
 effective.v1 prior_map_align string[14] "relocalization"

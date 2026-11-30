@@ -127,6 +127,7 @@
 #include "map_backend_reference.hpp"
 #include "map_reach.hpp"
 #include "parked_hold.hpp"
+#include "parked_map_write.hpp"
 #include "preprocess.h"
 #include "prior_map_load.hpp"
 #include "reanchor_gate.hpp"
@@ -3140,12 +3141,20 @@ bool rebuildLocalMapStorage(int & before, std::uint64_t seed_scan_seq)
 }
 #endif
 
+// The downsampled scan's ranges from the lidar origin (m).
+struct DownsampledScanRanges
+{
+  double max_range = 0.0;  // the farthest point's, which the reach radius takes when the scan writes to the map
+  double rms_range = 0.0;  // the RMS, which turns a rotation into the scan's point displacement (parked_map_write.hpp)
+};
+
 // One pass over the downsampled scan, lidar frame: the engulfment telemetry's far-field fraction (scan_far_frac,
-// horizontal range beyond far_range) and the farthest point's range from the lidar origin, which the reach radius
-// takes when the scan writes to the map. An empty scan leaves scan_far_frac as it was and has range 0.
-double measureDownsampledScan(double far_range)
+// horizontal range beyond far_range) and the scan's ranges. An empty scan leaves scan_far_frac as it was and has
+// ranges 0.
+DownsampledScanRanges measureDownsampledScan(double far_range)
 {
   double max_range_sq = 0.0;
+  double sum_range_sq = 0.0;
   if (feats_down_size > 0) {
     int far_cnt = 0;
     const double far_r2 = far_range * far_range;
@@ -3155,10 +3164,11 @@ double measureDownsampledScan(double far_range)
         ++far_cnt;
       const double range_sq = double(pb.x) * pb.x + double(pb.y) * pb.y + double(pb.z) * pb.z;
       max_range_sq = std::max(max_range_sq, range_sq);
+      sum_range_sq += range_sq;
     }
     scan_far_frac = static_cast<double>(far_cnt) / feats_down_size;
   }
-  return std::sqrt(max_range_sq);
+  return {std::sqrt(max_range_sq), feats_down_size > 0 ? std::sqrt(sum_range_sq / feats_down_size) : 0.0};
 }
 
 // The write poses the map retired since the last scan, taken after the join. The export will consume them; until it
@@ -5041,7 +5051,8 @@ private:
 #endif
     const bool kept_prior =
       rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_);
-    map_reach_.noteWritten();  // the rebuilt map is seeded from this scan
+    map_reach_.noteWritten();                           // the rebuilt map is seeded from this scan
+    fast_lio::resetParkedMapWrite(&parked_map_write_);  // nothing proves rest on the rebuilt map yet
     const auto prior =
       fast_lio::priorMapAfterReset(prior_map_installed_, kept_prior, params_.values().prior_map_freeze);
 #ifdef FASTLIO_TEST_HOOKS
@@ -5545,6 +5556,21 @@ private:
     p_imu->configureTiltReference(tilt);
   }
 
+  // This scan as the parked map write sees it: the pose its lidar-frame points go into the map with, at the current
+  // state and the insertion rotation the write uses.
+  fast_lio::ParkedMapWriteInput parkedMapWriteInput(bool prior_installed, double scan_rms_range) const
+  {
+    fast_lio::ParkedMapWriteInput in;
+    const Eigen::Quaterniond insert_rot = mapInsertionRotation(prior_installed);
+    in.pos = insert_rot * state_point.offset_T_L_I + state_point.pos;
+    in.rot = insert_rot * state_point.offset_R_L_I;
+    in.scan_rms_range = scan_rms_range;
+    in.anchor_usable = anchor_usable;
+    in.map_cell = filter_size_map_min;
+    in.map_generation = fast_lio::mapGeneration(ikdtree).value_or(0);  // ikd-Tree has none; a rebuild resets instead
+    return in;
+  }
+
   // The per-scan [SCAN] trace and the [DEGEN] line, while degeneracy_debug is on, after the scan's update and before
   // its map write: before is the state the update started from, degraded the scan's degraded verdict, map_write
   // whether this scan commits a map write and reach the radius it deletes beyond (m). The map fields are the map
@@ -5818,7 +5844,8 @@ private:
       feats_down_body->is_dense = true;
       t1 = omp_get_wtime();
       /*** Engulfment telemetry (far-field fraction of the raw downsampled scan) and the scan's range ***/
-      map_reach_.measureScan(measureDownsampledScan(p.guard_engulf_far_range));
+      const DownsampledScanRanges scan_ranges = measureDownsampledScan(p.guard_engulf_far_range);
+      map_reach_.measureScan(scan_ranges.max_range);
       /*** initialize the map kdtree ***/
 #ifdef USE_IVOX
       if (ikdtree.empty())
@@ -5927,6 +5954,7 @@ private:
                   [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
                   [] { return fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq); });
                 anchorTraceMapUpdated();
+                fast_lio::noteMapWritten(&parked_map_write_, parkedMapWriteInput(true, scan_ranges.rms_range));
                 RCLCPP_INFO(this->get_logger(),
                             "map built from the current scan (%d points); the prior map (%zu points) is held "
                             "until /relocalization/result says where it is",
@@ -6026,6 +6054,9 @@ private:
               fast_lio::commitInitialReference(&recovery_state);
             anchorTraceMapUpdated();
           }
+          // The scan the map was seeded from is where a parked scan's points are compared with.
+          fast_lio::noteMapWritten(&parked_map_write_,
+                                   parkedMapWriteInput(prior_map_installed_, scan_ranges.rms_range));
         }
         if (recovery_state.map_resets != 0 && !fast_lio::mapBackendHoldsPoints(ikdtree)) {
           fast_lio::tripReanchorLost(&reanchor_gate);
@@ -6997,9 +7028,13 @@ private:
       // localization — the delivered map is the only map, and live scans stop being added
       // to it. Without it the map is neither: the prior owns the cells it covers and live
       // scans fill the gaps between them.
+      // Parked: with rest proven, a scan whose points have moved at most half a map cell since the last written scan
+      // adds no view, only another write pose (parked_map_write.hpp).
       const bool frozen_by_prior = p.prior_map_freeze && prior_map_installed_;
       const bool map_enabled = mapping_enabled.load(std::memory_order_relaxed);
-      const bool map_write = map_enabled && !flio_map_frozen && !frozen_by_prior;
+      const fast_lio::ParkedMapWriteInput parked_in = parkedMapWriteInput(prior_map_installed_, scan_ranges.rms_range);
+      const bool parked_write = fast_lio::decideParkedMapWrite(&parked_map_write_, parked_in).write;
+      const bool map_write = map_enabled && !flio_map_frozen && !frozen_by_prior && parked_write;
       if (map_write)
         map_reach_.noteWritten();
       const double map_reach_radius = map_reach_.radius(DET_RANGE, fast_lio::mapVoxelEdge(ikdtree));
@@ -7067,11 +7102,14 @@ private:
           observer->add(observer->map_gates[1]);
         if (frozen_by_prior)
           observer->add(observer->map_gates[2]);
+        if (!parked_write)
+          observer->add(observer->map_gates[4]);
       }
       if (map_write) {
         fast_lio::stageMapReach(ikdtree, pos_lid, map_reach_radius);
         map_incremental(measurement_.nearestPoints(), observer, prior_map_installed_);
         anchorTraceMapUpdated();
+        fast_lio::noteMapWritten(&parked_map_write_, parked_in);
       }
       t5 = omp_get_wtime();
 
@@ -7403,6 +7441,9 @@ private:
   // The farthest range a written scan has reached in this run, which sets the map's reach radius (map_reach.hpp).
   // Scan thread only; a map rebuild does not reset it.
   fast_lio::MapReach map_reach_;
+  // Where the last written scan was and whether rest has been proven since, which holds back a parked scan's map
+  // write (parked_map_write.hpp). Scan thread only; a map rebuild resets it.
+  fast_lio::ParkedMapWriteState parked_map_write_;
   // The wheel update's samples and counts. The callbacks fill it through wheel_speed_input under mtx_twist; the scan
   // thread reads it under mtx_twist and keeps its slip-window IMU history and counts without a lock.
   fast_lio::WheelSpeedInput wheel_speed_;

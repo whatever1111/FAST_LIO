@@ -174,7 +174,7 @@ struct TimeAdmissionAccounting
   ProcessAudit last_process{};
   std::array<AdmissionMapOperation, static_cast<std::size_t>(AdmissionMapKind::kCount)> map{};
   AdmissionCount staged{}, released{}, reset_discarded{};
-  std::array<std::uint64_t, 4> map_gates{};  // operator, recovery, prior, map not open; labels may overlap
+  std::array<std::uint64_t, 5> map_gates{};  // operator, recovery, prior, map not open, parked; labels may overlap
   std::uint64_t async_dispatches = 0, async_joins = 0;
   bool async_inflight = false;
 

@@ -369,7 +369,8 @@ if(BUILD_TESTING)
       "AnchorLifecycleStartup:startup:600"
       "AnchorLifecycleReference:reference:600"
       "AnchorLifecycleLostRecovery:lost_recovery:600"
-      "AnchorLifecycleEntryView:entry_view:300")
+      "AnchorLifecycleEntryView:entry_view:300"
+      "AnchorLifecycleParkedMapWrite:parked_map_write:180")
     ament_add_gtest_executable(test_anchor_lifecycle_node test/test_anchor_lifecycle_node.cpp)
     fastlio_test_sanitize(test_anchor_lifecycle_node)
     set(anchor_node_suites "")
@@ -706,6 +707,11 @@ ${sanitizer_tests}
   ament_add_gtest(test_parked_hold test/test_parked_hold.cpp)
   if(TARGET test_parked_hold)
     target_include_directories(test_parked_hold PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
+  endif()
+  # Pure header over Eigen: whether a scan taken while the platform is parked writes to the map.
+  ament_add_gtest(test_parked_map_write test/test_parked_map_write.cpp)
+  if(TARGET test_parked_map_write)
+    target_include_directories(test_parked_map_write PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   endif()
   # Pure header, no dependencies: the ring the timing log's ever-growing counters index,
   # written by laserMapping.cpp's callbacks and read back by its shutdown dump.

@@ -3801,6 +3801,58 @@ TEST(AnchorLifecycleNode, F1F2F3HealthyParkedAgainTakesANewAnchorAndIsNotPulledB
   EXPECT_EQ(fixed, 3);
 }
 
+// ---------------------------------------------------------------------------
+// The parked map write (parked_map_write.hpp): once rest is proven, a parked scan that has not moved half a map cell
+// adds no view and does not go into the map
+// ---------------------------------------------------------------------------
+
+constexpr int kParkedMapWriteScans = 8;  // parked at the origin: the anchor is usable on the later ones
+constexpr int kMovingOffScans = 4;
+constexpr double kMovingOffStep = 0.04;  // m per scan along x, more than half of the fixture's filter_size_map 0.05
+
+// One healthy moving scan, then healthy and parked at the origin, then moving off along x, every scan a step further.
+Scenario parkedThenMovingOff()
+{
+  Scenario s = baseParams("parked_map_write", true);
+  s.steps.push_back(step(Phase::kAnchorMove, Imu::kMoving, Guard::kHealthy, {0.0, 0.0, 0.0}));
+  for (int i = 0; i < kParkedMapWriteScans; ++i)
+    s.steps.push_back(step(Phase::kAnchorStatic, Imu::kStatic, Guard::kHealthy, {0.0, 0.0, 0.0}));
+  for (int i = 1; i <= kMovingOffScans; ++i)
+    s.steps.push_back(step(Phase::kAfter, Imu::kMoving, Guard::kHealthy, {kMovingOffStep * i, 0.0, 0.0}));
+  return s;
+}
+
+// Parked on healthy scans, the map takes every scan until the anchor is usable, and none after it: they have not
+// moved. The first scan that moves off goes into the map, and so does every one after it, without an anchor.
+TEST(AnchorLifecycleParkedMapWrite, AParkedScanStaysOutOfTheMapOnceTheAnchorIsUsableAndMovingOffWritesAgain)
+{
+  const ChildResult r = runScenario(parkedThenMovingOff());
+  SCOPED_TRACE(describeRun(r));
+  ASSERT_TRUE(r.ok());
+  const auto moving_in = r.phase(Phase::kAnchorMove);
+  ASSERT_EQ(moving_in.size(), 1u);
+  EXPECT_TRUE(moving_in.front()->record.map_updated);
+  const auto parked = r.phase(Phase::kAnchorStatic);
+  ASSERT_EQ(parked.size(), static_cast<std::size_t>(kParkedMapWriteScans));
+  std::size_t usable = 0;
+  for (const auto * o : parked) {
+    const auto & x = o->record;
+    // The candidate commits once and the anchor stays usable on every later parked scan.
+    if (usable > 0) {
+      EXPECT_TRUE(x.usable) << "step " << o->step;
+    }
+    usable += x.usable ? 1 : 0;
+    EXPECT_EQ(x.map_updated, !x.usable) << "step " << o->step;
+  }
+  EXPECT_GE(usable, 3u) << "the anchor has to be usable on several parked scans for the case to show anything";
+  const auto moving_off = r.phase(Phase::kAfter);
+  ASSERT_EQ(moving_off.size(), static_cast<std::size_t>(kMovingOffScans));
+  for (const auto * o : moving_off) {
+    EXPECT_FALSE(o->record.usable) << "step " << o->step;
+    EXPECT_TRUE(o->record.map_updated) << "step " << o->step;
+  }
+}
+
 // An IMU coverage gap returns from the scan path before the anchor step, and ends the anchor right there: the
 // parked scans after it zero the velocity alone, although the IMU saw no motion and the pose came back elsewhere.
 TEST(AnchorLifecycleNode, CoverageGapBeforeTheAnchorStepEndsTheAnchor)

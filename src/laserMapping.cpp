@@ -125,6 +125,7 @@
 #include "lidar_custody_input.hpp"
 #include "lost_recovery_policy.hpp"
 #include "map_backend_reference.hpp"
+#include "map_reach.hpp"
 #include "parked_hold.hpp"
 #include "preprocess.h"
 #include "prior_map_load.hpp"
@@ -3139,6 +3140,35 @@ bool rebuildLocalMapStorage(int & before, std::uint64_t seed_scan_seq)
 }
 #endif
 
+// One pass over the downsampled scan, lidar frame: the engulfment telemetry's far-field fraction (scan_far_frac,
+// horizontal range beyond far_range) and the farthest point's range from the lidar origin, which the reach radius
+// takes when the scan writes to the map. An empty scan leaves scan_far_frac as it was and has range 0.
+double measureDownsampledScan(double far_range)
+{
+  double max_range_sq = 0.0;
+  if (feats_down_size > 0) {
+    int far_cnt = 0;
+    const double far_r2 = far_range * far_range;
+    for (int i = 0; i < feats_down_size; i++) {
+      const PointType & pb = feats_down_body->points[i];
+      if (pb.x * pb.x + pb.y * pb.y > far_r2)
+        ++far_cnt;
+      const double range_sq = double(pb.x) * pb.x + double(pb.y) * pb.y + double(pb.z) * pb.z;
+      max_range_sq = std::max(max_range_sq, range_sq);
+    }
+    scan_far_frac = static_cast<double>(far_cnt) / feats_down_size;
+  }
+  return std::sqrt(max_range_sq);
+}
+
+// The write poses the map retired since the last scan, taken after the join. The export will consume them; until it
+// exists they are dropped here, so the list stays short (the map keeps the cumulative count).
+void dropRetiredWritePoses()
+{
+  std::vector<fast_lio::WritePoseKey> retired;
+  fast_lio::takeRetiredWritePoses(ikdtree, retired);
+}
+
 // nearest: each scan point's map neighbours from the measurement model's last search.
 void map_incremental(const std::vector<PointVector> & nearest,
                      fast_lio::TimeAdmissionAccounting * observer,
@@ -3202,6 +3232,7 @@ void map_incremental(const std::vector<PointVector> & nearest,
     std::move(PointToAdd), std::move(PointNoNeedDownsample), map_insert_delay_scans, std::move(provenance));
   if (!ready) {
     add_point_size = 0;
+    fast_lio::applyStagedMapReach(ikdtree);  // the batch is held back; the deletion staged with the write runs now
     return;
   }
   PointToAdd = std::move(ready->first);
@@ -5010,6 +5041,7 @@ private:
 #endif
     const bool kept_prior =
       rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_);
+    map_reach_.noteWritten();  // the rebuilt map is seeded from this scan
     const auto prior =
       fast_lio::priorMapAfterReset(prior_map_installed_, kept_prior, params_.values().prior_map_freeze);
 #ifdef FASTLIO_TEST_HOOKS
@@ -5513,6 +5545,81 @@ private:
     p_imu->configureTiltReference(tilt);
   }
 
+  // The per-scan [SCAN] trace and the [DEGEN] line, while degeneracy_debug is on, after the scan's update and before
+  // its map write: before is the state the update started from, degraded the scan's degraded verdict, map_write
+  // whether this scan commits a map write and reach the radius it deletes beyond (m). The map fields are the map
+  // after the previous write: mdel the voxels the reach deletion removed since the last trace, mvox the live voxels;
+  // with map point identity on, wlive the live write poses and rread the write poses among this scan's effective
+  // correspondences' neighbours.
+  void traceScan(const state_ikfom & before, bool degraded, bool map_write, double reach)
+  {
+    const fast_lio::MeasurementTelemetry & measured = measurement_.telemetry();
+    const double lidar_correction = (state_point.pos - before.pos).norm();
+    const double body_speed = state_point.vel.norm();
+    const double dvel = (state_point.vel - before.vel).norm();
+    const double dba = (state_point.ba - before.ba).norm();
+    const double dbg = (state_point.bg - before.bg).norm();
+    // Rotation applied by the lidar update (world frame): total angle and its yaw part.
+    const Eigen::AngleAxisd upd_rot(state_point.rot.toRotationMatrix() * before.rot.toRotationMatrix().transpose());
+    const double drot_deg = upd_rot.angle() * 180.0 / M_PI;
+    const double dyaw_deg = upd_rot.angle() * upd_rot.axis()(2) * 180.0 / M_PI;
+    // Online lidar→IMU extrinsic estimate (deg) — to see whether it converges and where.
+    const V3D ex_eul = SO3ToEuler(state_point.offset_R_L_I);
+    // Per-scan trace (every scan): lidar end time, IMU samples covering the
+    // scan and their max stamp gap, correspondence count, far-field
+    // fraction, and the update's state deltas — for correlating FE
+    // instabilities against the input stream offline.
+    {
+      double imu_gap_max = 0.0;
+      for (size_t k = 1; k < Measures.imu.size(); ++k) {
+        const double dt = get_time_sec(Measures.imu[k]->header.stamp) - get_time_sec(Measures.imu[k - 1]->header.stamp);
+        if (dt > imu_gap_max)
+          imu_gap_max = dt;
+      }
+      // Translation observability along the travel direction: mean cos² between the
+      // effective plane normals and the world-frame velocity direction (1 = every
+      // plane faces the motion, 0 = all planes parallel to it → along-track unobservable);
+      // plus normalized min/max eigenvalues of M and the weakest horizontal direction.
+      double obs_along = -1.0, obs_emin = 0.0, obs_emax = 0.0, obs_hmin = 0.0;
+      if (effct_feat_num > 0) {
+        const double n = static_cast<double>(effct_feat_num);
+        const Eigen::Vector3d vw(state_point.vel[0], state_point.vel[1], state_point.vel[2]);
+        if (vw.norm() > kHealthSpeedGate) {
+          const Eigen::Vector3d d = vw.normalized();
+          obs_along = d.dot(measured.pos_obs_M * d) / n;
+        }
+        obs_emin = measured.pos_obs_eig_min / n;
+        obs_emax = measured.pos_obs_eig_max / n;
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es2(measured.pos_obs_M.topLeftCorner<2, 2>());
+        obs_hmin = es2.eigenvalues()(0) / n;
+      }
+      const fast_lio::MapTrace map = fast_lio::takeMapTrace(ikdtree);
+      std::cerr << std::fixed << std::setprecision(3) << "[SCAN] t=" << lidar_end_time
+                << " imu_n=" << Measures.imu.size() << " imu_gap=" << imu_gap_max << " pts=" << feats_down_size
+                << " effct=" << effct_feat_num << " far=" << scan_far_frac << " speed=" << body_speed
+                << " dvel=" << dvel << " corr=" << lidar_correction << " posZ=" << state_point.pos[2]
+                << " deg=" << (degraded ? 1 : 0) << " along=" << obs_along << " emin=" << obs_emin
+                << " emax=" << obs_emax << " hmin=" << obs_hmin << " drot=" << drot_deg << " dyaw=" << dyaw_deg
+                << " bgz=" << state_point.bg[2] << " exT=" << state_point.offset_T_L_I[0] << ","
+                << state_point.offset_T_L_I[1] << "," << state_point.offset_T_L_I[2] << " exR=" << ex_eul[0] << ","
+                << ex_eul[1] << "," << ex_eul[2] << " mapw=" << (map_write ? 1 : 0) << " mdel=" << map.removed_voxels
+                << " mvox=" << map.live_voxels << " mreach=" << reach;
+      if (fast_lio::mapPointIdentityStatus(ikdtree) == fast_lio::MapIdentityStatus::kOk)
+        std::cerr << " wlive=" << map.live_write_poses << " rread=" << measurement_.effectiveWritePoses();
+      std::cerr << " res=";
+      for (int b = 0; b < fast_lio::MeasurementTelemetry::kResBins; ++b)
+        std::cerr << (b ? "," : "") << measured.res_bin_n[b] << ":"
+                  << (measured.res_bin_n[b] ? std::sqrt(measured.res_bin_ss[b] / measured.res_bin_n[b]) * 1000.0 : 0.0);
+      std::cerr << std::endl;
+    }
+    if (lidar_correction > 0.2 || body_speed > 1.5 || dvel > 0.3 || dba > 0.05 || dbg > 0.01 || effct_feat_num < 200 ||
+        measured.pos_obs_z_weak > 0.7) {
+      std::cerr << "[DEGEN] effct=" << effct_feat_num << " corr=" << lidar_correction << "m speed=" << body_speed
+                << " dvel=" << dvel << " dba=" << dba << " dbg=" << dbg << " z_weak=" << measured.pos_obs_z_weak
+                << " posZ=" << state_point.pos[2] << "m" << std::endl;
+    }
+  }
+
   void timer_callback()
   {
     if (custodyInput_ && custodyInput_->failed())
@@ -5667,6 +5774,7 @@ private:
       if (async_map_en)
         joinMapAdd(observer);
       t_join = omp_get_wtime();
+      dropRetiredWritePoses();
       installPriorMap();
 #ifdef USE_IVOX
       // Capacity is a silent failure mode: once the grid is full every new voxel costs the
@@ -5709,17 +5817,8 @@ private:
       feats_down_body->height = 1;
       feats_down_body->is_dense = true;
       t1 = omp_get_wtime();
-      /*** Engulfment telemetry: far-field fraction of the raw downsampled scan ***/
-      if (feats_down_size > 0) {
-        int far_cnt = 0;
-        const double far_r2 = p.guard_engulf_far_range * p.guard_engulf_far_range;
-        for (int i = 0; i < feats_down_size; i++) {
-          const PointType & pb = feats_down_body->points[i];
-          if (pb.x * pb.x + pb.y * pb.y > far_r2)
-            ++far_cnt;
-        }
-        scan_far_frac = static_cast<double>(far_cnt) / feats_down_size;
-      }
+      /*** Engulfment telemetry (far-field fraction of the raw downsampled scan) and the scan's range ***/
+      map_reach_.measureScan(measureDownsampledScan(p.guard_engulf_far_range));
       /*** initialize the map kdtree ***/
 #ifdef USE_IVOX
       if (ikdtree.empty())
@@ -5731,6 +5830,7 @@ private:
           observer->add(observer->map_gates[3]);
         RCLCPP_INFO(this->get_logger(), "Initialize the map kdtree");
         if (feats_down_size > 5) {
+          map_reach_.noteWritten();  // this scan seeds the map
           // --- Prior map preload (Scheme 1) ---
           if (!prior_map_pcd_.empty()) {
             // 1. Inject initial pose into EKF if provided. Only on the as-delivered path:
@@ -6887,71 +6987,26 @@ private:
         flio_in_degraded, recovery_match, fast_lio::traceNs(Measures.lidar_beg_time), anchor_in.end_ns);
       anchorTraceAfterStep();
 
+      /*** The map write this scan commits, decided before the trace reports it ***/
+      // Mapping pause gate: when operator has disabled mapping (via
+      // /lio_slam/set_mapping_enabled in the PGO node), skip ikd-tree
+      // growth so the prior map isn't polluted by stationary frames or
+      // teleport segments (elevator).  EKF and odometry publishing
+      // continue normally.
+      // prior_map_freeze: with a prior map installed the operator can ask for pure
+      // localization — the delivered map is the only map, and live scans stop being added
+      // to it. Without it the map is neither: the prior owns the cells it covers and live
+      // scans fill the gaps between them.
+      const bool frozen_by_prior = p.prior_map_freeze && prior_map_installed_;
+      const bool map_enabled = mapping_enabled.load(std::memory_order_relaxed);
+      const bool map_write = map_enabled && !flio_map_frozen && !frozen_by_prior;
+      if (map_write)
+        map_reach_.noteWritten();
+      const double map_reach_radius = map_reach_.radius(DET_RANGE, fast_lio::mapVoxelEdge(ikdtree));
+
       /*** Optional degeneracy diagnostics ***/
-      if (degeneracy_debug) {
-        const double lidar_correction = (state_point.pos - pos_before_update).norm();
-        const double body_speed = state_point.vel.norm();
-        const double dvel = (state_point.vel - state_before_update.vel).norm();
-        const double dba = (state_point.ba - state_before_update.ba).norm();
-        const double dbg = (state_point.bg - state_before_update.bg).norm();
-        // Rotation applied by the lidar update (world frame): total angle and its yaw part.
-        const Eigen::AngleAxisd upd_rot(state_point.rot.toRotationMatrix() *
-                                        state_before_update.rot.toRotationMatrix().transpose());
-        const double drot_deg = upd_rot.angle() * 180.0 / M_PI;
-        const double dyaw_deg = upd_rot.angle() * upd_rot.axis()(2) * 180.0 / M_PI;
-        // Online lidar→IMU extrinsic estimate (deg) — to see whether it converges and where.
-        const V3D ex_eul = SO3ToEuler(state_point.offset_R_L_I);
-        // Per-scan trace (every scan): lidar end time, IMU samples covering the
-        // scan and their max stamp gap, correspondence count, far-field
-        // fraction, and the update's state deltas — for correlating FE
-        // instabilities against the input stream offline.
-        {
-          double imu_gap_max = 0.0;
-          for (size_t k = 1; k < Measures.imu.size(); ++k) {
-            const double dt =
-              get_time_sec(Measures.imu[k]->header.stamp) - get_time_sec(Measures.imu[k - 1]->header.stamp);
-            if (dt > imu_gap_max)
-              imu_gap_max = dt;
-          }
-          // Translation observability along the travel direction: mean cos² between the
-          // effective plane normals and the world-frame velocity direction (1 = every
-          // plane faces the motion, 0 = all planes parallel to it → along-track unobservable);
-          // plus normalized min/max eigenvalues of M and the weakest horizontal direction.
-          double obs_along = -1.0, obs_emin = 0.0, obs_emax = 0.0, obs_hmin = 0.0;
-          if (effct_feat_num > 0) {
-            const double n = static_cast<double>(effct_feat_num);
-            const Eigen::Vector3d vw(state_point.vel[0], state_point.vel[1], state_point.vel[2]);
-            if (vw.norm() > kHealthSpeedGate) {
-              const Eigen::Vector3d d = vw.normalized();
-              obs_along = d.dot(measured.pos_obs_M * d) / n;
-            }
-            obs_emin = measured.pos_obs_eig_min / n;
-            obs_emax = measured.pos_obs_eig_max / n;
-            Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es2(measured.pos_obs_M.topLeftCorner<2, 2>());
-            obs_hmin = es2.eigenvalues()(0) / n;
-          }
-          std::cerr << std::fixed << std::setprecision(3) << "[SCAN] t=" << lidar_end_time
-                    << " imu_n=" << Measures.imu.size() << " imu_gap=" << imu_gap_max << " pts=" << feats_down_size
-                    << " effct=" << effct_feat_num << " far=" << scan_far_frac << " speed=" << body_speed
-                    << " dvel=" << dvel << " corr=" << lidar_correction << " posZ=" << state_point.pos[2]
-                    << " deg=" << (flio_in_degraded ? 1 : 0) << " along=" << obs_along << " emin=" << obs_emin
-                    << " emax=" << obs_emax << " hmin=" << obs_hmin << " drot=" << drot_deg << " dyaw=" << dyaw_deg
-                    << " bgz=" << state_point.bg[2] << " exT=" << state_point.offset_T_L_I[0] << ","
-                    << state_point.offset_T_L_I[1] << "," << state_point.offset_T_L_I[2] << " exR=" << ex_eul[0] << ","
-                    << ex_eul[1] << "," << ex_eul[2] << " res=";
-          for (int b = 0; b < fast_lio::MeasurementTelemetry::kResBins; ++b)
-            std::cerr << (b ? "," : "") << measured.res_bin_n[b] << ":"
-                      << (measured.res_bin_n[b] ? std::sqrt(measured.res_bin_ss[b] / measured.res_bin_n[b]) * 1000.0
-                                                : 0.0);
-          std::cerr << std::endl;
-        }
-        if (lidar_correction > 0.2 || body_speed > 1.5 || dvel > 0.3 || dba > 0.05 || dbg > 0.01 ||
-            effct_feat_num < 200 || measured.pos_obs_z_weak > 0.7) {
-          std::cerr << "[DEGEN] effct=" << effct_feat_num << " corr=" << lidar_correction << "m speed=" << body_speed
-                    << " dvel=" << dvel << " dba=" << dba << " dbg=" << dbg << " z_weak=" << measured.pos_obs_z_weak
-                    << " posZ=" << state_point.pos[2] << "m" << std::endl;
-        }
-      }
+      if (degeneracy_debug)
+        traceScan(state_before_update, flio_in_degraded, map_write, map_reach_radius);
 
       /*** Wheel velocity update (after ICP, constrains along-track drift) ***/
       if (p.wheel_odom_en)
@@ -7003,19 +7058,8 @@ private:
       if (frontend_observation_en)
         publishFrontendObservation(true);
 
-      /*** add the feature points to map kdtree ***/
+      /*** add the feature points to map kdtree, then delete what this scan left out of reach ***/
       t3 = omp_get_wtime();
-      // Mapping pause gate: when operator has disabled mapping (via
-      // /lio_slam/set_mapping_enabled in the PGO node), skip ikd-tree
-      // growth so the prior map isn't polluted by stationary frames or
-      // teleport segments (elevator).  EKF and odometry publishing
-      // above continue normally.
-      // prior_map_freeze: with a prior map installed the operator can ask for pure
-      // localization — the delivered map is the only map, and live scans stop being added
-      // to it. Without it the map is neither: the prior owns the cells it covers and live
-      // scans fill the gaps between them.
-      const bool frozen_by_prior = p.prior_map_freeze && prior_map_installed_;
-      const bool map_enabled = mapping_enabled.load(std::memory_order_relaxed);
       if (observer) {
         if (!map_enabled)
           observer->add(observer->map_gates[0]);
@@ -7024,7 +7068,8 @@ private:
         if (frozen_by_prior)
           observer->add(observer->map_gates[2]);
       }
-      if (map_enabled && !flio_map_frozen && !frozen_by_prior) {
+      if (map_write) {
+        fast_lio::stageMapReach(ikdtree, pos_lid, map_reach_radius);
         map_incremental(measurement_.nearestPoints(), observer, prior_map_installed_);
         anchorTraceMapUpdated();
       }
@@ -7355,6 +7400,9 @@ private:
   // Only the default mutually-exclusive FE callback group writes this POD. The map worker never receives it.
   fast_lio::TimeAdmissionAccounting admission_{};
   fast_lio::FrontendMeasurement measurement_{params_.values()};  // the filter's measurement model; kf holds its address
+  // The farthest range a written scan has reached in this run, which sets the map's reach radius (map_reach.hpp).
+  // Scan thread only; a map rebuild does not reset it.
+  fast_lio::MapReach map_reach_;
   // The wheel update's samples and counts. The callbacks fill it through wheel_speed_input under mtx_twist; the scan
   // thread reads it under mtx_twist and keeps its slip-window IMU history and counts without a lock.
   fast_lio::WheelSpeedInput wheel_speed_;

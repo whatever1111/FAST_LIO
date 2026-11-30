@@ -157,6 +157,61 @@ TEST(AsyncMapReset, EveryBatchOfAMultiScanDelayIsDiscarded)
   expectResetWaitsForTheWorker(3);
 }
 
+// The reach deletion staged with the batch the worker is inserting runs with that batch, before the reset that waits
+// for it, and the reset forgets the centre it was staged from: the first request after it looks at the whole map.
+TEST(AsyncMapReset, TheDeletionStagedWithAnInFlightBatchRunsBeforeTheResetForgetsItsCentre)
+{
+  using namespace std::chrono_literals;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool entered = false;
+  bool release = false;
+  prepareMap(true);
+  feats_down_size = 1;
+  fast_lio_test::beforeMapAdd = [&] {
+    std::unique_lock<std::mutex> lock(mutex);
+    entered = true;
+    cv.notify_all();
+    cv.wait(lock, [&] { return release; });
+  };
+  startMapWorker();
+  // The scan at x = 30 writes with its request from there: the original point at x = 1 is out of a 10 m reach.
+  ikdtree.stageReach(Eigen::Vector3d(30.0, 0.0, 0.0), 10.0);
+  auto inFlight = pointAt(30.0f);
+  PointVector direct;
+  dispatchMapAdd(inFlight, direct);
+  bool workerEntered;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    workerEntered = cv.wait_for(lock, 5s, [&] { return entered; });
+  }
+  auto reset = std::async(std::launch::async, [&] {
+    int before = 0;
+    rebuildLocalMapStorage(before, 0);  // fixture cloud: no staging scan
+    return before;
+  });
+  const auto resetWhileBlocked = reset.wait_for(50ms);
+  // Always release and join before assertions can abort the fixture.
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    release = true;
+  }
+  cv.notify_all();
+  const int before = reset.get();
+  stopMapWorker();
+  fast_lio_test::beforeMapAdd = {};
+
+  ASSERT_TRUE(workerEntered);
+  EXPECT_EQ(resetWhileBlocked, std::future_status::timeout);
+  EXPECT_EQ(before, 1) << "the in-flight point alone: its deletion took the original point before the reset";
+  EXPECT_EQ(ikdtree.size(), 1);  // the rebuild scan at x = 50
+  EXPECT_EQ(ikdtree.applyStagedReach(), 0u) << "the reset leaves no request behind";
+  // From the centre staged before the reset, with no travel since: the request looks at the whole map.
+  ikdtree.stageReach(Eigen::Vector3d(30.0, 0.0, 0.0), 5.0);
+  EXPECT_EQ(ikdtree.applyStagedReach(), 1u);
+  EXPECT_EQ(ikdtree.size(), 0);
+}
+
 // FLIO_ASYNC_MAP=0: map_incremental inserts on the scan thread, so there is no worker to
 // wait for; the reset still discards the delayed batches before it rebuilds.
 void expectResetWithoutTheWorker(int delayScans)

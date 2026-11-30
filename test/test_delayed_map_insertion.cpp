@@ -1,12 +1,15 @@
 #include <pcl/point_types.h>
 
+#include <algorithm>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 #include <thread>
 #include <vector>
 
 #include "delayed_map_insertion.hpp"
 #include "ivox/ivox.hpp"
+#include "map_point_identity.hpp"
 
 namespace
 {
@@ -279,4 +282,214 @@ TEST(MapProvenance, AFrameSequenceOutsideTheRecordWidthIsUnlabelled)
   EXPECT_TRUE(disabled.direct_index.empty());
   EXPECT_EQ(disabled.downsampled_index.capacity(), 0u);
   EXPECT_EQ(disabled.direct_index.capacity(), 0u);
+}
+
+// --- Write poses (IVox::liveWritePoses(), takeRetiredWritePoses()) and the reach request ---
+
+namespace
+{
+using Poses = std::vector<fast_lio::WritePoseKey>;
+constexpr std::size_t kWholeRing = std::numeric_limits<std::size_t>::max();
+
+Map identityMap(std::size_t max_voxels = 1000)
+{
+  Map map;
+  map.Init(0.3f, 26, 50, max_voxels);
+  map.set_downsample_param(0.3f);
+  EXPECT_TRUE(map.enablePointIdentity());
+  return map;
+}
+
+// One scan's committed write as the node makes it: its downsampled points at xs and its direct ones at direct_xs,
+// labelled with the scan's frame sequence.
+void write(Map & map, std::uint64_t frame, const std::vector<float> & xs, const std::vector<float> & direct_xs = {})
+{
+  auto provenance = fast_lio::beginScanProvenance(true, frame, xs.size() + direct_xs.size());
+  Cloud downsampled, direct;
+  for (float x : xs) {
+    provenance.noteDownsampled(static_cast<int>(downsampled.size()));
+    downsampled.push_back(point(x).front());
+  }
+  for (float x : direct_xs) {
+    provenance.noteDirect(static_cast<int>(direct.size()));
+    direct.push_back(point(x).front());
+  }
+  map.stagePointProvenance(std::move(provenance));
+  map.addStagedPoints(downsampled, direct);
+}
+
+Poses takeRetired(Map & map)
+{
+  Poses out;
+  map.takeRetiredWritePoses(out);
+  return out;
+}
+
+Poses byFrame(Poses poses)
+{
+  std::sort(poses.begin(), poses.end(), [](const auto & a, const auto & b) { return a.frame_seq < b.frame_seq; });
+  return poses;
+}
+
+fast_lio::WritePoseKey incremental(std::uint32_t frame, std::uint32_t generation)
+{
+  return {frame, generation, fast_lio::MapPointOrigin::kScanIncremental};
+}
+}  // namespace
+
+TEST(MapWritePoses, OnlyAnAdmittedPointKeepsItsWritePoseLive)
+{
+  Map map = identityMap();
+  const auto g = map.mapGeneration();
+  write(map, 1, {1.0f, 1.1f});  // 1.1 lands in 1.0's fine cell: deduplicated, not counted
+  EXPECT_EQ(map.liveWritePoses(), 1u);
+  EXPECT_TRUE(takeRetired(map).empty());
+  write(map, 2, {1.05f});  // the only point of scan 2 is deduplicated too: it retires as its batch ends
+  EXPECT_EQ(takeRetired(map), (Poses{incremental(2, g)}));
+  write(map, 3, {});  // a committed write without points retires as well
+  EXPECT_EQ(takeRetired(map), (Poses{incremental(3, g)}));
+  EXPECT_EQ(map.liveWritePoses(), 1u);
+  // Scan 1 holds one point, not two: deleting the voxel that holds it retires it.
+  EXPECT_EQ(map.removeBeyond(Eigen::Vector3d(100.0, 0.0, 0.0), 1.0, kWholeRing), 1u);
+  EXPECT_EQ(map.liveWritePoses(), 0u);
+  EXPECT_EQ(takeRetired(map), (Poses{incremental(1, g)}));
+  EXPECT_TRUE(takeRetired(map).empty()) << "taking empties the list";
+  EXPECT_EQ(map.retiredWritePoses(), 3u) << "cumulative";
+}
+
+TEST(MapWritePoses, AWritePoseRetiresOnceWhenTheLastVoxelHoldingItGoes)
+{
+  {  // the reach deletion
+    Map map = identityMap();
+    const auto g = map.mapGeneration();
+    write(map, 1, {1.0f, 5.0f});
+    write(map, 2, {9.0f});
+    // From x = 0 a radius of 3 leaves 5.0 and 9.0 out of reach: scan 1 keeps its voxel at 1.0.
+    EXPECT_EQ(map.removeBeyond(Eigen::Vector3d::Zero(), 3.0, kWholeRing), 2u);
+    EXPECT_EQ(takeRetired(map), (Poses{incremental(2, g)}));
+    EXPECT_EQ(map.liveWritePoses(), 1u);
+    EXPECT_EQ(map.removeBeyond(Eigen::Vector3d(100.0, 0.0, 0.0), 1.0, kWholeRing), 1u);
+    EXPECT_EQ(takeRetired(map), (Poses{incremental(1, g)}));
+    map.clear();
+    EXPECT_TRUE(takeRetired(map).empty()) << "a retired write pose does not retire again";
+  }
+  {  // capacity eviction
+    Map map = identityMap(2);
+    const auto g = map.mapGeneration();
+    write(map, 1, {1.0f});
+    write(map, 2, {5.0f});
+    write(map, 3, {9.0f});  // at capacity: scan 1's voxel, the oldest, is evicted
+    EXPECT_EQ(takeRetired(map), (Poses{incremental(1, g)}));
+    EXPECT_EQ(map.liveWritePoses(), 2u);
+  }
+  {  // clearLive(), then clear() through Build()
+    Map map = identityMap();
+    const auto g = map.mapGeneration();
+    write(map, 1, {1.0f});
+    write(map, 2, {5.0f, 9.0f});
+    map.clearLive();
+    EXPECT_EQ(byFrame(takeRetired(map)), (Poses{incremental(1, g), incremental(2, g)}));
+    EXPECT_EQ(map.liveWritePoses(), 0u);
+    write(map, 3, {1.0f});
+    auto seed = point(20.0f);
+    map.Build(seed, fast_lio::seedLabel(4));
+    EXPECT_EQ(takeRetired(map), (Poses{incremental(3, g + 1)}));
+    EXPECT_EQ(map.liveWritePoses(), 1u) << "the build's own seed pose";
+    map.Build(seed, fast_lio::seedLabel(5));
+    EXPECT_EQ(takeRetired(map), (Poses{{4, g + 2, fast_lio::MapPointOrigin::kScanSeed}}));
+    EXPECT_EQ(map.retiredWritePoses(), 4u);
+  }
+}
+
+TEST(MapWritePoses, AScanPointLeftInAPinnedVoxelKeepsItsWritePoseLive)
+{
+  Map map = identityMap();
+  const auto g = map.mapGeneration();
+  auto prior = point(1.0f);
+  map.AddPinnedPoints(prior);
+  write(map, 1, {7.0f}, {1.05f});  // the direct point skips the dedup and joins the pinned voxel
+  ASSERT_TRUE(contains(map, 1.05f));
+  map.clearLive();
+  EXPECT_EQ(map.liveWritePoses(), 1u);
+  EXPECT_TRUE(takeRetired(map).empty());
+  map.clearPinned();
+  EXPECT_EQ(takeRetired(map), (Poses{incremental(1, g)}));
+  EXPECT_EQ(map.liveWritePoses(), 0u);
+}
+
+TEST(MapWritePoses, WithIdentityOffThereAreNone)
+{
+  Map map;
+  map.Init(0.3f, 26, 50, 2);
+  map.set_downsample_param(0.3f);
+  write(map, 1, {1.0f});
+  write(map, 2, {});
+  write(map, 3, {5.0f});
+  write(map, 4, {9.0f});  // evicts
+  EXPECT_EQ(map.liveWritePoses(), 0u);
+  EXPECT_EQ(map.removeBeyond(Eigen::Vector3d(100.0, 0.0, 0.0), 1.0, kWholeRing), 2u);
+  map.clearLive();
+  auto seed = point(1.0f);
+  map.Build(seed, fast_lio::seedLabel(5));
+  EXPECT_EQ(map.liveWritePoses(), 0u);
+  map.clear();
+  EXPECT_TRUE(takeRetired(map).empty());
+  EXPECT_EQ(map.retiredWritePoses(), 0u);
+}
+
+TEST(MapWritePoses, TheWorkerThreadKeepsTheSameMapAndWritePoses)
+{
+  Map sync = identityMap(), worker = identityMap();
+  for (int frame = 1; frame <= 16; ++frame) {
+    const float x = 1.5f * static_cast<float>(frame);
+    Cloud downsampled, direct;
+    downsampled.push_back(point(x).front());
+    downsampled.push_back(point(x + 0.6f).front());
+    direct.push_back(point(x + 0.31f).front());
+    for (Map * map : {&sync, &worker}) {
+      auto provenance = fast_lio::beginScanProvenance(true, frame, 3);
+      provenance.noteDownsampled(0);
+      provenance.noteDownsampled(1);
+      provenance.noteDirect(0);
+      map->stagePointProvenance(std::move(provenance));
+      map->stageReach(Eigen::Vector3d(x, 0.0, 0.0), 4.0);  // the map trails the scans by four metres
+    }
+    sync.addStagedPoints(downsampled, direct);
+    std::thread thread([&] { worker.addStagedPoints(downsampled, direct); });
+    thread.join();
+    EXPECT_EQ(sync.liveWritePoses(), worker.liveWritePoses()) << frame;
+    EXPECT_EQ(sync.liveVoxels(), worker.liveVoxels()) << frame;
+    EXPECT_EQ(sync.size(), worker.size()) << frame;
+    EXPECT_EQ(takeRetired(sync), takeRetired(worker)) << frame;
+  }
+  EXPECT_GT(sync.reachRemovedVoxels(), 0u) << "the deletion must have run for this to test anything";
+  EXPECT_GT(sync.retiredWritePoses(), 0u);
+  EXPECT_EQ(sync.reachRemovedVoxels(), worker.reachRemovedVoxels());
+  EXPECT_EQ(sync.retiredWritePoses(), worker.retiredWritePoses());
+  for (int frame = 1; frame <= 16; ++frame) {
+    const float x = 1.5f * static_cast<float>(frame);
+    for (float at : {x, x + 0.31f, x + 0.6f})
+      EXPECT_EQ(contains(sync, at), contains(worker, at)) << at;
+  }
+}
+
+TEST(DelayedMapInsertion, AReachRequestRunsAfterItsWriteOrAloneWhenTheBatchIsHeldBack)
+{
+  Map map;
+  map.Init(0.3f, 26, 50, 1000);
+  map.set_downsample_param(0.3f);
+  auto old = point(1.0f);
+  map.Add_Points(old, true);
+  // The write at x = 20 with its request from there: the voxel at 1 goes, the new one stays.
+  map.stageReach(Eigen::Vector3d(20.0, 0.0, 0.0), 5.0);
+  Cloud downsampled = point(20.0f), direct;
+  map.addStagedPoints(downsampled, direct);
+  EXPECT_FALSE(contains(map, 1.0f));
+  EXPECT_TRUE(contains(map, 20.0f));
+  EXPECT_EQ(map.applyStagedReach(), 0u) << "it ran with its write";
+  // A scan whose batch the delay queue holds back writes nothing, and its request still runs.
+  map.stageReach(Eigen::Vector3d(40.0, 0.0, 0.0), 5.0);
+  EXPECT_EQ(map.applyStagedReach(), 1u);
+  EXPECT_FALSE(contains(map, 20.0f));
+  EXPECT_EQ(map.reachRemovedVoxels(), 2u);
 }

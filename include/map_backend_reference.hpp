@@ -126,6 +126,65 @@ int addStagedPoints(KD_TREE<PointType> & map, Points & downsampled, Points & dir
   map.Add_Points(direct, false);
   return added;
 }
+// The reach deletion (ivox.hpp, map_reach.hpp). ikd-Tree bounds its map with its own FOV box deletion instead, so
+// none of these does anything there; its voxel edge of 0 gives an infinite reach radius.
+template<typename PointType>
+double mapVoxelEdge(const lio_ivox::IVox<PointType> & map)
+{
+  return map.voxelEdge();
+}
+template<typename PointType>
+double mapVoxelEdge(const KD_TREE<PointType> &)
+{
+  return 0.0;
+}
+template<typename PointType>
+void stageMapReach(lio_ivox::IVox<PointType> & map, const Eigen::Vector3d & centre, double radius)
+{
+  map.stageReach(centre, radius);
+}
+template<typename PointType>
+void stageMapReach(KD_TREE<PointType> &, const Eigen::Vector3d &, double)
+{}
+template<typename PointType>
+std::size_t applyStagedMapReach(lio_ivox::IVox<PointType> & map)
+{
+  return map.applyStagedReach();
+}
+template<typename PointType>
+std::size_t applyStagedMapReach(KD_TREE<PointType> &)
+{
+  return 0;
+}
+
+// What the [SCAN] trace reports of the map: the voxels the reach deletion removed since the last take, the live
+// voxels and the live write poses. Taken on the scan thread after joining the map worker.
+struct MapTrace
+{
+  std::size_t removed_voxels = 0;
+  std::size_t live_voxels = 0;
+  std::size_t live_write_poses = 0;
+};
+template<typename PointType>
+MapTrace takeMapTrace(lio_ivox::IVox<PointType> & map)
+{
+  return {map.takeReachRemovedVoxels(), map.liveVoxels(), map.liveWritePoses()};
+}
+template<typename PointType>
+MapTrace takeMapTrace(KD_TREE<PointType> &)
+{
+  return {};
+}
+// The write poses retired since the last take, appended to out (see IVox::takeRetiredWritePoses()).
+template<typename PointType>
+void takeRetiredWritePoses(lio_ivox::IVox<PointType> & map, std::vector<WritePoseKey> & out)
+{
+  map.takeRetiredWritePoses(out);
+}
+template<typename PointType>
+void takeRetiredWritePoses(KD_TREE<PointType> &, std::vector<WritePoseKey> &)
+{}
+
 template<typename PointType, typename Points>
 MapIdentityStatus nearestSearchIdentified(lio_ivox::IVox<PointType> & map,
                                           const PointType & point,

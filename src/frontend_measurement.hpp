@@ -157,6 +157,9 @@ public:
   }
   /// The last evaluation's effective points, body frame.
   const PointCloudXYZI & effectCloud() const { return scratch_.laserCloudOri; }
+  /// kOk: the distinct write poses (WritePoseKey) among the neighbours of the last evaluation's effective points;
+  /// 0 otherwise. For the [SCAN] trace, on the scan thread after the scan's update.
+  std::size_t effectiveWritePoses() const;
 
 private:
   const FrontendParams & params_;

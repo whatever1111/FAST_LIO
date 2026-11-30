@@ -653,3 +653,37 @@ TEST(IvoxIdentity, AReinstalledPriorMapIsANewBatch)
     expectIdentity(ids[0], Origin::kPrior, 2, i, g);
   }
 }
+
+TEST(IvoxLayering, TheReachDeletionNeverTakesAPinnedVoxel)
+{
+  Ivox v = makeIvox(1000);
+  Cloud near = lattice(0.0f, 4);
+  Cloud covered = lattice(50.0f, 2);  // live first, so it has a sweep entry, then covered by the prior map
+  ASSERT_EQ(v.Add_Points(near, true), 4);
+  ASSERT_EQ(v.Add_Points(covered, true), 2);
+  Cloud cover = lattice(50.25f, 2);  // the same voxels, other fine cells: they become pinned
+  Cloud prior = lattice(100.0f, 3);
+  v.AddPinnedPoints(cover);
+  v.AddPinnedPoints(prior);
+  ASSERT_EQ(v.pinnedVoxels(), 5u);
+  ASSERT_EQ(v.liveVoxels(), 4u);
+  const std::size_t whole_ring = std::numeric_limits<std::size_t>::max();
+  // Every pinned voxel is out of reach from the origin, the live ones are within it.
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d::Zero(), 10.0, whole_ring), 0u);
+  EXPECT_EQ(v.pinnedVoxels(), 5u);
+  EXPECT_EQ(v.size(), 11);
+  // From far away only the live tier goes.
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(1000.0, 0.0, 0.0), 10.0, whole_ring), 4u);
+  EXPECT_EQ(v.pinnedVoxels(), 5u);
+  EXPECT_EQ(v.liveVoxels(), 0u);
+  EXPECT_EQ(v.size(), 7);
+  for (const Cloud * cloud : {&covered, &cover, &prior}) {
+    for (const auto & p : *cloud) {
+      Cloud found;
+      std::vector<float> sqdist;
+      v.Nearest_Search(p, 1, found, sqdist);
+      ASSERT_EQ(found.size(), 1u);
+      EXPECT_NEAR(sqdist[0], 0.0f, 1e-6f) << "pinned point at x=" << p.x << " was deleted";
+    }
+  }
+}

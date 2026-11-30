@@ -18,6 +18,7 @@
 #include <iostream>
 #include <iterator>
 #include <omp.h>
+#include <robin_hood/robin_hood.h>
 #include <so3_math.h>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "correspondence_compaction.hpp"
 #include "correspondence_gate.hpp"
 #include "degeneracy_policy.hpp"
+#include "map_point_identity.hpp"
 #include "rp_consider.hpp"
 
 #ifdef FASTLIO_TEST_HOOKS
@@ -634,4 +636,21 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
     fast_lio_test::afterHModelExit(fast_lio_test::hModelExit(telemetry_, inputs, outputs, data.valid));
 #endif
   telemetry_.solve_time += omp_get_wtime() - solve_start_;
+}
+
+std::size_t fast_lio::FrontendMeasurement::effectiveWritePoses() const
+{
+  if (scratch_.identity_status != fast_lio::MapIdentityStatus::kOk)
+    return 0;
+  robin_hood::unordered_flat_set<fast_lio::WritePoseKey, fast_lio::WritePoseKeyHash> poses;
+  const std::size_t count = std::min(scratch_.point_selected_surf.size(), scratch_.Nearest_Identities.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!scratch_.point_selected_surf[i])
+      continue;
+    for (const auto & id : scratch_.Nearest_Identities[i]) {
+      if (const auto pose = fast_lio::writePoseOf(id))
+        poses.insert(*pose);
+    }
+  }
+  return poses.size();
 }

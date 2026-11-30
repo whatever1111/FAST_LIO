@@ -1,14 +1,19 @@
 // How many points a voxel ends up holding — the relation the per-voxel reserve is sized from —
-// and which of them the entry view shows.
+// which of them the entry view shows, and which voxels the reach deletion takes.
 
 #include <pcl/point_types.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
+#include <random>
 #include <vector>
 
 #include "ivox/ivox.hpp"
+#include "map_reach.hpp"
 
 namespace
 {
@@ -468,4 +473,264 @@ TEST(IvoxEntryView, CountsTheCallersFramesOnlyWhileOpen)
   v.countEntryViewFrame();
   v.EndEntryView();
   EXPECT_EQ(v.entryViewFrames(), 0u);
+}
+
+// --- Reach deletion (removeBeyond(), map_reach.hpp) ----------------------------------------
+
+namespace
+{
+constexpr std::size_t kWholeRing = std::numeric_limits<std::size_t>::max();
+
+// One point per 1 m voxel (fineGrid) at x = x0, x0 + 1, ..., in that order: with x0 = 0.5 each point is its voxel's
+// centre, so the distances the deletion goes by are the points' own.
+Cloud row(int n, float x0 = 0.5f)
+{
+  std::vector<std::array<float, 3>> xyz;
+  for (int i = 0; i < n; ++i)
+    xyz.push_back({x0 + static_cast<float>(i), 0.5f, 0.5f});
+  return cloudOf(xyz);
+}
+
+bool holds(const Ivox & v, float x)
+{
+  Cloud near;
+  std::vector<float> sqdist;
+  v.Nearest_Search(pointAt(x, 0.5f, 0.5f), 1, near, sqdist);
+  return !near.empty() && sqdist.front() < 1e-6f;
+}
+}  // namespace
+
+TEST(IvoxReach, DeletesTheVoxelsBeyondTheRadiusAndFreesTheirCells)
+{
+  Ivox v = fineGrid();
+  Cloud points = row(10);
+  ASSERT_EQ(v.Add_Points(points, true), 10);
+  // From x = 0.5 a radius of 4.5 reaches the centres up to x = 5: 0.5 ... 4.5 stay, 5.5 ... 9.5 go.
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(0.5, 0.5, 0.5), 4.5, kWholeRing), 5u);
+  EXPECT_EQ(v.liveVoxels(), 5u);
+  EXPECT_EQ(v.size(), 5);
+  for (int i = 0; i < 10; ++i)
+    EXPECT_EQ(holds(v, i + 0.5f), i < 5) << i;
+  EXPECT_EQ(v.reachRemovedVoxels(), 5u);
+  EXPECT_EQ(v.takeReachRemovedVoxels(), 5u);
+  EXPECT_EQ(v.takeReachRemovedVoxels(), 0u);
+  EXPECT_EQ(v.reachRemovedVoxels(), 5u) << "cumulative";
+  // The deleted voxels' fine cells are free: the same points go back in, the kept ones are still deduplicated.
+  Cloud again = row(10);
+  EXPECT_EQ(v.Add_Points(again, true), 5);
+  for (int i = 0; i < 10; ++i)
+    EXPECT_TRUE(holds(v, i + 0.5f)) << i;
+}
+
+TEST(IvoxReach, ARequestLooksAtItsQuotaAndTheNextGoesOnFromThere)
+{
+  Ivox v = fineGrid();
+  Cloud points = row(10);
+  ASSERT_EQ(v.Add_Points(points, true), 10);
+  const Eigen::Vector3d centre(0.5, 0.5, 0.5);
+  // The first five entries are within a radius of 4.5, the last five beyond it.
+  EXPECT_EQ(v.removeBeyond(centre, 4.5, 5), 0u) << "five looks: the first five entries only";
+  EXPECT_EQ(v.removeBeyond(centre, 4.5, 3), 3u) << "the next request goes on from the sixth";
+  for (int i = 5; i < 8; ++i)
+    EXPECT_FALSE(holds(v, i + 0.5f)) << i;
+  EXPECT_TRUE(holds(v, 8.5f));
+  EXPECT_TRUE(holds(v, 9.5f));
+  EXPECT_EQ(v.removeBeyond(centre, 4.5, 0), 0u) << "a quota of 0 looks at nothing";
+  EXPECT_EQ(v.removeBeyond(centre, 4.5, 2), 2u);
+  EXPECT_EQ(v.liveVoxels(), 5u);
+}
+
+TEST(IvoxReach, AsManyLooksAsTheRingHasEntriesLookAtEveryEntryWhereverTheCursorStood)
+{
+  Ivox v = fineGrid();
+  Cloud points = row(10);
+  ASSERT_EQ(v.Add_Points(points, true), 10);
+  // Leave the cursor mid-ring: four entries looked at, all within reach.
+  ASSERT_EQ(v.removeBeyond(Eigen::Vector3d(0.5, 0.5, 0.5), 100.0, 4), 0u);
+  // From x = 6 a radius of 3 leaves out x = 0.5, 1.5, 2.5 (passed by the cursor) and 9.5 (not yet): ten looks in three
+  // requests reach all four, the ones that leave on the way before the cursor comes round and after.
+  const Eigen::Vector3d centre(6.0, 0.5, 0.5);
+  std::size_t removed = 0;
+  for (std::size_t quota : {3u, 3u, 4u})
+    removed += v.removeBeyond(centre, 3.0, quota);
+  EXPECT_EQ(removed, 4u);
+  for (int i = 0; i < 10; ++i)
+    EXPECT_EQ(holds(v, i + 0.5f), i >= 3 && i <= 8) << i;
+  // One request looks at an entry once: a quota beyond the ring does not go round twice.
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(100.5, 0.5, 0.5), 1.0, kWholeRing), 6u);
+  EXPECT_EQ(v.liveVoxels(), 0u);
+}
+
+TEST(IvoxReach, TheQuotaIsTheTravelsShareOfASweepCycle)
+{
+  Ivox v = fineGrid();
+  Cloud points = row(12);
+  ASSERT_EQ(v.Add_Points(points, true), 12);
+  const double cycle = fast_lio::mapReachSweepCycle(v.voxelEdge());
+  EXPECT_DOUBLE_EQ(cycle, 2.0 * std::sqrt(3.0));
+  // The first request has no travel to go by and looks at the whole ring (all within reach here).
+  Eigen::Vector3d centre(0.5, 0.5, 0.5);
+  v.stageReach(centre, 100.0);
+  EXPECT_EQ(v.applyStagedReach(), 0u);
+  EXPECT_EQ(v.applyStagedReach(), 0u) << "a staged request runs once";
+  // With a radius of 0.01 from points between the voxel centres, whatever a request looks at goes.
+  centre.x() += 0.2 * cycle;  // ceil(12 * 0.2) = 3
+  v.stageReach(centre, 0.01);
+  EXPECT_EQ(v.applyStagedReach(), 3u);
+  v.stageReach(centre, 0.01);  // standing still
+  EXPECT_EQ(v.applyStagedReach(), 0u);
+  centre.y() += 0.4 * cycle;  // ceil(9 * 0.4) = 4
+  v.stageReach(centre, 0.01);
+  EXPECT_EQ(v.applyStagedReach(), 4u);
+  centre.z() += cycle;  // a whole cycle: the rest
+  v.stageReach(centre, 0.01);
+  EXPECT_EQ(v.applyStagedReach(), 5u);
+  EXPECT_EQ(v.liveVoxels(), 0u);
+}
+
+TEST(IvoxReach, AfterAResetTheFirstRequestLooksAtTheWholeRing)
+{
+  for (int reset = 0; reset < 3; ++reset) {
+    Ivox v = fineGrid();
+    Cloud points = row(8);
+    ASSERT_EQ(v.Add_Points(points, true), 8);
+    v.stageReach(Eigen::Vector3d(0.5, 0.5, 0.5), 100.0);
+    ASSERT_EQ(v.applyStagedReach(), 0u);
+    v.stageReach(Eigen::Vector3d(0.6, 0.5, 0.5), 0.01);  // staged before the reset: dropped with it
+    Cloud fresh = row(8);
+    if (reset == 0) {
+      v.clear();
+      v.Add_Points(fresh, true);
+    } else if (reset == 1) {
+      v.clearLive();
+      v.Add_Points(fresh, true);
+    } else {
+      v.Build(fresh);
+    }
+    EXPECT_EQ(v.applyStagedReach(), 0u) << reset;
+    // 0.1 m from the last centre would look at one entry; after the reset there is no last centre.
+    v.stageReach(Eigen::Vector3d(0.6, 0.5, 0.5), 0.01);
+    EXPECT_EQ(v.applyStagedReach(), 8u) << reset;
+  }
+}
+
+TEST(IvoxReach, AnEvictedVoxelsEntryIsDroppedAndItsReturnIsDeletedOnce)
+{
+  Ivox v = fineGrid(3);
+  Cloud first = row(3);  // x = 0.5, 1.5, 2.5: the ring's first entries
+  ASSERT_EQ(v.Add_Points(first, true), 3);
+  Cloud fourth = row(1, 3.5f);  // at capacity: x = 0.5 is evicted and its entry stays behind
+  ASSERT_EQ(v.Add_Points(fourth, true), 1);
+  Cloud back = row(1);  // x = 0.5 comes back (x = 1.5 is evicted): a second entry for the same key
+  ASSERT_EQ(v.Add_Points(back, true), 1);
+  ASSERT_EQ(v.evictedVoxels(), 2u);
+  ASSERT_EQ(v.liveVoxels(), 3u);
+  // All out of reach: each live voxel goes once, the stale entries without a deletion.
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(100.5, 0.5, 0.5), 1.0, kWholeRing), 3u);
+  EXPECT_EQ(v.reachRemovedVoxels(), 3u);
+  EXPECT_EQ(v.liveVoxels(), 0u);
+  EXPECT_EQ(v.size(), 0);
+  EXPECT_EQ(v.evictedVoxels(), 2u);
+  // The ring is empty now, and the map takes the points again.
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(100.5, 0.5, 0.5), 1.0, kWholeRing), 0u);
+  Cloud refill = row(3);
+  EXPECT_EQ(v.Add_Points(refill, true), 3);
+}
+
+TEST(IvoxReach, AnUnusableRequestOrAnEmptyMapDeletesNothing)
+{
+  Ivox empty = fineGrid();
+  EXPECT_EQ(empty.removeBeyond(Eigen::Vector3d::Zero(), 1.0, kWholeRing), 0u);
+  empty.stageReach(Eigen::Vector3d::Zero(), 1.0);
+  EXPECT_EQ(empty.applyStagedReach(), 0u);
+  EXPECT_EQ(empty.liveVoxels(), 0u);
+
+  Ivox v = fineGrid();
+  Cloud points = row(4);
+  ASSERT_EQ(v.Add_Points(points, true), 4);
+  const Eigen::Vector3d far(100.5, 0.5, 0.5);
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (double radius : {inf, -inf, nan, 0.0, -1.0})
+    EXPECT_EQ(v.removeBeyond(far, radius, kWholeRing), 0u) << radius;
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(nan, 0.5, 0.5), 1.0, kWholeRing), 0u);
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(inf, 0.5, 0.5), 1.0, kWholeRing), 0u);
+  EXPECT_EQ(v.removeBeyond(far, 1.0, 0), 0u);
+  // The radius map_reach.hpp gives for an unusable input (here an edge of 0, as for ikd-Tree) deletes nothing either.
+  EXPECT_EQ(v.removeBeyond(far, fast_lio::mapReachRadius(60.0, 30.0, 0.0), kWholeRing), 0u);
+  EXPECT_EQ(v.liveVoxels(), 4u);
+  EXPECT_EQ(v.reachRemovedVoxels(), 0u);
+  EXPECT_EQ(v.removeBeyond(far, 1.0, kWholeRing), 4u) << "the same map does delete for a usable request";
+}
+
+// The deletion cannot change the current scan's registration: every query within range R of the lidar origin finds
+// exactly the neighbours it found before, at the deployed geometry, in a random map that reaches well past the radius.
+TEST(IvoxReach, NoQueryWithinRangeLosesOrGainsANeighbour)
+{
+  std::mt19937 rng(20261130u);
+  std::uniform_real_distribution<double> unit(-1.0, 1.0);
+  for (int trial = 0; trial < 3; ++trial) {
+    Ivox v;
+    v.Init(0.3f, 26, 50, 2000000);
+    v.set_downsample_param(0.3f);
+    const double range = 6.0;
+    const Eigen::Vector3d origin(unit(rng), unit(rng), unit(rng));
+    Cloud points;
+    for (int i = 0; i < 80000; ++i) {
+      const Eigen::Vector3d p = origin + 10.0 * Eigen::Vector3d(unit(rng), unit(rng), unit(rng));
+      points.push_back(pointAt(static_cast<float>(p.x()), static_cast<float>(p.y()), static_cast<float>(p.z())));
+    }
+    v.Add_Points(points, true);
+    // Queries inside the range, half of them on its boundary where the margin is thinnest.
+    std::vector<pcl::PointXYZ> queries;
+    while (queries.size() < 4000) {
+      Eigen::Vector3d d(unit(rng), unit(rng), unit(rng));
+      if (d.norm() > 1.0 || d.norm() < 1e-3)
+        continue;
+      if (queries.size() % 2 == 0)
+        d.normalize();
+      const Eigen::Vector3d q = origin + range * d * (1.0 - 1e-6);
+      queries.push_back(pointAt(static_cast<float>(q.x()), static_cast<float>(q.y()), static_cast<float>(q.z())));
+    }
+    std::vector<Cloud> before(queries.size());
+    std::vector<std::vector<float>> before_d(queries.size());
+    for (std::size_t i = 0; i < queries.size(); ++i)
+      v.Nearest_Search(queries[i], 5, before[i], before_d[i]);
+    const std::size_t voxels = v.liveVoxels();
+    const double radius = fast_lio::mapReachRadius(range, range, v.voxelEdge());
+    const std::size_t removed = v.removeBeyond(origin, radius, kWholeRing);
+    ASSERT_GT(removed, voxels / 4) << "the map must reach well past the radius for this to test anything";
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+      Cloud after;
+      std::vector<float> after_d;
+      v.Nearest_Search(queries[i], 5, after, after_d);
+      ASSERT_EQ(after.size(), before[i].size()) << trial << " " << i;
+      for (std::size_t j = 0; j < after.size(); ++j)
+        EXPECT_EQ(std::memcmp(&after[j], &before[i][j], sizeof(after[j])), 0) << trial << " " << i << " " << j;
+      EXPECT_EQ(after_d, before_d[i]) << trial << " " << i;
+    }
+  }
+}
+
+TEST(IvoxEntryView, AVoxelOutOfReachLeavesTheViewAndTheOthersKeepTheirs)
+{
+  Ivox v = fineGrid();
+  Cloud base = cloudOf({{0.15f, 0.5f, 0.5f}, {5.15f, 0.5f, 0.5f}});
+  ASSERT_EQ(v.Add_Points(base, true), 2);
+  ASSERT_TRUE(v.BeginEntryView());
+  Cloud later = cloudOf({{0.35f, 0.5f, 0.5f}, {5.35f, 0.5f, 0.5f}});  // both voxels grow after the opening
+  ASSERT_EQ(v.Add_Points(later, true), 2);
+  const auto kept = pointAt(0.2f, 0.5f, 0.5f), gone = pointAt(5.2f, 0.5f, 0.5f);
+  ASSERT_EQ(nearestXs(v, kept, true), (std::vector<float>{0.15f}));
+  ASSERT_EQ(nearestXs(v, gone, true), (std::vector<float>{5.15f}));
+  // From x = 0.5 a radius of 3 leaves the voxel centred at x = 5.5 out of reach.
+  ASSERT_EQ(v.removeBeyond(Eigen::Vector3d(0.5, 0.5, 0.5), 3.0, kWholeRing), 1u);
+  EXPECT_EQ(nearestXs(v, kept, true), (std::vector<float>{0.15f})) << "what the view held of the kept voxel";
+  EXPECT_EQ(nearestXs(v, kept, false), (std::vector<float>{0.15f, 0.35f}));
+  EXPECT_TRUE(nearestXs(v, gone, true).empty()) << "deleted: gone from the view with the map";
+  // It comes back as a voxel created after the opening.
+  Cloud back = cloudOf({{5.15f, 0.5f, 0.5f}});
+  ASSERT_EQ(v.Add_Points(back, true), 1);
+  EXPECT_TRUE(nearestXs(v, gone, true).empty());
+  EXPECT_EQ(nearestXs(v, gone, false), (std::vector<float>{5.15f}));
 }

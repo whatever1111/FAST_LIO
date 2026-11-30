@@ -669,6 +669,12 @@ ${sanitizer_tests}
                                                                  ${PCL_INCLUDE_DIRS} ${EIGEN3_INCLUDE_DIR})
     target_link_libraries(test_ivox_voxel_occupancy ${PCL_LIBRARIES})
   endif()
+  # Pure header, no dependencies: how far from the lidar a map voxel can still be matched, and how much of the map
+  # each scan's reach deletion checks.
+  ament_add_gtest(test_map_reach test/test_map_reach.cpp)
+  if(TARGET test_map_reach)
+    target_include_directories(test_map_reach PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
   # Pure header over the map backend's entry view: the re-anchor gate's evidence by
   # h_share_model's correspondence rules, blind to what the map took in since the view opened.
   ament_add_gtest(test_recovery_view_match test/test_recovery_view_match.cpp)

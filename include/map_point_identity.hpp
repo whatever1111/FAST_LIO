@@ -38,6 +38,39 @@ struct MapPointIdentity
 static_assert(sizeof(MapPointIdentity) == 16);
 static_assert(std::is_standard_layout_v<MapPointIdentity> && std::is_trivially_copyable_v<MapPointIdentity>);
 
+// The write pose a scan point entered the map from: its scan, the map generation it entered and whether it seeded the
+// map or was added to it. A write pose is live while the map holds at least one of its points.
+struct WritePoseKey
+{
+  std::uint32_t frame_seq = 0;
+  std::uint32_t generation = 0;
+  MapPointOrigin origin = MapPointOrigin::kUnlabelled;  // kScanSeed or kScanIncremental
+
+  bool operator==(const WritePoseKey & other) const
+  {
+    return frame_seq == other.frame_seq && generation == other.generation && origin == other.origin;
+  }
+};
+
+struct WritePoseKeyHash
+{
+  std::size_t operator()(const WritePoseKey & key) const
+  {
+    const std::uint64_t packed = (static_cast<std::uint64_t>(key.frame_seq) << 32) ^
+                                 (static_cast<std::uint64_t>(key.generation) << 2) ^
+                                 static_cast<std::uint64_t>(key.origin);
+    return static_cast<std::size_t>(packed * 0x9E3779B97F4A7C15ull);  // Fibonacci hashing spreads the packed bits
+  }
+};
+
+// Prior and unlabelled points have no write pose.
+inline std::optional<WritePoseKey> writePoseOf(const MapPointIdentity & id)
+{
+  if ((id.origin != MapPointOrigin::kScanSeed && id.origin != MapPointOrigin::kScanIncremental) || id.frame_seq == 0)
+    return std::nullopt;
+  return WritePoseKey{id.frame_seq, id.generation, id.origin};
+}
+
 enum class MapIdentityStatus : std::uint8_t
 {
   kOk = 0,

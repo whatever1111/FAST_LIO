@@ -3,12 +3,14 @@
 
 #include <pcl/point_types.h>
 
+#include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
 #include <vector>
 
 #include "map_backend_reference.hpp"
+#include "map_reach.hpp"
 
 namespace
 {
@@ -165,4 +167,47 @@ TEST(MapBackendReference, IvoxSeedsCarryTheScanThatBuiltThem)
     EXPECT_EQ(ids[0].frame_seq, 12u);
     EXPECT_EQ(ids[0].point_index, i);
   }
+}
+
+// The reach deletion is iVox's: ikd-Tree bounds its map with its own box deletion, so there its voxel edge of 0 gives
+// an infinite reach radius and every reach call leaves the map and the trace as they were.
+TEST(MapBackendReference, OnlyIvoxDeletesWhatIsOutOfReach)
+{
+  const Eigen::Vector3d far(1000.0, 0.0, 0.0);
+  std::vector<fast_lio::WritePoseKey> retired;
+
+  auto tree = std::make_unique<KdTree>();
+  tree->Build(ground());
+  const int held = tree->size();
+  EXPECT_TRUE(std::isinf(fast_lio::MapReach().radius(60.0, fast_lio::mapVoxelEdge(*tree))));
+  fast_lio::stageMapReach(*tree, far, 1.0);
+  EXPECT_EQ(fast_lio::applyStagedMapReach(*tree), 0u);
+  EXPECT_EQ(tree->size(), held);
+  const auto tree_trace = fast_lio::takeMapTrace(*tree);
+  EXPECT_EQ(tree_trace.removed_voxels, 0u);
+  EXPECT_EQ(tree_trace.live_voxels, 0u);
+  EXPECT_EQ(tree_trace.live_write_poses, 0u);
+  fast_lio::takeRetiredWritePoses(*tree, retired);
+  EXPECT_TRUE(retired.empty());
+
+  Ivox map;
+  configure(&map);
+  ASSERT_EQ(fast_lio::enableMapPointIdentity(map, true), fast_lio::MapIdentityStatus::kOk);
+  auto points = ground();
+  fast_lio::buildScanMap(map, points, 12);
+  EXPECT_DOUBLE_EQ(fast_lio::mapVoxelEdge(map), 0.5);
+  const std::size_t voxels = map.liveVoxels();
+  ASSERT_GT(voxels, 0u);
+  EXPECT_EQ(fast_lio::takeMapTrace(map).live_write_poses, 1u);
+  fast_lio::stageMapReach(map, far, 1.0);
+  EXPECT_EQ(fast_lio::applyStagedMapReach(map), voxels);
+  EXPECT_FALSE(fast_lio::mapBackendHoldsPoints(map));
+  const auto trace = fast_lio::takeMapTrace(map);
+  EXPECT_EQ(trace.removed_voxels, voxels);
+  EXPECT_EQ(trace.live_voxels, 0u);
+  EXPECT_EQ(trace.live_write_poses, 0u);
+  EXPECT_EQ(fast_lio::takeMapTrace(map).removed_voxels, 0u) << "the trace takes what it reports";
+  fast_lio::takeRetiredWritePoses(map, retired);
+  ASSERT_EQ(retired.size(), 1u);
+  EXPECT_EQ(retired[0], (fast_lio::WritePoseKey{12, 1, fast_lio::MapPointOrigin::kScanSeed}));
 }

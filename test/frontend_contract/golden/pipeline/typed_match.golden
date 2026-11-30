@@ -1,5 +1,5 @@
 # frontend contract golden: pipeline/typed_match
-# fork_sha: d3a197e0c03598bfb5a077a8876e12dd3b4edb84
+# fork_sha: 7cdc821060f663455f9959cb8452059056820a0f
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
@@ -651,7 +651,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[0.99289814077350358,0,0,0.11896756721277964] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=1 snapshot=36 revision=6 scan=18 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=1 legacy_flags=0 present_mask=143 true_mask=139 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2752500000 effective_ns=2750000000 state_until_ns=2952500000 hr_until_ns=2950000000
 odom stamp_ns=2750000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0.11896756721277964,0.99289814077350358]

@@ -1,5 +1,5 @@
 # frontend contract golden: pipeline/imu_invalid_scan_hole
-# fork_sha: bbf0f7d9c350eddde34c977148033bf0be93945d
+# fork_sha: 7cdc821060f663455f9959cb8452059056820a0f
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
@@ -189,7 +189,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=7 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1652500000 effective_ns=1650000000 state_until_ns=1852500000 hr_until_ns=0
 odom stamp_ns=1650000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -224,7 +224,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=8 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1752500000 effective_ns=1750000000 state_until_ns=1952500000 hr_until_ns=0
 odom stamp_ns=1750000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -259,7 +259,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=9 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1852500000 effective_ns=1850000000 state_until_ns=2052500000 hr_until_ns=0
 odom stamp_ns=1850000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -294,7 +294,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=10 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1952499999 effective_ns=1950000000 state_until_ns=2152499999 hr_until_ns=0
 odom stamp_ns=1950000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -348,7 +348,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=12 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2152499999 effective_ns=2149999999 state_until_ns=2352499999 hr_until_ns=0
 odom stamp_ns=2149999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -383,7 +383,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=13 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2252499998 effective_ns=2250000000 state_until_ns=2452499998 hr_until_ns=0
 odom stamp_ns=2250000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -418,7 +418,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=14 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2352500000 effective_ns=2349999999 state_until_ns=2552500000 hr_until_ns=0
 odom stamp_ns=2349999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -453,7 +453,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=15 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2452500000 effective_ns=2449999999 state_until_ns=2652500000 hr_until_ns=0
 odom stamp_ns=2449999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -488,7 +488,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=16 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2552500000 effective_ns=2549999999 state_until_ns=2752500000 hr_until_ns=0
 odom stamp_ns=2549999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -523,7 +523,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=17 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2652499999 effective_ns=2649999999 state_until_ns=2852499999 hr_until_ns=0
 odom stamp_ns=2649999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -558,7 +558,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=18 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2752500000 effective_ns=2750000000 state_until_ns=2952500000 hr_until_ns=0
 odom stamp_ns=2750000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -593,7 +593,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=19 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2852500000 effective_ns=2849999999 state_until_ns=3052500000 hr_until_ns=0
 odom stamp_ns=2849999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -628,7 +628,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=20 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2952500000 effective_ns=2949999999 state_until_ns=3152500000 hr_until_ns=0
 odom stamp_ns=2949999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -663,7 +663,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=21 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3052500000 effective_ns=3049999999 state_until_ns=3252500000 hr_until_ns=0
 odom stamp_ns=3049999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -699,7 +699,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=22 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3152499999 effective_ns=3149999999 state_until_ns=3352499999 hr_until_ns=0
 odom stamp_ns=3149999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -735,7 +735,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=23 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3252499998 effective_ns=3250000000 state_until_ns=3452499998 hr_until_ns=0
 odom stamp_ns=3250000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -770,7 +770,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=24 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3352500000 effective_ns=3349999999 state_until_ns=3552500000 hr_until_ns=0
 odom stamp_ns=3349999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -806,7 +806,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=25 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3452500000 effective_ns=3449999999 state_until_ns=3652500000 hr_until_ns=0
 odom stamp_ns=3449999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -854,7 +854,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=26 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4052500000 effective_ns=4049999999 state_until_ns=4252500000 hr_until_ns=0
 odom stamp_ns=4049999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -889,7 +889,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=27 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4152499998 effective_ns=4149999999 state_until_ns=4352499998 hr_until_ns=0
 odom stamp_ns=4149999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -924,7 +924,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=28 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4252500000 effective_ns=4250000000 state_until_ns=4452500000 hr_until_ns=0
 odom stamp_ns=4250000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -959,7 +959,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=29 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4352500000 effective_ns=4349999999 state_until_ns=4552500000 hr_until_ns=0
 odom stamp_ns=4349999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -994,7 +994,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=30 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4452499998 effective_ns=4450000000 state_until_ns=4652499998 hr_until_ns=0
 odom stamp_ns=4450000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1029,7 +1029,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=31 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4552500000 effective_ns=4549999999 state_until_ns=4752500000 hr_until_ns=0
 odom stamp_ns=4549999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1064,7 +1064,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=32 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4652499998 effective_ns=4649999999 state_until_ns=4852499998 hr_until_ns=0
 odom stamp_ns=4649999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1099,7 +1099,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=33 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4752500000 effective_ns=4750000000 state_until_ns=4952500000 hr_until_ns=0
 odom stamp_ns=4750000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1134,7 +1134,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=34 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4852500000 effective_ns=4849999999 state_until_ns=5052500000 hr_until_ns=0
 odom stamp_ns=4849999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1169,7 +1169,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=35 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=4952499998 effective_ns=4950000000 state_until_ns=5152499998 hr_until_ns=0
 odom stamp_ns=4950000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1205,7 +1205,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=36 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=5052500000 effective_ns=5049999999 state_until_ns=5252500000 hr_until_ns=0
 odom stamp_ns=5049999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1241,7 +1241,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=37 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=5152499998 effective_ns=5149999999 state_until_ns=5352499998 hr_until_ns=0
 odom stamp_ns=5149999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1276,7 +1276,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=38 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=5252500000 effective_ns=5250000000 state_until_ns=5452500000 hr_until_ns=0
 odom stamp_ns=5250000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
@@ -1312,7 +1312,7 @@ record.act have=0 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
-record.update map_updated=1 have_update=1 dp=0 dq=0
+record.update map_updated=0 have_update=1 dp=0 dq=0
 record.reference present=0 snapshot=0 revision=0 scan=39 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=5352500000 effective_ns=5349999999 state_until_ns=5552500000 hr_until_ns=0
 odom stamp_ns=5349999999 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]

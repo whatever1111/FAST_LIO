@@ -2875,11 +2875,14 @@ constexpr std::size_t kFarScansAfterNearField = 5;
 constexpr std::size_t kVerificationOpens = kEngulfReleaseScans - 1;
 constexpr std::size_t kNearFieldVerifying = kVerificationOpens + 2;
 
-// Parked and anchored in front of the fixture's far strip, on the real gate and the guard's natural verdict. Two
-// near-field scans latch the engulfment guard: the first one is only counted, is not degraded and goes into the
-// map. Far scans release the guard; the verification's first two scans are far scans, its third is a near-field
-// scan, which matches the near points the first one left in the map, and far scans follow. Input-driven slots, as
-// inputScenario's, with the per-scan trace on for map_updated.
+// Parked and anchored in front of the fixture's far strip, on the real gate and the guard's natural verdict. The
+// first scan after the warm-up is a near-field scan. It commits the anchor, which nothing uses before the next scan,
+// so no rest is proven yet and it goes into the map; the guard only counts it, and the far scans after it clear the
+// count. Two near-field scans then latch the engulfment guard: the first one is only counted and is not degraded,
+// and parked on the usable anchor neither goes into the map. Far scans release the guard; the verification's first
+// two scans are far scans, its third is a near-field scan, which matches the near points the first scan after the
+// warm-up left in the map, and far scans follow. Input-driven slots, as inputScenario's, with the per-scan trace on
+// for map_updated.
 Scenario nearFieldDuringVerification(bool require_guard_clear)
 {
   Scenario s = baseParams(require_guard_clear ? "near_field_rule_on" : "near_field_rule_off", true);
@@ -2887,7 +2890,8 @@ Scenario nearFieldDuringVerification(bool require_guard_clear)
   productReanchorGate(s);
   if (require_guard_clear)
     setParam(s, rclcpp::Parameter("reanchor_require_guard_clear", true));
-  append(s, 5, slot(Phase::kBefore, Imu::kStatic, Guard::kNatural));
+  append(s, 1, slot(Phase::kBefore, Imu::kStatic, Guard::kNatural, Cloud::kNearField));
+  append(s, 4, slot(Phase::kBefore, Imu::kStatic, Guard::kNatural));
   append(s, 2, slot(Phase::kEvent, Imu::kStatic, Guard::kNatural, Cloud::kNearField));
   append(s, static_cast<int>(kNearFieldVerifying), slot(Phase::kAfter, Imu::kStatic, Guard::kNatural));
   append(s, 1, slot(Phase::kAfter, Imu::kStatic, Guard::kNatural, Cloud::kNearField));
@@ -3819,6 +3823,19 @@ Scenario parkedThenMovingOff()
     s.steps.push_back(step(Phase::kAnchorStatic, Imu::kStatic, Guard::kHealthy, {0.0, 0.0, 0.0}));
   for (int i = 1; i <= kMovingOffScans; ++i)
     s.steps.push_back(step(Phase::kAfter, Imu::kMoving, Guard::kHealthy, {kMovingOffStep * i, 0.0, 0.0}));
+  return s;
+}
+
+// nearFieldDuringVerification, then moving off along x as parkedThenMovingOff does, in Phase::kLater: scans that
+// have moved, which go into the map once the gate has opened it. The guard's verdict is fixed healthy on them, so
+// whether the map takes them is the gate's doing.
+constexpr int kNearFieldMovingOffScans = 2;
+Scenario nearFieldThenMovingOff(bool require_guard_clear)
+{
+  Scenario s = nearFieldDuringVerification(require_guard_clear);
+  s.name += "_moving_off";
+  for (int i = 1; i <= kNearFieldMovingOffScans; ++i)
+    s.steps.push_back(step(Phase::kLater, Imu::kMoving, Guard::kHealthy, {kMovingOffStep * i, 0.0, 0.0}));
   return s;
 }
 
@@ -5253,18 +5270,25 @@ TEST(AnchorLifecycleGate, TheScanThatDeclaresLostReportsItAlthoughItsResetReArms
   }
 }
 
-// What both arms of nearFieldDuringVerification share up to the near-field scan: parked on a valid anchor; the first
-// near-field scan counted, not degraded and put into the map, the second latching the guard; the far scans blind
-// until the one that releases the guard opens the verification; the next one verifying; and the near-field scan,
-// counted and not latched on, reaching a verifying gate.
+// What both arms of nearFieldDuringVerification share up to the near-field scan: parked on a valid anchor, with the
+// near points in the map from the scan that committed it; the first latching near-field scan counted and not
+// degraded, the second latching the guard, neither put into the map; the far scans blind until the one that
+// releases the guard opens the verification; the next one verifying; and the near-field scan, counted and not
+// latched on, reaching a verifying gate.
 void expectANearFieldScanReachesAVerifyingGate(const ChildResult & r)
 {
   ASSERT_NE(validAnchorAfter(r, Phase::kBefore), 0u);
+  const auto before = r.phase(Phase::kBefore);
+  ASSERT_FALSE(before.empty());
+  EXPECT_FALSE(before[0]->record.usable) << "the anchor this scan commits is not used before the next scan";
+  EXPECT_FALSE(before[0]->record.guard_degraded) << "a single near-field scan is no degradation";
+  EXPECT_TRUE(before[0]->record.map_updated) << "the near points the later near-field scans match";
   const auto latch = r.phase(Phase::kEvent);
   ASSERT_EQ(latch.size(), 2u);
   EXPECT_FALSE(latch[0]->record.guard_degraded) << "a single near-field scan is no degradation";
   EXPECT_EQ(latch[0]->record.gate_post, fast_lio::AnchorTraceGate::kHealthy);
-  EXPECT_TRUE(latch[0]->record.map_updated) << "the near points the later near-field scan matches";
+  EXPECT_TRUE(latch[0]->record.usable);
+  EXPECT_FALSE(latch[0]->record.map_updated) << "a parked scan on a usable anchor went into the map";
   EXPECT_TRUE(latch[1]->record.guard_degraded) << "the second near-field scan latches the guard";
   EXPECT_EQ(latch[1]->record.gate_post, fast_lio::AnchorTraceGate::kBlind);
   const auto after = r.phase(Phase::kAfter);
@@ -5293,12 +5317,27 @@ void expectReRegisteredOnlyOn(const ChildResult & r, const Observation & at)
   EXPECT_EQ(counterValue(r, "lost"), "0");
 }
 
+// The scans of nearFieldThenMovingOff that move off after the proof go into the map: the gate has opened it, and
+// they have moved, without an anchor.
+void expectTheScansMovingOffGoIntoTheMap(const ChildResult & r)
+{
+  const auto moving_off = r.phase(Phase::kLater);
+  ASSERT_EQ(moving_off.size(), static_cast<std::size_t>(kNearFieldMovingOffScans));
+  for (const auto * o : moving_off) {
+    EXPECT_EQ(o->record.gate_post, fast_lio::AnchorTraceGate::kHealthy) << "step " << o->step;
+    EXPECT_FALSE(o->record.usable) << "step " << o->step;
+    EXPECT_TRUE(o->record.map_updated) << "step " << o->step << ": a scan that moved off stayed out of the map";
+  }
+}
+
 // reanchor_require_guard_clear on, the guard's natural verdict. The verification's third scan is a near-field scan
 // that matches the frozen map, but the guard has counted it: it does not complete the proof, the map does not take
-// it and it is reported degraded. The streak starts again after it, and the third far scan re-registers.
+// it and it is reported degraded. The streak starts again after it, and the third far scan re-registers and opens
+// the map. Parked on the usable anchor, the scans up to the last far one stay out of it (parked_map_write.hpp); the
+// scans that move off after them go into it.
 TEST(AnchorLifecycleGate, ANearFieldScanDuringVerificationDoesNotThawTheMap)
 {
-  const Scenario scenario = nearFieldDuringVerification(true);
+  const Scenario scenario = nearFieldThenMovingOff(true);
   const ChildResult r = runScenario(scenario);
   SCOPED_TRACE(scenario.name + "\n" + describeRun(r));
   ASSERT_TRUE(r.ok());
@@ -5315,16 +5354,18 @@ TEST(AnchorLifecycleGate, ANearFieldScanDuringVerificationDoesNotThawTheMap)
     EXPECT_EQ(x.gate_post,
               i < reregisters ? fast_lio::AnchorTraceGate::kVerifying : fast_lio::AnchorTraceGate::kHealthy)
       << "step " << after[i]->step;
-    EXPECT_EQ(x.map_updated, i >= reregisters) << "step " << after[i]->step;
+    EXPECT_FALSE(x.map_updated) << "step " << after[i]->step << ": a parked scan on a usable anchor went into the map";
   }
+  expectTheScansMovingOffGoIntoTheMap(r);
   expectReRegisteredOnlyOn(r, *after[reregisters]);
 }
 
-// The same run with reanchor_require_guard_clear at its default: the near-field scan completes the proof and goes
-// into the map, as the gate did before the switch existed.
+// The same run with reanchor_require_guard_clear at its default: the near-field scan completes the proof and the
+// gate opens the map on it, as it did before the switch existed. Parked on the usable anchor, the scan itself and the
+// far scans after it stay out of the map (parked_map_write.hpp); the scans that move off after them go into it.
 TEST(AnchorLifecycleGate, WithTheRuleOffTheSameScanThawsTheMap)
 {
-  const Scenario scenario = nearFieldDuringVerification(false);
+  const Scenario scenario = nearFieldThenMovingOff(false);
   const ChildResult r = runScenario(scenario);
   SCOPED_TRACE(scenario.name + "\n" + describeRun(r));
   ASSERT_TRUE(r.ok());
@@ -5332,15 +5373,21 @@ TEST(AnchorLifecycleGate, WithTheRuleOffTheSameScanThawsTheMap)
   const auto after = r.phase(Phase::kAfter);
   const Observation & near_field = *after[kNearFieldVerifying];
   EXPECT_EQ(near_field.record.gate_post, fast_lio::AnchorTraceGate::kHealthy);
-  EXPECT_TRUE(near_field.record.map_updated);
+  EXPECT_FALSE(near_field.record.map_updated) << "a parked scan on a usable anchor went into the map";
   ASSERT_TRUE(near_field.odom_seen);
   EXPECT_EQ(odomFlags(near_field) & kFlagDegraded, 0u);
+  for (std::size_t i = kNearFieldVerifying + 1; i < after.size(); ++i) {
+    EXPECT_FALSE(after[i]->record.map_updated)
+      << "step " << after[i]->step << ": a parked scan on a usable anchor went into the map";
+  }
+  expectTheScansMovingOffGoIntoTheMap(r);
   expectReRegisteredOnlyOn(r, near_field);
 }
 
 // nearFieldThenFarTail with the rule off, then on. Each arm pins the output to the anchor and keeps the map frozen
-// from the scan that latches the guard to the scan that completes the proof; from that scan on the map grows and the
-// output is the scan's own. On, that is the third far scan after the near-field scan; off, the near-field scan itself,
+// from the scan that latches the guard to the scan that completes the proof; from that scan on the map is open again
+// and the output is the scan's own, though parked on the usable anchor no scan goes into the map
+// (parked_map_write.hpp). On, that is the third far scan after the near-field scan; off, the near-field scan itself,
 // reanchor_confirm_scans scans earlier. Neither arm is lost, resets the map, starts a recovery, ends the anchor or
 // moves the coordinate epoch on, and every scan is published, one scan period after the one before: the longest
 // stretch without a trusted pose in the verification is the delay of the proof, far inside reanchor_timeout_sec.
@@ -5368,7 +5415,7 @@ TEST(AnchorLifecycleGate, TheFarScansAfterTheNearFieldScanReRegisterOnceAndNothi
       const auto & x = o.record;
       const bool held = i < proof;
       const std::string at = "step " + std::to_string(o.step);
-      EXPECT_EQ(x.map_updated, !held) << at;
+      EXPECT_FALSE(x.map_updated) << at << ": a parked scan on a usable anchor went into the map";
       const auto gate = !held        ? fast_lio::AnchorTraceGate::kHealthy
                         : i < kOpens ? fast_lio::AnchorTraceGate::kBlind
                                      : fast_lio::AnchorTraceGate::kVerifying;
@@ -7057,7 +7104,9 @@ TEST(AnchorLifecycleReference, FaultExitEndsTheScanWithAnIndependentDdsObserver)
 
 // A delivered prior map is a tier of its own, so a reset keeps it: on both real callers, the gate's loss and the
 // runaway map reset, with the recovery policy off and on, and without the freeze request. The front end goes on
-// publishing after the reset, and grows the map again where the freeze is not requested.
+// publishing after the reset, and grows the map again where the freeze is not requested: the reset ends the anchor,
+// so the scans after it write until a new anchor is usable, and parked on that one the later scans stay out of the
+// map (parked_map_write.hpp).
 TEST(AnchorLifecycleReference, AResetKeepsThePriorMapTier)
 {
   ASSERT_TRUE(writePriorMap(priorMapPath()));
@@ -7107,8 +7156,16 @@ TEST(AnchorLifecycleReference, AResetKeepsThePriorMapTier)
         EXPECT_NE(health->hard_mask & 4u, 0u);
     }
     EXPECT_TRUE(result.observations.back().record.published);
-    if (!freeze)
-      EXPECT_TRUE(result.observations.back().record.map_updated);
+    if (!freeze) {
+      bool written = false;
+      for (const auto & observation : result.observations) {
+        if (observation.record.scan_seq <= reset->record.scan_seq)
+          continue;
+        EXPECT_EQ(observation.record.map_updated, !observation.record.usable) << "scan " << observation.record.scan_seq;
+        written = written || observation.record.map_updated;
+      }
+      EXPECT_TRUE(written) << "no scan after the reset went into the map";
+    }
   }
 }
 

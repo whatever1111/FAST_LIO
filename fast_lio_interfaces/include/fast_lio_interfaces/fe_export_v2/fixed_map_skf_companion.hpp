@@ -57,6 +57,8 @@ struct PinnedSlotEntry
   EndpointSummary endpoint;
   std::uint32_t refCount = 0;
   std::uint32_t trackerRefCount = 0;
+  // Live revision this slot was cloned at from a committed scan; 0 for a reconstructed (virtual) endpoint.
+  std::uint64_t liveRevisionAtClone = 0;
   // Causal IMU reconstruction metadata for virtual endpoints after a committed scan checkpoint.
   bool isVirtualPostCheckpoint = false;
   bool causalSharedNoiseFolded = true;
@@ -456,6 +458,8 @@ public:
   std::uint64_t coordinateEpoch() const noexcept { return coordinateEpoch_; }
   std::uint32_t mapGeneration() const noexcept { return mapGeneration_; }
   bool isInitialized() const noexcept { return initialized_; }
+  // Whether the live state currently carries an error source its covariance does not model.
+  SourceRelationship stochasticRelationship() const noexcept { return stochasticRelationship_; }
 
 private:
   bool validateTransitionResets(const EpochTransition & transition) const noexcept;
@@ -478,7 +482,10 @@ private:
   RelativeEvidenceV2 makeUnavailableEvidence(FrontendHealth health, UnavailableReason reason) const;
   RelativeEvidenceV2 buildPairwiseEvidence(const EndpointSummary & epA,
                                            const EndpointSummary & epB,
-                                           const PairwiseSlotBlocks & blocks) const;
+                                           const PairwiseSlotBlocks & blocks,
+                                           bool sameLiveClone) const;
+  bool hitsUnknownStochasticAnchor(const LidarUpdateWitness & witness) const noexcept;
+  void clearUnknownStochasticAnchors() noexcept;
   void computeAvailability(Availability & outAvail, UnavailableReason & outReason) const noexcept;
 
   CompanionConfig cfg_{};
@@ -491,6 +498,13 @@ private:
   bool thetaCapacityExceeded_ = false;
   bool priorMapActive_ = false;
   bool touchedPreEpochAnchor_ = false;
+  // The Stage 1 walking tilt window puts an error into the live state that P_LL does not model. It stays
+  // there until the live covariance is reset, and every spatial keyframe cloned meanwhile carries it too.
+  bool liveHasUnknownStochastic_ = false;
+  std::vector<std::uint8_t> slotHasUnknownStochastic_;
+  // Bumped whenever the live covariance or its mapping to the current endpoint changes. A committed-scan
+  // pin cloned at the current revision is the same random variable as the current endpoint.
+  std::uint64_t liveRevision_ = 1;
 
   std::uint64_t exportEpoch_ = 1;
   std::uint64_t coordinateEpoch_ = 1;
@@ -512,4 +526,7 @@ private:
 
 }  // namespace lio_slam_core::fe_export_v2
 
+// The inline definitions. That file includes this one back so that it also compiles when a consumer reaches it
+// first: the one intended include cycle, reported on this line in that case.
+// NOLINTNEXTLINE(misc-header-include-cycle)
 #include <fast_lio_interfaces/fe_export_v2/detail/fixed_map_skf_companion_impl.hpp>

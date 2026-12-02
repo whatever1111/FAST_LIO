@@ -32,11 +32,33 @@ void FrontendExportCompanionHost::resetSlots()
 void FrontendExportCompanionHost::onMapReset(std::uint32_t newMapGen, bool incrementCoordEpoch)
 {
   mapGeneration_ = newMapGen;
+  mapGenInitialized_ = true;
   ++exportEpoch_;
   if (incrementCoordEpoch)
     ++coordinateEpoch_;
   kfMgr_.clear();
   resetSlots();
+}
+
+void FrontendExportCompanionHost::onSameMapRecoveryCommitted(std::uint64_t newCoordinateEpoch)
+{
+  const std::uint64_t oldEpoch = exportEpoch_++;
+  coordinateEpoch_ = newCoordinateEpoch;
+  kfMgr_.breakFirstPassChain();
+  kfMgr_.retagActiveAnchorsOnGeneration(mapGeneration_, oldEpoch, exportEpoch_);
+}
+
+// The first generation seen is adopted, from a seed or from a published scan: a seed the map admitted no
+// point of is never announced, and the scans after it still anchor their writes. Any later change is a
+// rebuilt map, whatever the old one still held: its anchors and its overflow latch end with it.
+void FrontendExportCompanionHost::followMapGeneration(std::uint32_t mapGen)
+{
+  if (!mapGenInitialized_) {
+    mapGenInitialized_ = true;
+    mapGeneration_ = mapGen;
+  } else if (mapGen != mapGeneration_) {
+    onMapReset(mapGen, false);
+  }
 }
 
 int FrontendExportCompanionHost::createAnchor(const fe::AnchorScanContext & ctx)
@@ -61,9 +83,7 @@ void FrontendExportCompanionHost::onSeedCommitted(std::uint64_t scanSeq,
 {
   if (!mapFrameSeq(scanSeq))
     return;
-  if (mapGen != mapGeneration_ && kfMgr_.activeAnchorCount() > 0)
-    onMapReset(mapGen, false);
-  mapGeneration_ = mapGen;
+  followMapGeneration(mapGen);
   const fe::WritePoseKey key{scanSeq, mapGen, static_cast<std::uint8_t>(MapPointOrigin::kScanSeed)};
   if (overflowLatched_ || kfMgr_.hasWritePoseBatch(key))
     return;
@@ -105,6 +125,7 @@ void FrontendExportCompanionHost::afterPublished(const FrontendMeasurement & mea
                                                  PublishedWitnessScan scan,
                                                  bool debug)
 {
+  followMapGeneration(scan.anchor.currentMapGeneration);
   scan.anchor.currentExportEpoch = exportEpoch_;
   frameBlocks_.scanSeq = scan.scanSeq;
   frameBlocks_.exportEpoch = exportEpoch_;

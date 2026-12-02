@@ -558,6 +558,7 @@ void saveCommittedWitness(MeasurementScratch & scratch, const MeasurementInputs 
   scratch.linearRot = state.rot.toRotationMatrix();
   scratch.linearExtrinsicPos = state.offset_T_L_I;
   scratch.linearExtrinsicRot = state.offset_R_L_I.toRotationMatrix();
+  scratch.linearMapGeneration = mapGeneration(inputs.map).value_or(0);
   scratch.committedRows.resize(scratch.selected_raw_indices.size());
   scratch.witnessBoundsValid = true;
   for (std::size_t r = 0; r < scratch.committedRows.size(); ++r) {
@@ -568,7 +569,8 @@ void saveCommittedWitness(MeasurementScratch & scratch, const MeasurementInputs 
       return;
     }
     row.body = inputs.body.points[i].getVector3fMap().cast<double>();
-    row.normal = scratch.plane_cache[i].coefficients().head<3>().cast<double>().normalized();
+    // The compacted row r, the one buildRows turns into the filter's row r.
+    row.actualNormal = scratch.corr_normvect.points[r].getVector3fMap().cast<double>();
     row.residual = scratch.res_last[i];
     row.fit = *scratch.plane_cache[i].eigen();
     for (std::size_t j = 0; j < row.points.size(); ++j) {
@@ -606,16 +608,15 @@ void reduceWitnessRow(const MeasurementScratch & scratch,
                       WitnessPartition & part)
 {
   const Eigen::Vector3d arm = scratch.linearExtrinsicRot * row.body + scratch.linearExtrinsicPos;
-  const Eigen::Vector3d query = scratch.linearRot * arm + scratch.linearPos;
-  fe::Vector6d h;
-  h << row.normal, arm.cross(scratch.linearRot.transpose() * row.normal);
-  TlsSupport5 gradients;
-  const bool valid = computeTls5SupportGradients(row.points, query, row.normal, row.fit, gradients);
+  const WitnessRowTerms terms =
+    witnessRowTerms(row.points, row.fit, row.actualNormal, arm, scratch.linearRot, scratch.linearPos);
+  const auto & gradients = terms.gradients;
+  const bool valid = terms.differentiable;
   part.singular |= !valid;
   std::array<int, NUM_MATCH_POINTS> indices{};
   std::array<fe::Vector6d, NUM_MATCH_POINTS> support;
   std::size_t groups = 0;
-  const Eigen::Matrix3d outer = row.normal * row.normal.transpose();
+  const Eigen::Matrix3d outer = terms.tlsNormal * terms.tlsNormal.transpose();
   for (std::size_t j = 0; j < row.ids.size(); ++j) {
     if (row.ids[j].origin == MapPointOrigin::kPrior) {
       ++part.prior;
@@ -650,7 +651,7 @@ void reduceWitnessRow(const MeasurementScratch & scratch,
     }
   }
   for (std::size_t k = 0; k < groups; ++k)
-    part.hits[indices[k]].crossNormal.noalias() += h * support[k].transpose();
+    part.hits[indices[k]].crossNormal.noalias() += terms.h * support[k].transpose();
 }
 
 void mergeWitnessPartitions(std::vector<WitnessPartition> & parts, FrameAnchorBlocks & out)
@@ -704,6 +705,12 @@ void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframe
       out.effectiveRows == 0 ? WitnessCollectStatus::kNoCommittedEvaluation : WitnessCollectStatus::kInvalidRowBounds;
     return;
   }
+  if (scratch_.linearMapGeneration != out.mapGeneration) {
+    // The map was rebuilt after this scan matched: its rows describe the previous map, not this one.
+    out.status = WitnessCollectStatus::kMapGenerationChanged;
+    out.effectiveRows = 0;
+    return;
+  }
   out.totalRefs = NUM_MATCH_POINTS * out.effectiveRows;
   int threads = 1;
 #ifdef MP_EN
@@ -731,6 +738,7 @@ void fast_lio::FrontendMeasurement::beginScan()
 {
   scratch_.selected_raw_indices.clear();
   scratch_.committedRows.clear();
+  scratch_.linearMapGeneration = 0;
   scratch_.witnessBoundsValid = false;
   telemetry_.match_time = 0;
   telemetry_.match_search_time = 0;

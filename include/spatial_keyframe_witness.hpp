@@ -18,7 +18,8 @@ enum class WitnessCollectStatus : std::uint8_t
   kNoCommittedEvaluation,
   kInvalidRowBounds,
   kUnmappedSupportReference,
-  kDegeneratePlaneEigenGap
+  kDegeneratePlaneEigenGap,
+  kMapGenerationChanged
 };
 
 struct AnchorHitBlock
@@ -70,6 +71,35 @@ inline bool computeTls5SupportGradients(const TlsSupport5 & points,
     gradients[j] = -(1.0 / kTlsSupportCount + tilt.dot(arm)) * normal - normal.dot(arm) * tilt;
   }
   return true;
+}
+
+// One committed row against its five supports. The filter's row carries the plane's float coefficients, so
+// h is built from that same normal. The plane's own derivatives need the normal the fit's double e1 and e2
+// are orthogonal to, which the float coefficients are only to single precision: tlsNormal is their cross
+// product, pointing the way the applied normal does.
+struct WitnessRowTerms
+{
+  fe::Vector6d h;             // the pose columns of the row as the filter applied it
+  Eigen::Vector3d tlsNormal;  // unit normal of the fitted plane, in double
+  TlsSupport5 gradients;      // residual derivative with respect to each support point
+  bool differentiable = false;
+};
+
+// arm is the scan point in the IMU frame; rot and pos are the pose the row was linearized at.
+inline WitnessRowTerms witnessRowTerms(const TlsSupport5 & points,
+                                       const PlaneFitEigen & fit,
+                                       const Eigen::Vector3d & appliedNormal,
+                                       const Eigen::Vector3d & arm,
+                                       const Eigen::Matrix3d & rot,
+                                       const Eigen::Vector3d & pos)
+{
+  WitnessRowTerms terms;
+  terms.h << appliedNormal, arm.cross(rot.transpose() * appliedNormal);
+  terms.tlsNormal = fit.e1.cross(fit.e2).normalized();
+  if (terms.tlsNormal.dot(appliedNormal) < 0.0)
+    terms.tlsNormal = -terms.tlsNormal;
+  terms.differentiable = computeTls5SupportGradients(points, rot * arm + pos, terms.tlsNormal, fit, terms.gradients);
+  return terms;
 }
 
 using GainLeft18x6 = Eigen::Matrix<double, fe::kLiveUpdateDim, 6>;

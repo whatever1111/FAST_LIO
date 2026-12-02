@@ -23,6 +23,9 @@ class FrontendExportCompanionHost
 public:
   void configure(double filterSizeMapM);
   void onMapReset(std::uint32_t newMapGen, bool incrementCoordEpoch);
+  /// The front end committed a LOST recovery on the map it already has: a new export epoch over the same
+  /// anchors, which continue into it. The map is not cleared, so a latched overflow stays latched.
+  void onSameMapRecoveryCommitted(std::uint64_t newCoordinateEpoch);
   void onSeedCommitted(std::uint64_t scanSeq,
                        std::uint32_t mapGen,
                        double stampSec,
@@ -32,9 +35,13 @@ public:
   void afterPublished(const FrontendMeasurement & measurement, PublishedWitnessScan scan, bool debug);
   const fe::SpatialKeyframeManager & manager() const { return kfMgr_; }
   bool overflowLatched() const { return overflowLatched_; }
+  std::uint64_t exportEpoch() const { return exportEpoch_; }
+  std::uint64_t coordinateEpoch() const { return coordinateEpoch_; }
+  const FrameAnchorBlocks & frameBlocks() const { return frameBlocks_; }
 
 private:
   void resetSlots();
+  void followMapGeneration(std::uint32_t mapGen);
   int createAnchor(const fe::AnchorScanContext & ctx);
   void registerWrite(fe::AnchorDecision & decision, const PublishedWitnessScan & scan);
   void logWitness(const PublishedWitnessScan & scan,
@@ -46,6 +53,7 @@ private:
   std::uint64_t exportEpoch_ = 1;
   std::uint64_t coordinateEpoch_ = 1;
   std::uint32_t mapGeneration_ = 0;
+  bool mapGenInitialized_ = false;  // mapGeneration_ names a map the host has seen
   bool overflowLatched_ = false;
   std::vector<fe::WritePoseKey> retiredCoreKeys_;
   std::vector<std::uint16_t> retiredSlots_;

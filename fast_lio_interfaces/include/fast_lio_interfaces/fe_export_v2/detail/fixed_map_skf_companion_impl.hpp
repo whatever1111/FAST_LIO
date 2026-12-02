@@ -1,9 +1,14 @@
 #pragma once
 
+// The inline definitions of fixed_map_skf_companion.hpp, which includes this file last. This file includes
+// that header back so that it also compiles when a consumer reaches it first; #pragma once ends the
+// recursion, and that one include cycle is intended.
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>  // NOLINT(misc-header-include-cycle)
 #include <limits>
 #include <optional>
 #include <vector>
@@ -737,6 +742,9 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
   ckptRing_.reserveBuffers();
   retiredSlotsScratch_.clear();
   retiredSlotsScratch_.reserve(static_cast<std::size_t>(storage_.totalSlotCapacity()));
+  slotHasUnknownStochastic_.assign(static_cast<std::size_t>(storage_.totalSlotCapacity()), 0);
+  liveHasUnknownStochastic_ = false;
+  liveRevision_ = 1;
 
   health_ = FrontendHealth::kHealthy;
   stochasticRelationship_ = SourceRelationship::kKnown;
@@ -825,6 +833,7 @@ inline bool FixedMapSkfCompanion::onImuStep(const ImuStepWitness & witness)
     }
   }
 
+  ++liveRevision_;
   liveStateStampNs_ = witness.tEndNs;
   if (witness.tEndNs > completeThrough_.ns) {
     completeThrough_.ns = witness.tEndNs;
@@ -881,8 +890,10 @@ inline bool FixedMapSkfCompanion::onTiltWindowClose(const TiltWindowCloseWitness
   if (!storage_.predict(witness.psiClose, witness.qEdge, witness.bThetaClose)) {
     return false;
   }
+  ++liveRevision_;
   // Q5 = A: Stage 1 walking window without proven kinematic envelope latches (kUnknown, kUnknown).
   if (!witness.windowStatic) {
+    liveHasUnknownStochastic_ = true;
     stochasticRelationship_ = SourceRelationship::kUnknown;
     if (cfg_.hasProvenTiltMotionBound &&
         validateBoundBlock(cfg_.provenTiltMotionBound, static_cast<std::size_t>(kPoseTangentDim))) {
@@ -893,6 +904,24 @@ inline bool FixedMapSkfCompanion::onTiltWindowClose(const TiltWindowCloseWitness
     }
   }
   return true;
+}
+
+inline bool FixedMapSkfCompanion::hitsUnknownStochasticAnchor(const LidarUpdateWitness & witness) const noexcept
+{
+  for (std::size_t h = 0; h < witness.hitSlots.size(); ++h) {
+    const std::uint16_t slot = witness.hitSlots[h];
+    const auto col = static_cast<Eigen::Index>(kPoseTangentDim * h);
+    if (slot < slotHasUnknownStochastic_.size() && slotHasUnknownStochastic_[slot] != 0 &&
+        !witness.wTop18.middleCols<kPoseTangentDim>(col).isZero(0.0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline void FixedMapSkfCompanion::clearUnknownStochasticAnchors() noexcept
+{
+  std::fill(slotHasUnknownStochastic_.begin(), slotHasUnknownStochastic_.end(), std::uint8_t{0});
 }
 
 inline bool FixedMapSkfCompanion::onLidarClusterUpdate(const LidarUpdateWitness & witness)
@@ -916,8 +945,17 @@ inline bool FixedMapSkfCompanion::onLidarClusterUpdate(const LidarUpdateWitness 
   if (!storage_.updateFixedMapSkf(witness.aTop18, hitPtr, kHit, witness.wTop18, witness.cThetaTop18, witness.qKTop18)) {
     return false;
   }
+  ++liveRevision_;
   // Monotonically latch pre-epoch contamination for the remainder of this export epoch.
   touchedPreEpochAnchor_ = touchedPreEpochAnchor_ || hitPreEpoch;
+  // A nonzero gain on an anchor cloned from a tainted live state brings the unmodelled error back in,
+  // whatever happened to the live covariance since. No envelope is proven for it through the gain.
+  if (!liveHasUnknownStochastic_ && hitsUnknownStochasticAnchor(witness)) {
+    liveHasUnknownStochastic_ = true;
+    stochasticRelationship_ = SourceRelationship::kUnknown;
+    stochasticBound_ = BoundBlock{};
+    stochasticBound_.kind = BoundKind::kUnknown;
+  }
   // Keep health_ == kLost intact until an explicit recovery epoch transition commits.
   if (health_ != FrontendHealth::kLost) {
     health_ = witness.degraded ? FrontendHealth::kDegraded : FrontendHealth::kHealthy;
@@ -939,6 +977,7 @@ inline bool FixedMapSkfCompanion::onScanCommitted(const EndpointSummary & commit
   }
 
   ++scanSequence_;
+  ++liveRevision_;
   latestEndpoint_ = committedEndpoint;
   latestEndpoint_.qOdomBase.normalize();
   latestFBaseLive_ = fBaseLive;
@@ -1027,6 +1066,7 @@ inline MapWriteResult FixedMapSkfCompanion::onMapWriteCommitted(const MapWriteWi
       return result;
     }
     const auto newSlot = static_cast<std::uint16_t>(alloc.slot);
+    slotHasUnknownStochastic_[newSlot] = liveHasUnknownStochastic_ ? 1 : 0;
     kfMgr_.registerCreatedAnchor(
       newSlot, witness.scanTimeSec, scanCtx.positionOdom, scanCtx.rotationOdom, exportEpoch_, mapGeneration_);
     result.decision.anchorSlot = alloc.slot;
@@ -1068,6 +1108,7 @@ inline std::size_t FixedMapSkfCompanion::onWritePosesRetired(const std::vector<W
   kfMgr_.onWritePoseBatchesRetired(retiredKeys, retiredSlotsScratch_);
   for (const std::uint16_t slot : retiredSlotsScratch_) {
     storage_.retireSlot(slot);
+    slotHasUnknownStochastic_[slot] = 0;
   }
   return retiredSlotsScratch_.size();
 }
@@ -1088,6 +1129,7 @@ inline bool FixedMapSkfCompanion::applyStaticHold(std::uint16_t internalAnchorSl
       storage_.slotKind(internalAnchorSlot) != SlotKind::kInternalAnchor) {
     return false;
   }
+  ++liveRevision_;
   return storage_.overwriteLivePoseFromSlot(internalAnchorSlot, velSigma);
 }
 
@@ -1131,9 +1173,17 @@ inline bool FixedMapSkfCompanion::validateTransitionResets(const EpochTransition
 inline void FixedMapSkfCompanion::finishEpochTransition(const EpochTransition & transition)
 {
   health_ = FrontendHealth::kHealthy;
-  stochasticRelationship_ = SourceRelationship::kKnown;
-  stochasticBound_ = BoundBlock{};
-  stochasticBound_.kind = BoundKind::kUnknown;
+  ++liveRevision_;
+  // A continuous recovery keeps the live covariance, so it keeps whatever unmodelled error that carries.
+  // Every other transition that ends here has just replaced the live covariance.
+  const bool keepsLiveCovariance =
+    transition.kind == EpochTransitionKind::kCommitRecoveryEpochOnCurrentMap && !transition.resetPLl.has_value();
+  if (!keepsLiveCovariance) {
+    liveHasUnknownStochastic_ = false;
+    stochasticRelationship_ = SourceRelationship::kKnown;
+    stochasticBound_ = BoundBlock{};
+    stochasticBound_.kind = BoundKind::kUnknown;
+  }
   if (transition.resetEndpoint.has_value()) {
     latestEndpoint_ = *transition.resetEndpoint;
     latestEndpoint_.qOdomBase.normalize();
@@ -1222,6 +1272,7 @@ inline bool FixedMapSkfCompanion::applyResetMapAndFilterTransition(const EpochTr
   ++mapGeneration_;
   pins_.expireAll(oldEpoch, storage_, false);
   kfMgr_.clear();
+  clearUnknownStochasticAnchors();
   if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
     if (!storage_.resetAll(*transition.resetPLl, *transition.resetJL)) {
       return false;
@@ -1255,9 +1306,11 @@ inline bool FixedMapSkfCompanion::onEpochTransition(const EpochTransition & tran
     case EpochTransitionKind::kResetFilterOnly:
       return applyResetFilterOnlyTransition(transition);
     case EpochTransitionKind::kResetMapOnly: {
+      // The map goes; the live covariance, and any unmodelled error in it, stays.
       ++mapGeneration_;
       kfMgr_.clear();
       storage_.retireAllOfKind(SlotKind::kSpatialKeyframe);
+      clearUnknownStochasticAnchors();
       return true;
     }
     case EpochTransitionKind::kResetMapAndFilter:
@@ -1445,6 +1498,7 @@ inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
         phys->causalPhiFromBase = reconOpt->phiFromCheckpoint;
         phys->causalQAddedFromBase = reconOpt->qAdded;
       } else if (ScanCheckpoint * latestCkpt = ckptRing_.latestMutable(); latestCkpt != nullptr) {
+        phys->liveRevisionAtClone = liveRevision_;
         phys->causalBaseScanSeq = latestCkpt->scanSequence;
         phys->causalBaseStampNs = latestCkpt->endpoint.stamp.ns;
         LiveBy6Matrix pLPin;
@@ -1535,7 +1589,8 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::makeUnavailableEvidence(Frontend
 
 inline RelativeEvidenceV2 FixedMapSkfCompanion::buildPairwiseEvidence(const EndpointSummary & epA,
                                                                       const EndpointSummary & epB,
-                                                                      const PairwiseSlotBlocks & blocks) const
+                                                                      const PairwiseSlotBlocks & blocks,
+                                                                      bool sameLiveClone) const
 {
   if (epA.stamp.ns > epB.stamp.ns) {
     return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
@@ -1576,8 +1631,15 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::buildPairwiseEvidence(const Endp
   ev.health = health_;
   ev.unavailableReason = UnavailableReason::kNone;
   ev.boundMethod = BoundMethod::kExactSpatialKeyframe;
-  ev.stochasticRelationship = stochasticRelationship_;
-  ev.stochasticBound = stochasticBound_;
+  // Two endpoints that are one clone of the live state differ by exactly zero, so no source reaches the
+  // relative, modelled or not. Any other pair inherits what the live state carries.
+  if (sameLiveClone) {
+    ev.stochasticRelationship = SourceRelationship::kKnown;
+    ev.stochasticBound.kind = BoundKind::kUnknown;
+  } else {
+    ev.stochasticRelationship = stochasticRelationship_;
+    ev.stochasticBound = stochasticBound_;
+  }
   ev.endpointA = epA;
   ev.endpointB = epB;
   ev.dRelBa = rA.transpose() * (epB.pOdomBase - epA.pOdomBase);
@@ -1618,7 +1680,7 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeBetweenPins(std::ui
   epA.pinHandleId = baseHandleId;
   EndpointSummary epB = slotB->endpoint;
   epB.pinHandleId = targetHandleId;
-  return buildPairwiseEvidence(epA, epB, blocks);
+  return buildPairwiseEvidence(epA, epB, blocks, slotA == slotB);
 }
 
 inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToCurrent(std::uint64_t baseHandleId) const
@@ -1642,7 +1704,7 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToCurrent(std::uint
   }
   EndpointSummary epA = slotA->endpoint;
   epA.pinHandleId = baseHandleId;
-  return buildPairwiseEvidence(epA, latestEndpoint_, blocks);
+  return buildPairwiseEvidence(epA, latestEndpoint_, blocks, slotA->liveRevisionAtClone == liveRevision_);
 }
 
 inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64_t baseHandleId,
@@ -1738,7 +1800,7 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64
 
   EndpointSummary epA = slotA->endpoint;
   epA.pinHandleId = baseHandleId;
-  return buildPairwiseEvidence(epA, recon->endpoint, blocks);
+  return buildPairwiseEvidence(epA, recon->endpoint, blocks, false);
 }
 
 inline EpochHealthSnapshot FixedMapSkfCompanion::queryEpochHealth() const

@@ -30,7 +30,7 @@ struct CommittedWitnessRow
 {
   Eigen::Vector3d body;
   double residual = 0.0;
-  Eigen::Vector3d normal;
+  Eigen::Vector3d actualNormal;  // the row's normal as the filter read it: the float coefficients, not renormalized
   PlaneFitEigen fit;
   std::array<Eigen::Vector3d, NUM_MATCH_POINTS> points;
   std::array<MapPointIdentity, NUM_MATCH_POINTS> ids;
@@ -109,6 +109,7 @@ struct MeasurementScratch
   std::vector<CommittedWitnessRow> committedRows;
   Eigen::Vector3d linearPos, linearExtrinsicPos;
   Eigen::Matrix3d linearRot, linearExtrinsicRot;
+  std::uint32_t linearMapGeneration = 0;  // the map generation committedRows were matched against
   bool witnessBoundsValid = false;
   // Per point of the downsampled scan, sized before the parallel loops, which only index them.
   std::vector<float> res_last;
@@ -180,6 +181,8 @@ public:
   /// kOk: the distinct write poses (WritePoseKey) among the neighbours of the last evaluation's effective points;
   /// 0 otherwise. For the [SCAN] trace, on the scan thread after the scan's update.
   std::size_t effectiveWritePoses() const;
+  /// Reduces the last valid evaluation's rows to per-anchor blocks. out.mapGeneration is read: rows matched
+  /// against another generation are not attributed to it (kMapGenerationChanged, no rows, no blocks).
   void collectCompanionLidarWitness(const lio_slam_core::fe_export_v2::SpatialKeyframeManager & manager,
                                     FrameAnchorBlocks & out) const;
 

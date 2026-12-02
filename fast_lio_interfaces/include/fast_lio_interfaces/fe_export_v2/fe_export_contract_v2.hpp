@@ -360,4 +360,7 @@ Matrix6d makeOrthogonalMapV2ToGtsamRight(const Eigen::Matrix3d & rBaBb) noexcept
 
 }  // namespace lio_slam_core::fe_export_v2
 
+// The inline definitions. That file includes this one back so that it also compiles when a consumer reaches it
+// first: the one intended include cycle, reported on this line in that case.
+// NOLINTNEXTLINE(misc-header-include-cycle)
 #include <fast_lio_interfaces/fe_export_v2/detail/fe_export_contract_v2_impl.hpp>

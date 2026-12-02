@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <gtest/gtest.h>
+#include <sstream>
 
 #include "frontend_export_witness.hpp"
 #include "frontend_measurement.hpp"
@@ -112,14 +113,16 @@ TEST(SpatialKeyframeWitness, TlsSupportAndRigidCrossBlockMatchRefittedResidual)
   EXPECT_FALSE(computeTls5SupportGradients(p, q, n, eigen, gradient));
 }
 
-void compareGain(int rows, bool extrinsic, bool consider)
+// The dense gain of the rows h applied to the anchor-side rows `support`, against the 18x6 left factor applied to
+// the reduced block `cross`: the largest difference. The reduction is exact when cross is h^T support.
+double gainProductError(
+  const Eigen::MatrixXd & h, const Eigen::MatrixXd & support, const Matrix6d & cross, bool extrinsic, bool consider)
 {
+  const int rows = static_cast<int>(h.rows());
   const Eigen::Matrix3d rot = Eigen::AngleAxisd(0.52, Eigen::Vector3d::UnitY()).toRotationMatrix();
   const auto lift = lidarPoseLift(rot, rot.transpose(), Eigen::Vector3d(-0.3, 0.15, 0.2), extrinsic);
-  const Eigen::MatrixXd h = Eigen::MatrixXd::Random(rows, 6);
   Eigen::MatrixXd model = Eigen::MatrixXd::Zero(rows, 23);
   model.leftCols(12) = h * lift.transpose();
-  const Eigen::MatrixXd support = Eigen::MatrixXd::Random(rows, 6);
   Eigen::Matrix<double, 23, 23> p = Eigen::Matrix<double, 23, 23>::Random();
   p = (0.02 * p * p.transpose()).eval();
   if (rows >= 23)
@@ -141,7 +144,119 @@ void compareGain(int rows, bool extrinsic, bool consider)
     const Eigen::MatrixXd information = variance * p.inverse() + model.transpose() * model;
     gain = largeRowGainLeft(projection, information.inverse().leftCols(12), lift);
   }
-  EXPECT_LT((gain * (h.transpose() * support) - oracle).cwiseAbs().maxCoeff(), 1e-11);
+  return (gain * cross - oracle).cwiseAbs().maxCoeff();
+}
+
+void compareGain(int rows, bool extrinsic, bool consider)
+{
+  const Eigen::MatrixXd h = Eigen::MatrixXd::Random(rows, 6);
+  const Eigen::MatrixXd support = Eigen::MatrixXd::Random(rows, 6);
+  EXPECT_LT(gainProductError(h, support, h.transpose() * support, extrinsic, consider), 1e-11);
+}
+
+std::string scientific(double value)
+{
+  std::ostringstream out;
+  out << std::scientific << value;
+  return out.str();
+}
+
+// The filter reads a plane as float coefficients; the fit behind them is double.
+Eigen::Vector3d appliedNormal(const TlsSupport5 & support, PlaneFitEigen & eigen)
+{
+  std::array<Point, 5> points;
+  for (std::size_t j = 0; j < points.size(); ++j)
+    points[j] = {support[j].x(), support[j].y(), support[j].z()};
+  Eigen::Vector4f plane = Eigen::Vector4f::Zero();
+  EXPECT_TRUE(fitPlane<5>(points, 0.1, plane, &eigen));
+  return plane.head<3>().cast<double>();
+}
+
+using SupportSlots = std::array<int, kTlsSupportCount>;
+
+// The anchor-side row of one matched point: the gradients of its supports in `slot`, carried to that anchor's
+// rigid motion. The default takes every support.
+fe::Vector6d anchorRow(const TlsSupport5 & points,
+                       const TlsSupport5 & gradients,
+                       const Eigen::Vector3d & anchor,
+                       const SupportSlots & slots = {},
+                       int slot = 0)
+{
+  fe::Vector6d row = fe::Vector6d::Zero();
+  for (std::size_t j = 0; j < points.size(); ++j) {
+    if (slots[j] != slot)
+      continue;
+    row.head<3>() += gradients[j];
+    row.tail<3>() += (points[j] - anchor).cross(gradients[j]);
+  }
+  return row;
+}
+
+// The same row from a refit of the supports in double, without the witness code.
+fe::Vector6d refitAnchorRow(const TlsSupport5 & points,
+                            const Eigen::Vector3d & query,
+                            const Eigen::Vector3d & anchor,
+                            const SupportSlots & slots = {},
+                            int slot = 0)
+{
+  PlaneFitEigen eigen;
+  const Eigen::Vector3d normal = fit(points, &eigen).head<3>();
+  TlsSupport5 gradients;
+  EXPECT_TRUE(computeTls5SupportGradients(points, query, normal, eigen, gradients));
+  return anchorRow(points, gradients, anchor, slots, slot);
+}
+
+TEST(SpatialKeyframeWitness, ObliquePlaneRowKeepsTheAppliedNormalAndTheDoubleFit)
+{
+  // A row on an oblique plane, where the float normal cannot equal the double one. Identity pose and extrinsics.
+  const auto f = [](float x, float y, float z) {
+    return Eigen::Vector3f(x, y, z).cast<double>().eval();
+  };
+  const TlsSupport5 p{{f(0.1f, 0.1f, 1.12f),
+                       f(0.4f, -0.05f, 1.15f),
+                       f(0.0f, 0.5f, 1.22f),
+                       f(-0.44f, 0.05f, 0.83f),
+                       f(0.07f, -0.34f, 0.91f)}};
+  const Eigen::Vector3d q = f(0.11f, 0.13f, 1.14f);
+  PlaneFitEigen eigen;
+  const Eigen::Vector3d applied = appliedNormal(p, eigen);
+  const auto terms = witnessRowTerms(p, eigen, applied, q, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+  ASSERT_TRUE(terms.differentiable);
+  // The case discriminates: the applied direction is off the fit's by float rounding.
+  EXPECT_GT((applied.normalized() - terms.tlsNormal).norm(), 1e-9);
+  EXPECT_LT((applied.normalized() - terms.tlsNormal).norm(), 1e-6);
+
+  // The plane model in double is invariant to moving the scan and its anchors together, along each of six axes.
+  const std::array<Eigen::Vector3d, 2> anchor{Eigen::Vector3d(-1.0, 0.4, 0.8), Eigen::Vector3d(0.7, -0.6, 0.3)};
+  const SupportSlots slots{0, 1, 0, 1, 1};
+  fe::Vector6d hTls;
+  hTls << terms.tlsNormal, q.cross(terms.tlsNormal);
+  double gauge = 0.0;
+  for (int axis = 0; axis < 6; ++axis) {
+    const fe::Vector6d dx = fe::Vector6d::Unit(axis);
+    double moved = hTls.dot(dx);
+    for (int a = 0; a < 2; ++a) {
+      fe::Vector6d da = dx;
+      da.head<3>() += dx.tail<3>().cross(anchor[a]);
+      moved += anchorRow(p, terms.gradients, anchor[a], slots, a).dot(da);
+    }
+    gauge = std::max(gauge, std::abs(moved));
+  }
+  EXPECT_LT(gauge, 1e-13);
+
+  // The reduced blocks reproduce the gain of the row as applied, against supports refitted in double.
+  fe::Vector6d hApplied;
+  hApplied << applied, q.cross(applied);
+  const Eigen::MatrixXd rowApplied = hApplied.transpose();
+  double gainProduct = 0.0;
+  for (int a = 0; a < 2; ++a) {
+    const Matrix6d cross = terms.h * anchorRow(p, terms.gradients, anchor[a], slots, a).transpose();
+    const Eigen::MatrixXd refit = refitAnchorRow(p, q, anchor[a], slots, a).transpose();
+    gainProduct = std::max(gainProduct, gainProductError(rowApplied, refit, cross, false, false));
+  }
+  EXPECT_LT(gainProduct, 1e-11);
+  RecordProperty("gauge_max_abs", scientific(gauge));
+  RecordProperty("gain_product_max_abs", scientific(gainProduct));
 }
 
 TEST(SpatialKeyframeWitness, GainMatchesAppliedDenseRows)
@@ -190,31 +305,54 @@ struct WitnessScanFixture
   double residual = 0.0;
   std::ofstream dump;
 
+  // The patch the scans look at, z = 1 + slope . (x - centerX, y), and how many points a scan takes of it.
+  float centerX = 10.0f, slopeX = 0.0f, slopeY = 0.0f;
+  std::size_t scanPoints = 1024;
+  PointVector patch;
+  // The last evaluation the filter took rows from: those rows, their pose, and each point's fitted supports.
+  Eigen::MatrixXd appliedRows;
+  Eigen::Matrix3d rot, extrinsicRot;
+  Eigen::Vector3d pos, extrinsicPos;
+  std::vector<TlsSupport5> supports;
+
   void evaluate(state_ikfom & state, esekfom::dyn_share_datastruct<double> & data)
   {
     measurement.evaluate(state,
                          data,
                          {filter.get_P(), map, body, world, count, 1.0, 0.0, false},
                          {effective, iterations, residual, false, dumpIteration, dump, dump});
+    if (!data.valid)
+      return;
+    appliedRows = data.h_x;
+    pos = state.pos;
+    rot = state.rot.toRotationMatrix();
+    extrinsicPos = state.offset_T_L_I;
+    extrinsicRot = state.offset_R_L_I.toRotationMatrix();
+    supports.assign(static_cast<std::size_t>(count), TlsSupport5{});
+    for (std::size_t i = 0; i < supports.size(); ++i) {
+      const auto & neighbours = measurement.nearestPoints()[i];
+      for (std::size_t j = 0; j < kTlsSupportCount && j < neighbours.size(); ++j)
+        supports[i][j] = neighbours[j].getVector3fMap().cast<double>();
+    }
   }
 
-  void run(bool identified)
+  // The map holds the patch as the seed of scan 1, which the host anchors at the origin when it is told of it.
+  void start(bool identified, bool seedAnnounced = true)
   {
     host.configure(0.5);
     map.set_downsample_param(0.05f);
     enableMapPointIdentity(map, identified);
-    PointVector patch;
     for (int x = -3; x <= 3; ++x) {
       for (int y = -3; y <= 3; ++y) {
         PointType p{};
-        p.x = 10.0f + 0.1f * x;
+        p.x = centerX + 0.1f * x;
         p.y = 0.1f * y;
-        p.z = 1.0f;
+        p.z = 1.0f + 0.1f * (slopeX * x + slopeY * y);
         patch.push_back(p);
       }
     }
     buildScanMap(map, patch, 1);
-    if (identified)
+    if (identified && seedAnnounced)
       host.onSeedCommitted(1, *mapGeneration(map), 0.0, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity());
     std::array<double, 23> epsilon;
     epsilon.fill(0.001);
@@ -228,48 +366,241 @@ struct WitnessScanFixture
       this,
       3,
       epsilon.data());
+  }
+
+  // One scan of the patch from 1 cm above it, through the iterated update.
+  void update()
+  {
+    measurement.beginScan();
+    ASSERT_TRUE(measurement.prepareScan(scanPoints, count));
+    measurement.resizeNormals(count);
+    measurement.resizeNeighbours(count);
+    body.resize(count);
+    world.resize(count);
+    for (int i = 0; i < count; ++i) {
+      body[i] = patch[static_cast<std::size_t>(i) % patch.size()];
+      body[i].z += 0.01f;
+    }
+    double solveTime = 0;
+    filter.update_iterated_dyn_share_modified(0.001, solveTime);
+    ASSERT_EQ(effective, count);
+  }
+
+  // The scan's rows as the witness reduces them for the map the scan now faces.
+  FrameAnchorBlocks collect() const
+  {
+    FrameAnchorBlocks blocks;
+    blocks.mapGeneration = *mapGeneration(map);
+    measurement.collectCompanionLidarWitness(host.manager(), blocks);
+    return blocks;
+  }
+
+  // The scan is published as a map write at the origin.
+  void publish(std::uint64_t scanSeq)
+  {
+    PublishedWitnessScan sample;
+    sample.scanSeq = scanSeq;
+    sample.anchor.currentMapGeneration = *mapGeneration(map);
+    sample.anchor.scanTimeSec = static_cast<double>(scanSeq) * 0.1;
+    sample.mapWrite = true;
+    host.afterPublished(measurement, sample, false);
+  }
+
+  // A later empty evaluation replaces the nearest-search scratch but cannot erase the last accepted rows.
+  void expectFlatPatchBlocksAfterAnEmptyEvaluation()
+  {
+    state_ikfom bad = filter.get_x();
+    bad.pos.x() += 100;
+    esekfom::dyn_share_datastruct<double> empty;
+    empty.valid = true;
+    empty.converge = true;
+    evaluate(bad, empty);
+    ASSERT_FALSE(empty.valid);
+    const FrameAnchorBlocks blocks = collect();
+    ASSERT_EQ(blocks.status, WitnessCollectStatus::kOk);
+    ASSERT_EQ(blocks.hit.size(), 1U);
+    EXPECT_EQ(blocks.totalRefs, 5120U);
+    EXPECT_EQ(blocks.hit.front().directRefs, blocks.totalRefs);
+    const auto & block = blocks.hit.front();
+    EXPECT_NEAR(block.sumNormalOuter(2, 2), 5120.0, 1e-9);
+    EXPECT_NEAR(block.crossNormal(2, 2), -1024.0, 1e-9);
+  }
+
+  void run(bool identified)
+  {
+    start(identified);
     for (int scan = 2; scan <= 3; ++scan) {
-      measurement.beginScan();
-      ASSERT_TRUE(measurement.prepareScan(1024, count));
-      measurement.resizeNormals(count);
-      measurement.resizeNeighbours(count);
-      body.resize(count);
-      world.resize(count);
-      for (int i = 0; i < count; ++i) {
-        body[i] = patch[static_cast<std::size_t>(i) % patch.size()];
-        body[i].z += 0.01f;
-      }
-      double solveTime = 0;
-      filter.update_iterated_dyn_share_modified(0.001, solveTime);
-      ASSERT_EQ(effective, count);
-      if (identified) {
-        // A later empty evaluation replaces the nearest-search scratch but cannot erase the last accepted rows.
-        state_ikfom bad = filter.get_x();
-        bad.pos.x() += 100;
-        esekfom::dyn_share_datastruct<double> empty;
-        empty.valid = true;
-        empty.converge = true;
-        evaluate(bad, empty);
-        ASSERT_FALSE(empty.valid);
-        FrameAnchorBlocks blocks;
-        measurement.collectCompanionLidarWitness(host.manager(), blocks);
-        ASSERT_EQ(blocks.status, WitnessCollectStatus::kOk);
-        ASSERT_EQ(blocks.hit.size(), 1U);
-        EXPECT_EQ(blocks.totalRefs, 5120U);
-        EXPECT_EQ(blocks.hit.front().directRefs, blocks.totalRefs);
-        const auto & block = blocks.hit.front();
-        EXPECT_NEAR(block.sumNormalOuter(2, 2), 5120.0, 1e-9);
-        EXPECT_NEAR(block.crossNormal(2, 2), -1024.0, 1e-9);
-      }
-      PublishedWitnessScan sample;
-      sample.scanSeq = scan;
-      sample.anchor.currentMapGeneration = *mapGeneration(map);
-      sample.anchor.scanTimeSec = scan * 0.1;
-      sample.mapWrite = true;
-      host.afterPublished(measurement, sample, false);
+      update();
+      if (identified)
+        expectFlatPatchBlocksAfterAnEmptyEvaluation();
+      publish(scan);
     }
   }
 };
+
+fe::WritePoseKey incrementalWrite(std::uint64_t scanSeq, std::uint32_t generation)
+{
+  return {scanSeq, generation, static_cast<std::uint8_t>(MapPointOrigin::kScanIncremental)};
+}
+
+TEST(SpatialKeyframeWitness, ObliquePatchBlocksReproduceTheAppliedGain)
+{
+  // The whole chain on an oblique patch: the rows the filter applied, against the block the witness reduced.
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->centerX = 1.0f;
+  scan->slopeX = 0.3f;
+  scan->slopeY = -0.2f;
+  scan->scanPoints = 49;
+  scan->start(true);
+  scan->update();
+  const FrameAnchorBlocks blocks = scan->collect();
+  ASSERT_EQ(blocks.status, WitnessCollectStatus::kOk);
+  ASSERT_EQ(blocks.hit.size(), 1U);
+  ASSERT_EQ(scan->appliedRows.rows(), scan->count);
+  // Each match's anchor-side row, from its supports refitted in double about the seed anchor at the origin.
+  Eigen::MatrixXd anchorRows(scan->count, 6);
+  for (int i = 0; i < scan->count; ++i) {
+    const Eigen::Vector3d point = scan->body[i].getVector3fMap().cast<double>();
+    const Eigen::Vector3d query = scan->rot * (scan->extrinsicRot * point + scan->extrinsicPos) + scan->pos;
+    anchorRows.row(i) = refitAnchorRow(scan->supports[i], query, Eigen::Vector3d::Zero()).transpose();
+  }
+  const Eigen::MatrixXd poseRows = scan->appliedRows.leftCols(6);
+  const double gainProduct = gainProductError(poseRows, anchorRows, blocks.hit.front().crossNormal, false, false);
+  EXPECT_LT(gainProduct, 1e-11);
+  RecordProperty("gain_product_max_abs", scientific(gainProduct));
+}
+
+TEST(SpatialKeyframeWitness, SameMapRecoveryOpensAnEpochOverTheSameAnchors)
+{
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->start(true);
+  const auto & manager = scan->host.manager();
+  const std::uint32_t generation = *mapGeneration(scan->map);
+  scan->update();
+  scan->publish(2);
+  // Before the recovery the scan's write chains onto the seed's anchor.
+  const auto * chained = manager.lookupWriteBatchShortCov(incrementalWrite(2, generation));
+  ASSERT_NE(chained, nullptr);
+  const std::uint16_t seedSlot = chained->anchorSlot;
+  ASSERT_EQ(manager.currentFirstPassSlot(), seedSlot);
+
+  scan->host.onSameMapRecoveryCommitted(7);
+  EXPECT_EQ(scan->host.exportEpoch(), 2U);
+  EXPECT_EQ(scan->host.coordinateEpoch(), 7U);
+  EXPECT_EQ(manager.currentFirstPassSlot(), fe::kInvalidSlotIndex);
+  ASSERT_NE(manager.anchorRecord(seedSlot), nullptr);
+  EXPECT_EQ(manager.anchorRecord(seedSlot)->bornExportEpoch, 2U);
+
+  // The map is the same, so the next scan still reads the old anchor, in the new epoch; its write starts a new one.
+  scan->update();
+  scan->publish(3);
+  const auto & blocks = scan->host.frameBlocks();
+  EXPECT_EQ(blocks.exportEpoch, 2U);
+  ASSERT_EQ(blocks.status, WitnessCollectStatus::kOk);
+  ASSERT_EQ(blocks.hit.size(), 1U);
+  EXPECT_EQ(blocks.hit.front().slot, seedSlot);
+  const auto * written = manager.lookupWriteBatchShortCov(incrementalWrite(3, generation));
+  ASSERT_NE(written, nullptr);
+  EXPECT_NE(written->anchorSlot, seedSlot);
+  ASSERT_NE(manager.anchorRecord(written->anchorSlot), nullptr);
+  EXPECT_EQ(manager.anchorRecord(written->anchorSlot)->bornExportEpoch, 2U);
+  EXPECT_EQ(manager.activeAnchorCount(), 2U);
+}
+
+TEST(SpatialKeyframeWitness, SameMapRecoveryKeepsTheOverflowLatch)
+{
+  FrontendExportCompanionHost host;
+  host.configure(0.5);
+  const auto cap = static_cast<std::uint32_t>(fe::kSchemeBetaMaxSpatialKeyframes);
+  for (std::uint32_t seq = 1; seq <= cap + 1; ++seq)
+    host.onSeedCommitted(seq, 1, 0.1 * seq, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity());
+  ASSERT_TRUE(host.overflowLatched());
+  host.onSameMapRecoveryCommitted(2);
+  EXPECT_TRUE(host.overflowLatched());
+  EXPECT_EQ(host.manager().activeAnchorCount(), cap);
+  ASSERT_NE(host.manager().anchorRecord(0), nullptr);
+  EXPECT_EQ(host.manager().anchorRecord(0)->bornExportEpoch, 2U);
+}
+
+TEST(SpatialKeyframeWitness, RowsMatchedBeforeAMapRebuildStayWithTheOldMap)
+{
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->start(true);
+  scan->update();
+  ASSERT_EQ(scan->collect().status, WitnessCollectStatus::kOk);
+  const std::uint32_t matched = *mapGeneration(scan->map);
+  // The node rebuilds the map between this scan's update and its publication.
+  buildScanMap(scan->map, scan->patch, 2);
+  const std::uint32_t rebuilt = *mapGeneration(scan->map);
+  ASSERT_NE(rebuilt, matched);
+  scan->publish(2);
+
+  const auto & blocks = scan->host.frameBlocks();
+  EXPECT_EQ(blocks.status, WitnessCollectStatus::kMapGenerationChanged);
+  EXPECT_EQ(blocks.mapGeneration, rebuilt);
+  EXPECT_EQ(blocks.effectiveRows, 0U);
+  EXPECT_EQ(blocks.totalRefs, 0U);
+  EXPECT_TRUE(blocks.hit.empty());
+  // The host followed the map: the old anchors are gone, and the scan's write is anchored in the new map.
+  const auto & manager = scan->host.manager();
+  EXPECT_EQ(scan->host.exportEpoch(), 2U);
+  EXPECT_EQ(manager.activeAnchorCount(), 1U);
+  const auto * written = manager.lookupWriteBatchShortCov(incrementalWrite(2, rebuilt));
+  ASSERT_NE(written, nullptr);
+  const auto * anchor = manager.anchorRecord(written->anchorSlot);
+  ASSERT_NE(anchor, nullptr);
+  EXPECT_EQ(anchor->mapGeneration, rebuilt);
+  EXPECT_EQ(anchor->bornExportEpoch, 2U);
+}
+
+TEST(SpatialKeyframeWitness, MapFirstSeenAtAPublishedScanIsFollowedToItsRebuild)
+{
+  // No seed was announced for this map, as when an installed prior admits none of the seed's points.
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->start(true, false);
+  scan->update();
+  scan->publish(2);
+  const auto & manager = scan->host.manager();
+  const std::uint32_t first = *mapGeneration(scan->map);
+  ASSERT_NE(manager.lookupWriteBatchShortCov(incrementalWrite(2, first)), nullptr);
+  ASSERT_EQ(manager.activeAnchorCount(), 1U);
+
+  buildScanMap(scan->map, scan->patch, 3);
+  const std::uint32_t rebuilt = *mapGeneration(scan->map);
+  scan->host.onSeedCommitted(3, rebuilt, 0.3, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity());
+  EXPECT_EQ(scan->host.exportEpoch(), 2U);
+  EXPECT_EQ(manager.lookupWriteBatchShortCov(incrementalWrite(2, first)), nullptr);
+  ASSERT_EQ(manager.activeAnchorCount(), 1U);
+  EXPECT_EQ(manager.anchorRecord(manager.activeAnchorSlots().front())->mapGeneration, rebuilt);
+}
+
+TEST(SpatialKeyframeWitness, NewMapGenerationReleasesAnOverflowLatchLeftWithoutAnchors)
+{
+  FrontendExportCompanionHost host;
+  host.configure(0.5);
+  const auto seed = [&](std::uint32_t seq, std::uint32_t generation) {
+    host.onSeedCommitted(seq, generation, 0.1 * seq, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity());
+  };
+  const auto cap = static_cast<std::uint32_t>(fe::kSchemeBetaMaxSpatialKeyframes);
+  std::vector<WritePoseKey> seeds;
+  for (std::uint32_t seq = 1; seq <= cap + 1; ++seq) {
+    seed(seq, 1);
+    seeds.push_back({seq, 1, MapPointOrigin::kScanSeed});
+  }
+  ASSERT_TRUE(host.overflowLatched());
+  // Every anchor retires. The latch is the map's, so the same map still takes no seed.
+  host.onRetired(seeds);
+  ASSERT_EQ(host.manager().activeAnchorCount(), 0U);
+  seed(cap + 2, 1);
+  EXPECT_TRUE(host.overflowLatched());
+  EXPECT_EQ(host.manager().activeAnchorCount(), 0U);
+  // A rebuilt map starts over, although the old one had no anchor left to count.
+  seed(1, 2);
+  EXPECT_FALSE(host.overflowLatched());
+  EXPECT_EQ(host.exportEpoch(), 2U);
+  EXPECT_EQ(host.manager().activeAnchorCount(), 1U);
+  EXPECT_NE(host.manager().lookupWriteBatchShortCov({1, 2, 1}), nullptr);
+}
 
 TEST(SpatialKeyframeWitness, IdentityAndParallelCollectionPreserveFilterStateAndCovarianceBits)
 {

@@ -4928,6 +4928,7 @@ private:
                   "[FE-RECOVERY] committed local coordinate epoch %llu",
                   static_cast<unsigned long long>(lost_recovery.coordinate_epoch));
       recoveryTransition(fast_lio::RecoveryTraceEvent::kEpochCommitted, fast_lio::RecoveryCause::kStable, end_ns);
+      exportWitness_.onSameMapRecoveryCommitted(lost_recovery.coordinate_epoch);
       lost_recovery_map_ready = false;
 #ifdef FASTLIO_TEST_HOOKS
       if (fast_lio_test::afterLostRecoveryCommit) {
@@ -5705,11 +5706,19 @@ private:
 
   void writeInitialSeed(bool add, bool priorInstalled)
   {
-    if (add)
-      fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq);
-    else
+    if (!add) {
       fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq);
-    recordSeedWitness(lifecycle_scan_seq, priorInstalled);
+      recordSeedWitness(lifecycle_scan_seq, priorInstalled);
+      return;
+    }
+    // Over an installed prior every seed point can land in an occupied cell. A seed the map admitted no
+    // point of wrote nothing to anchor, and the map has already retired its key: take that key out.
+    const auto sizeBefore = static_cast<std::size_t>(ikdtree.size());
+    fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq);
+    if (static_cast<std::size_t>(ikdtree.size()) > sizeBefore)
+      recordSeedWitness(lifecycle_scan_seq, priorInstalled);
+    else
+      consumeRetiredWritePoses();
   }
 
   void consumeRetiredWritePoses()

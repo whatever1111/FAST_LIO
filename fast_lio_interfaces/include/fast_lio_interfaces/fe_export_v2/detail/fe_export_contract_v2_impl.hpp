@@ -1,5 +1,9 @@
 #pragma once
 
+// The inline definitions of fe_export_contract_v2.hpp, which includes this file last. This file includes
+// that header back so that it also compiles when a consumer reaches it first; #pragma once ends the
+// recursion, and that one include cycle is intended.
+
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
@@ -8,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fast_lio_interfaces/fe_export_v2/fe_export_contract_v2.hpp>  // NOLINT(misc-header-include-cycle)
 #include <limits>
 
 namespace lio_slam_core::fe_export_v2

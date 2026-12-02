@@ -55,7 +55,11 @@ public:
     return ready;
   }
 
-  void reset() { pending_.clear(); }
+  void reset()
+  {
+    pending_.clear();
+    matched_scans_ = 0;
+  }
   std::size_t pendingSize() const { return pending_.size(); }
   // Owner-only diagnostic view; never associates an old payload with the current scan's timestamp.
   const std::deque<Batch> & pending() const { return pending_; }

@@ -5569,6 +5569,55 @@ private:
     return in;
   }
 
+  // One normal match after every state update, including wheel fusion. Operator/prior/recovery freezes pause
+  // the whole insertion pipeline; a parked scan only withholds its own batch while earlier ones mature.
+  void
+  updateMapAfterScan(const state_ikfom & before, double scan_rms_range, fast_lio::TimeAdmissionAccounting * observer)
+  {
+    const bool frozen_by_prior = params_.values().prior_map_freeze && prior_map_installed_;
+    const bool map_enabled = mapping_enabled.load(std::memory_order_relaxed);
+    const Eigen::Quaterniond insert_rot = mapInsertionRotation(prior_map_installed_);
+    const auto parked_in = parkedMapWriteInput(insert_rot, scan_rms_range);
+    const bool parked_write = fast_lio::decideParkedMapWrite(&parked_map_write_, parked_in).write;
+    const bool map_open = map_enabled && !flio_map_frozen && !frozen_by_prior;
+    const bool stage_scan = map_open && parked_write;
+    if (stage_scan)
+      map_reach_.noteWritten();
+    const double map_reach_radius = map_reach_.radius(DET_RANGE, fast_lio::mapVoxelEdge(ikdtree));
+    if (observer) {
+      if (!map_enabled)
+        observer->add(observer->map_gates[0]);
+      if (flio_map_frozen)
+        observer->add(observer->map_gates[1]);
+      if (frozen_by_prior)
+        observer->add(observer->map_gates[2]);
+      if (!parked_write)
+        observer->add(observer->map_gates[4]);
+    }
+    std::optional<MapInsertionQueue::Batch> ready;
+    if (map_open) {
+      std::optional<MapInsertionQueue::Batch> batch;
+      if (stage_scan) {
+        batch = prepareMapInsertion(measurement_.nearestPoints(), insert_rot, parked_in, observer);
+        anchorTraceMapUpdated();  // this scan's points entered the insertion pipeline
+      }
+      ready = map_insert_pending.advance(std::move(batch), map_insert_delay_scans);
+    }
+    const bool writes_points = ready && (!ready->first.empty() || !ready->second.empty());
+    if (degeneracy_debug)
+      traceScan(before, flio_in_degraded, writes_points, map_reach_radius);
+    if (stage_scan || writes_points)
+      fast_lio::stageMapReach(ikdtree, pos_lid, map_reach_radius);
+    add_point_size = 0;
+    if (ready) {
+      submitMapInsertion(*ready, observer);
+      if (writes_points)
+        fast_lio::noteMapWritten(&parked_map_write_, ready->write_pose);
+    } else if (stage_scan) {
+      fast_lio::applyStagedMapReach(ikdtree);
+    }
+  }
+
   // The per-scan [SCAN] trace and the [DEGEN] line, while degeneracy_debug is on, after the scan's update and before
   // its map write: before is the state the update started from, degraded the scan's degraded verdict, map_write
   // whether a nonempty batch is being submitted and reach the radius it deletes beyond (m). The map fields are the map
@@ -7021,28 +7070,6 @@ private:
       if (p.wheel_odom_en)
         updateWheelSpeed(p);
 
-      // Mapping pause gate: when operator has disabled mapping (via
-      // /lio_slam/set_mapping_enabled in the PGO node), skip ikd-tree
-      // growth so the prior map isn't polluted by stationary frames or
-      // teleport segments (elevator).  EKF and odometry publishing
-      // continue normally.
-      // prior_map_freeze: with a prior map installed the operator can ask for pure
-      // localization — the delivered map is the only map, and live scans stop being added
-      // to it. Without it the map is neither: the prior owns the cells it covers and live
-      // scans fill the gaps between them.
-      // Parked: with rest proven, a scan whose points have moved at most half a map cell since the last written scan
-      // adds no view, only another write pose (parked_map_write.hpp).
-      const bool frozen_by_prior = p.prior_map_freeze && prior_map_installed_;
-      const bool map_enabled = mapping_enabled.load(std::memory_order_relaxed);
-      const Eigen::Quaterniond insert_rot = mapInsertionRotation(prior_map_installed_);
-      const auto parked_in = parkedMapWriteInput(insert_rot, scan_ranges.rms_range);
-      const bool parked_write = fast_lio::decideParkedMapWrite(&parked_map_write_, parked_in).write;
-      const bool map_open = map_enabled && !flio_map_frozen && !frozen_by_prior;
-      const bool stage_scan = map_open && parked_write;
-      if (stage_scan)
-        map_reach_.noteWritten();
-      const double map_reach_radius = map_reach_.radius(DET_RANGE, fast_lio::mapVoxelEdge(ikdtree));
-
       euler_cur = SO3ToEuler(state_point.rot);
       pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
       geoQuat.x = state_point.rot.coeffs()[0];
@@ -7091,38 +7118,7 @@ private:
 
       /*** add the feature points to map kdtree, then delete what this scan left out of reach ***/
       t3 = omp_get_wtime();
-      if (observer) {
-        if (!map_enabled)
-          observer->add(observer->map_gates[0]);
-        if (flio_map_frozen)
-          observer->add(observer->map_gates[1]);
-        if (frozen_by_prior)
-          observer->add(observer->map_gates[2]);
-        if (!parked_write)
-          observer->add(observer->map_gates[4]);
-      }
-      std::optional<MapInsertionQueue::Batch> ready;
-      if (map_open) {
-        std::optional<MapInsertionQueue::Batch> batch;
-        if (stage_scan) {
-          batch = prepareMapInsertion(measurement_.nearestPoints(), insert_rot, parked_in, observer);
-          anchorTraceMapUpdated();  // this scan's points entered the insertion pipeline
-        }
-        ready = map_insert_pending.advance(std::move(batch), map_insert_delay_scans);
-      }
-      const bool writes_points = ready && (!ready->first.empty() || !ready->second.empty());
-      if (degeneracy_debug)
-        traceScan(state_before_update, flio_in_degraded, writes_points, map_reach_radius);
-      if (stage_scan || writes_points)
-        fast_lio::stageMapReach(ikdtree, pos_lid, map_reach_radius);
-      add_point_size = 0;
-      if (ready) {
-        submitMapInsertion(*ready, observer);
-        if (writes_points)
-          fast_lio::noteMapWritten(&parked_map_write_, ready->write_pose);
-      } else if (stage_scan) {
-        fast_lio::applyStagedMapReach(ikdtree);
-      }
+      updateMapAfterScan(state_before_update, scan_ranges.rms_range, observer);
       t5 = omp_get_wtime();
 
       // [ikd-profile] per-scan split: iEKF (search-bound) vs map_incre Add vs transform

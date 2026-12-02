@@ -61,6 +61,19 @@ TEST(ParkedMapWrite, OnceRestIsProvenAStillScanDoesNotWriteEvenAfterTheAnchorDro
     EXPECT_FALSE(scan(&state, scanAt(0.002, false))) << "scan " << k;
 }
 
+TEST(ParkedMapWrite, ScanZeroCanProveRestAndALaterUnanchoredWriteEndsIt)
+{
+  fast_lio::ParkedMapWriteState state;
+  ASSERT_TRUE(scan(&state, scanAt(0.0, true)));
+  auto next = scanAt(0.0, false);
+  next.scan_seq = 1;
+  EXPECT_FALSE(scan(&state, next));
+  next.pos.x() = kCell;
+  EXPECT_TRUE(scan(&state, next));
+  next.scan_seq = 2;
+  EXPECT_TRUE(scan(&state, next));
+}
+
 TEST(ParkedMapWrite, ATravelOfHalfACellIsTheEdge)
 {
   fast_lio::ParkedMapWriteState state;
@@ -174,7 +187,7 @@ TEST(ParkedMapWrite, AnUnusableInputWritesAndStartsOver)
     ASSERT_FALSE(scan(&state, scanAt(0.0, true)));
     EXPECT_TRUE(scan(&state, bad));
     EXPECT_FALSE(state.has_place);
-    EXPECT_FALSE(state.rest_proven);
+    EXPECT_FALSE(state.last_anchored_scan);
     // Back to good input at the same place: there is no place to compare with, so the first scan writes.
     EXPECT_TRUE(scan(&state, scanAt(0.0, true)));
     EXPECT_FALSE(scan(&state, scanAt(0.0, true)));

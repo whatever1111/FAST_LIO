@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace fast_lio
 {
@@ -27,9 +28,8 @@ constexpr double kParkedMapWriteCellShare = 0.5;
 
 struct ParkedMapWriteState
 {
-  bool has_place = false;    // a scan has been written since the last reset
-  bool rest_proven = false;  // the anchor has been usable since the last scan written without one
-  std::uint64_t last_anchored_scan = 0;
+  bool has_place = false;                           // a scan has been written since the last reset
+  std::optional<std::uint64_t> last_anchored_scan;  // latest rest evidence still valid, including scan zero
   Eigen::Vector3d place_pos = Eigen::Vector3d::Zero();            // the last written scan's lidar origin
   Eigen::Quaterniond place_rot = Eigen::Quaterniond::Identity();  // and its write rotation
   std::uint32_t map_generation = 0;                               // the map the place was written to
@@ -79,16 +79,14 @@ inline ParkedMapWriteDecision decideParkedMapWrite(ParkedMapWriteState * state, 
     resetParkedMapWrite(state);
     state->map_generation = in.map_generation;
   }
-  if (in.anchor_usable) {
-    state->rest_proven = true;
+  if (in.anchor_usable)
     state->last_anchored_scan = in.scan_seq;
-  }
   if (!state->has_place)
     return decision;
   // A body rotation by angle a moves a point at range r from the lidar origin by 2·r·sin(a/2) <= a·r, so the RMS
   // displacement over the scan is at most the origin's travel plus a times the RMS range.
   decision.moved = (in.pos - state->place_pos).norm() + state->place_rot.angularDistance(in.rot) * in.scan_rms_range;
-  decision.write = !(state->rest_proven && decision.moved <= kParkedMapWriteCellShare * in.map_cell);
+  decision.write = !(state->last_anchored_scan && decision.moved <= kParkedMapWriteCellShare * in.map_cell);
   return decision;
 }
 
@@ -105,8 +103,8 @@ inline void noteMapWritten(ParkedMapWriteState * state, const ParkedMapWriteInpu
   state->place_pos = in.pos;
   state->place_rot = in.rot;
   state->map_generation = in.map_generation;
-  if (!in.anchor_usable && in.scan_seq >= state->last_anchored_scan)
-    state->rest_proven = false;
+  if (!in.anchor_usable && state->last_anchored_scan && in.scan_seq >= *state->last_anchored_scan)
+    state->last_anchored_scan.reset();
 }
 
 }  // namespace fast_lio

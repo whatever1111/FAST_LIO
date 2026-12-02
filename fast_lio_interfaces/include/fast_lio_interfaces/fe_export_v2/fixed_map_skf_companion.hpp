@@ -1,0 +1,515 @@
+#pragma once
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/fe_export_contract_v2.hpp>
+#include <fast_lio_interfaces/fe_export_v2/skf_packed_upper_storage.hpp>
+#include <fast_lio_interfaces/fe_export_v2/spatial_keyframe_manager.hpp>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lio_slam_core::fe_export_v2
+{
+
+inline constexpr std::size_t kCheckpointRingCapacity = 32;  // 3.0 s @ 10 Hz causal checkpoint horizon
+inline constexpr std::size_t kMaxCausalImuSegments = 512;
+inline constexpr std::int64_t kMaxCheckpointHistoryNs = 3000000000LL;  // 3.0 s
+inline constexpr std::size_t kReleasedHandleAuditCapacity = 64;
+
+using ConsumerId = Id128;
+using ObservationId = Id128;
+
+struct PinReceipt
+{
+  std::uint64_t pinHandleId = 0;
+  std::uint8_t physicalSlotIndex = 0;
+  std::uint16_t storageSlot = 0;
+  std::uint64_t exportEpoch = 0;
+  bool aliased = false;
+  std::uint32_t refCount = 0;
+  EndpointSummary endpoint;
+};
+
+struct PinOutcome
+{
+  PinError error = PinError::kNone;
+  PinReceipt receipt;
+};
+
+struct RetiredPinIdentity
+{
+  std::uint16_t storageSlot = 0;
+  std::uint64_t pinInstanceSeq = 0;
+};
+
+struct PinnedSlotEntry
+{
+  bool active = false;
+  std::uint16_t storageSlot = 0;
+  std::uint64_t pinInstanceSeq = 0;
+  std::uint64_t exportEpoch = 0;
+  ClockStamp stamp;
+  EndpointSummary endpoint;
+  std::uint32_t refCount = 0;
+  std::uint32_t trackerRefCount = 0;
+  // Causal IMU reconstruction metadata for virtual endpoints after a committed scan checkpoint.
+  bool isVirtualPostCheckpoint = false;
+  bool causalSharedNoiseFolded = true;
+  std::uint64_t causalBaseScanSeq = 0;
+  std::int64_t causalBaseStampNs = 0;
+  Row6xLiveMatrix causalFBaseLive;
+  LiveStateMatrix causalPhiFromBase;
+  LiveStateMatrix causalQAddedFromBase;
+};
+
+struct PinHandleEntry
+{
+  bool active = false;
+  std::uint64_t handleId = 0;
+  std::uint8_t physicalEntryIndex = 0;
+  std::uint64_t exportEpoch = 0;
+  ConsumerId consumer{};
+  ConsumerRole role = ConsumerRole::kUnspecified;
+  ObservationId callerObsId{};
+  ClockStamp stamp;
+};
+
+class PinRegistry
+{
+public:
+  PinRegistry() = default;
+
+  void clear() noexcept;
+
+  // Check if an existing handle or physical slot matches before cloning a new storage slot.
+  // Returns true if handled (idempotent hit, conflict error, quota error, or aliased existing slot).
+  bool tryResolveExistingOrAlias(const ConsumerId & consumer,
+                                 ConsumerRole role,
+                                 const ClockStamp & targetStamp,
+                                 const ObservationId & callerObsId,
+                                 std::uint64_t currentExportEpoch,
+                                 SkfPackedUpperStorage & storage,
+                                 PinOutcome & out) noexcept;
+
+  // Check capacity before cloning a new physical slot into storage.
+  PinError checkNewPhysicalSlotCapacity(ConsumerRole role) const noexcept;
+
+  // Register a newly allocated storage slot and create its first handle.
+  PinOutcome registerNewPhysicalPin(const ConsumerId & consumer,
+                                    ConsumerRole role,
+                                    const ObservationId & callerObsId,
+                                    std::uint16_t storageSlot,
+                                    std::uint64_t currentExportEpoch,
+                                    const EndpointSummary & endpoint) noexcept;
+
+  ReleaseStatus release(const ConsumerId & consumer,
+                        std::uint64_t handleId,
+                        std::uint64_t currentExportEpoch,
+                        SkfPackedUpperStorage & storage,
+                        std::optional<RetiredPinIdentity> * outRetiredPhysical = nullptr) noexcept;
+
+  void expireAll(std::uint64_t expiredEpoch, SkfPackedUpperStorage & storage, bool retireStorageSlots) noexcept;
+
+  const PinnedSlotEntry * lookupActiveHandleSlot(std::uint64_t handleId,
+                                                 std::uint64_t currentExportEpoch) const noexcept;
+
+  const PinHandleEntry * lookupActiveHandle(std::uint64_t handleId) const noexcept;
+
+  PinnedSlotEntry * mutablePhysicalSlot(std::uint8_t physicalEntryIndex) noexcept
+  {
+    return (physicalEntryIndex < physicalSlots_.size() && physicalSlots_[physicalEntryIndex].active)
+             ? &physicalSlots_[physicalEntryIndex]
+             : nullptr;
+  }
+
+  std::array<PinnedSlotEntry, kMaxPinnedBases> & mutablePhysicalSlots() noexcept { return physicalSlots_; }
+  const std::array<PinnedSlotEntry, kMaxPinnedBases> & physicalSlots() const noexcept { return physicalSlots_; }
+
+  std::size_t activeHandleCount() const noexcept { return activeHandleCount_; }
+  std::size_t activePhysicalSlotCount() const noexcept { return activePhysicalSlotCount_; }
+  std::size_t activeTrackerPhysicalSlotCount() const noexcept { return activeTrackerPhysicalSlotCount_; }
+
+private:
+  struct HandleAuditRecord
+  {
+    std::uint64_t handleId = 0;
+    ConsumerId consumer{};
+    std::uint64_t exportEpoch = 0;
+    bool expiredByEpoch = false;
+  };
+
+  void recordRetiredHandle(const PinHandleEntry & handle, bool expiredByEpoch) noexcept;
+  std::optional<std::size_t> findFreeHandleSlot() const noexcept;
+  std::optional<std::size_t> findFreePhysicalSlot() const noexcept;
+
+  std::array<PinnedSlotEntry, kMaxPinnedBases> physicalSlots_{};
+  std::array<PinHandleEntry, kMaxPinHandles> handles_{};
+  std::array<HandleAuditRecord, kReleasedHandleAuditCapacity> auditRing_{};
+  std::size_t auditCursor_ = 0;
+  std::size_t auditCount_ = 0;
+  std::uint64_t nextHandleId_ = 1;
+  std::uint64_t nextPinInstanceSeq_ = 1;
+  std::size_t activeHandleCount_ = 0;
+  std::size_t activePhysicalSlotCount_ = 0;
+  std::size_t activeTrackerPhysicalSlotCount_ = 0;
+};
+
+struct CausalImuSegment
+{
+  std::int64_t tStartNs = 0;
+  std::int64_t tEndNs = 0;
+  LiveStateMatrix fStep;
+  LiveStateMatrix qStep;
+  LiveThetaMatrix bThetaStep;
+  Eigen::Vector3d pEndOdom = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond qEndOdom = Eigen::Quaterniond::Identity();
+  Vector6d timeJacobianEndOdom = Vector6d::Zero();
+};
+
+struct CheckpointPinnedCross
+{
+  bool active = false;
+  std::uint16_t storageSlot = 0;
+  std::uint64_t pinInstanceSeq = 0;
+  LiveBy6Matrix pLPin;  // dX x 6: Cov(x_L(t_ckpt), e_pin)
+};
+
+struct ScanCheckpoint
+{
+  std::uint64_t exportEpoch = 0;
+  std::uint64_t scanSequence = 0;
+  EndpointSummary endpoint;
+  Row6xLiveMatrix fBaseLive;
+  JacobianThetaMatrix lBaseTheta;
+  LiveStateMatrix pLl;
+  LiveThetaMatrix jL;
+  std::array<CheckpointPinnedCross, kMaxPinnedBases> pinnedCross{};
+
+  const LiveBy6Matrix * findPinnedCross(std::uint16_t storageSlot, std::uint64_t pinInstanceSeq) const noexcept
+  {
+    for (const CheckpointPinnedCross & entry : pinnedCross) {
+      if (entry.active && entry.storageSlot == storageSlot && entry.pinInstanceSeq == pinInstanceSeq) {
+        return &entry.pLPin;
+      }
+    }
+    return nullptr;
+  }
+
+  bool recordPinnedCross(std::uint16_t storageSlot, std::uint64_t pinInstanceSeq, const LiveBy6Matrix & pLPin) noexcept
+  {
+    for (CheckpointPinnedCross & entry : pinnedCross) {
+      if (entry.active && entry.storageSlot == storageSlot && entry.pinInstanceSeq == pinInstanceSeq) {
+        entry.pLPin = pLPin;
+        return true;
+      }
+    }
+    for (CheckpointPinnedCross & entry : pinnedCross) {
+      if (!entry.active) {
+        entry.active = true;
+        entry.storageSlot = storageSlot;
+        entry.pinInstanceSeq = pinInstanceSeq;
+        entry.pLPin = pLPin;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+struct ReconstructedEndpoint
+{
+  std::uint64_t checkpointScanSeq = 0;
+  std::int64_t checkpointStampNs = 0;
+  EndpointSummary endpoint;
+  LiveStateMatrix phiFromCheckpoint;  // dX x dX
+  LiveStateMatrix qAdded;             // dX x dX
+  LiveThetaMatrix deltaBTheta;        // dX x dTheta
+  Row6xLiveMatrix fBaseLive;          // 6 x dX
+  JacobianThetaMatrix lBaseTheta;     // 6 x dTheta
+};
+
+class CausalCheckpointRing
+{
+public:
+  explicit CausalCheckpointRing(std::size_t capacity = kCheckpointRingCapacity);
+
+  void reserveBuffers();
+  void clear() noexcept;
+  void push(const ScanCheckpoint & ckpt);
+  void pushImuSegment(const CausalImuSegment & seg);
+
+  std::optional<ReconstructedEndpoint> reconstructFromLatest(std::int64_t targetNs) const;
+  std::optional<ReconstructedEndpoint>
+  reconstructAt(std::int64_t targetNs, std::uint64_t exportEpoch, const ScanCheckpoint ** outCkpt = nullptr) const;
+  bool integrateImuInterval(std::int64_t tStartNs,
+                            std::int64_t tEndNs,
+                            int dX,
+                            int dTheta,
+                            LiveStateMatrix & outPhi,
+                            LiveStateMatrix & outQ,
+                            LiveThetaMatrix & outDeltaBTheta) const noexcept;
+
+  bool empty() const noexcept { return ckptCount_ == 0; }
+  std::size_t size() const noexcept { return ckptCount_; }
+  const ScanCheckpoint * latest() const noexcept { return (ckptCount_ == 0) ? nullptr : &ckptAt(ckptCount_ - 1); }
+  ScanCheckpoint * latestMutable() noexcept { return (ckptCount_ == 0) ? nullptr : &ckptAt(ckptCount_ - 1); }
+  std::int64_t earliestStampNs() const noexcept;
+  std::int64_t latestStampNs() const noexcept;
+
+private:
+  const ScanCheckpoint & ckptAt(std::size_t logicalIdx) const noexcept
+  {
+    return checkpoints_[(ckptHead_ + logicalIdx) % capacity_];
+  }
+  ScanCheckpoint & ckptAt(std::size_t logicalIdx) noexcept
+  {
+    return checkpoints_[(ckptHead_ + logicalIdx) % capacity_];
+  }
+  const CausalImuSegment & imuAt(std::size_t logicalIdx) const noexcept
+  {
+    return imuSegments_[(imuHead_ + logicalIdx) % kMaxCausalImuSegments];
+  }
+  CausalImuSegment & imuAt(std::size_t logicalIdx) noexcept
+  {
+    return imuSegments_[(imuHead_ + logicalIdx) % kMaxCausalImuSegments];
+  }
+  std::optional<ReconstructedEndpoint> reconstructFromCheckpoint(const ScanCheckpoint & ckpt,
+                                                                 std::int64_t targetNs) const;
+
+  std::size_t capacity_ = kCheckpointRingCapacity;
+  std::vector<ScanCheckpoint> checkpoints_;
+  std::size_t ckptHead_ = 0;
+  std::size_t ckptCount_ = 0;
+  std::vector<CausalImuSegment> imuSegments_;
+  std::size_t imuHead_ = 0;
+  std::size_t imuCount_ = 0;
+};
+
+struct CompanionConfig
+{
+  MapInsertionPoseMode mapInsertionMode = MapInsertionPoseMode::kImuTiltLevelled;
+  B2CappedConfig keyframeConfig = B2CappedConfig::schemeBeta();
+  Id128 producerInstance{};
+  Hash256 contractHash{};
+  Hash256 modelId{};
+  std::string clockDomain = "steady";
+  std::uint64_t clockEpoch = 1;
+  std::uint16_t thetaCols = 0;
+  std::vector<ThetaColumnGroup> thetaLayout;
+  bool priorMapActive = false;
+  bool hasProvenTiltMotionBound = false;
+  BoundBlock provenTiltMotionBound;
+  Hash256 clockCalibrationRef{};
+  Hash256 pointCalibrationRef{};
+};
+
+struct ImuStepWitness
+{
+  std::int64_t tStartNs = 0;
+  std::int64_t tEndNs = 0;
+  Eigen::MatrixXd fStep;
+  Eigen::MatrixXd qStep;
+  Eigen::MatrixXd bThetaStep;
+  Eigen::Vector3d pEndOdom = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond qEndOdom = Eigen::Quaterniond::Identity();
+  Vector6d timeJacobianEndOdom = Vector6d::Zero();
+};
+
+struct TiltWindowCloseWitness
+{
+  bool closed = false;
+  bool windowStatic = true;
+  Eigen::MatrixXd psiClose;     // dX x dX
+  Eigen::MatrixXd qEdge;        // dX x dX
+  Eigen::MatrixXd bThetaClose;  // dX x dTheta
+};
+
+struct LidarUpdateWitness
+{
+  SkfPackedUpperStorage::Matrix18d aTop18 = SkfPackedUpperStorage::Matrix18d::Identity();
+  std::vector<std::uint16_t> hitSlots;
+  Eigen::Matrix<double, kLiveUpdateDim, Eigen::Dynamic> wTop18;
+  Eigen::Matrix<double, kLiveUpdateDim, Eigen::Dynamic> cThetaTop18;
+  SkfPackedUpperStorage::Matrix18d qKTop18 = SkfPackedUpperStorage::Matrix18d::Zero();
+  bool degraded = false;
+};
+
+struct MapWriteWitness
+{
+  WritePoseKey writeKey;
+  double scanTimeSec = 0.0;
+  Eigen::Vector3d positionOdom = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond rotationOdom = Eigen::Quaterniond::Identity();
+  bool parked = false;
+  double parkedDurationSec = 0.0;
+  double onlinePointSigma3mM = 0.0;
+  Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic> fWriteClone;  // 6 x dX
+  Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic> lWriteTheta;  // 6 x dTheta
+  std::optional<Matrix6d> gammaAnchorToCurOverride;
+  std::optional<RevisitGateInput> revisitGateOverride;
+  bool useCompanionRelCovForRevisit = true;
+};
+
+struct MapWriteResult
+{
+  AnchorDecision decision;
+  Matrix6d intraAnchorDeltaSigmaOdom = Matrix6d::Zero();
+};
+
+enum class EpochTransitionKind : std::uint8_t
+{
+  kEnterLost = 1,
+  kCommitRecoveryEpochOnCurrentMap = 2,
+  kResetFilterOnly = 3,
+  kResetMapOnly = 4,
+  kResetMapAndFilter = 5,
+  kSetPriorMapActive = 6,
+};
+
+struct EpochTransition
+{
+  EpochTransitionKind kind = EpochTransitionKind::kEnterLost;
+  bool incrementCoordinateEpoch = false;
+  bool priorMapActive = false;
+  std::optional<Eigen::MatrixXd> resetPLl;
+  std::optional<Eigen::MatrixXd> resetJL;
+  std::optional<EndpointSummary> resetEndpoint;
+  std::optional<Eigen::MatrixXd> resetFBaseLive;
+  std::optional<Eigen::MatrixXd> resetLBaseTheta;
+};
+
+struct EpochHealthSnapshot
+{
+  Id128 producerInstance{};
+  std::uint64_t exportEpoch = 0;
+  std::uint64_t coordinateEpoch = 0;
+  std::uint32_t mapGeneration = 0;
+  FrontendHealth health = FrontendHealth::kUnspecified;
+  Availability availability = Availability::kUnspecified;
+  UnavailableReason unavailableReason = UnavailableReason::kNone;
+  ClockStamp completeThrough;
+  std::size_t activePinHandles = 0;
+  std::size_t activePinnedSlots = 0;
+  std::size_t activeTrackerPinnedSlots = 0;
+  std::size_t activeSpatialKeyframes = 0;
+  bool overflowLatched = false;
+};
+
+class FixedMapSkfCompanion
+{
+public:
+  FixedMapSkfCompanion() = default;
+
+  bool initialize(const CompanionConfig & cfg,
+                  const Eigen::Ref<const Eigen::MatrixXd> & initPLl,
+                  const Eigen::Ref<const Eigen::MatrixXd> & initJL,
+                  const EndpointSummary & initEndpoint,
+                  const Eigen::Ref<const Eigen::MatrixXd> & initFBaseLive,
+                  const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta);
+
+  bool onImuStep(const ImuStepWitness & witness);
+  // Record an IMU segment after the latest committed scan for read-only causal reconstruction
+  // without mutating live storage_ (used for virtual GNSS endpoint reconstruction).
+  bool recordCausalImuSegment(const CausalImuSegment & segment);
+  bool onTiltWindowClose(const TiltWindowCloseWitness & witness);
+  bool onLidarClusterUpdate(const LidarUpdateWitness & witness);
+  bool onScanCommitted(const EndpointSummary & committedEndpoint,
+                       const Eigen::Ref<const Eigen::MatrixXd> & fBaseLive,
+                       const Eigen::Ref<const Eigen::MatrixXd> & lBaseTheta);
+  MapWriteResult onMapWriteCommitted(const MapWriteWitness & witness);
+  void onNonWriteScan(double scanTimeSec, double dtSec, const Eigen::Vector3d & positionOdom, bool parked) noexcept;
+  std::size_t onWritePosesRetired(const std::vector<WritePoseKey> & retiredKeys);
+
+  SlotAllocResult allocateInternalAnchor(
+    const Eigen::Ref<const Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic>> & fClone,
+    const Eigen::Ref<const Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic>> & lTheta) noexcept;
+  bool applyStaticHold(std::uint16_t internalAnchorSlot, double velSigma) noexcept;
+  bool retireInternalAnchor(std::uint16_t internalAnchorSlot) noexcept;
+
+  bool onEpochTransition(const EpochTransition & transition);
+
+  PinOutcome pinBase(const ConsumerId & consumer,
+                     ConsumerRole role,
+                     const ClockStamp & targetStamp,
+                     const ObservationId & callerObsId);
+
+  ReleaseStatus releaseBase(const ConsumerId & consumer, std::uint64_t handleId) noexcept;
+
+  RelativeEvidenceV2 queryRelativeBetweenPins(std::uint64_t baseHandleId, std::uint64_t targetHandleId) const;
+  RelativeEvidenceV2 queryRelativeToStamp(std::uint64_t baseHandleId, const ClockStamp & targetStamp) const;
+  RelativeEvidenceV2 queryRelativeToCurrent(std::uint64_t baseHandleId) const;
+
+  EpochHealthSnapshot queryEpochHealth() const;
+
+  const CompanionConfig & config() const noexcept { return cfg_; }
+  const SkfPackedUpperStorage & storage() const noexcept { return storage_; }
+  const SpatialKeyframeManager & keyframeManager() const noexcept { return kfMgr_; }
+  const PinRegistry & pinRegistry() const noexcept { return pins_; }
+  const CausalCheckpointRing & checkpointRing() const noexcept { return ckptRing_; }
+
+  std::uint64_t exportEpoch() const noexcept { return exportEpoch_; }
+  std::uint64_t coordinateEpoch() const noexcept { return coordinateEpoch_; }
+  std::uint32_t mapGeneration() const noexcept { return mapGeneration_; }
+  bool isInitialized() const noexcept { return initialized_; }
+
+private:
+  bool validateTransitionResets(const EpochTransition & transition) const noexcept;
+  void finishEpochTransition(const EpochTransition & transition);
+  bool applyRecoveryEpochTransition(const EpochTransition & transition);
+  bool applyResetFilterOnlyTransition(const EpochTransition & transition);
+  bool applyResetMapAndFilterTransition(const EpochTransition & transition);
+  PinError checkPinPreconditions(const ClockStamp & targetStamp) const noexcept;
+  bool preparePinCloneMatrices(const ClockStamp & targetStamp,
+                               EndpointSummary & pinEndpoint,
+                               Row6xLiveMatrix & fClone,
+                               JacobianThetaMatrix & lClone,
+                               Matrix6d & qExtra,
+                               std::optional<ReconstructedEndpoint> & reconOpt) const;
+  void accumulateVirtualPinSharedNoise(std::uint16_t storageSlot,
+                                       const ClockStamp & targetStamp,
+                                       const Matrix6d & qExtra,
+                                       const ReconstructedEndpoint & recon);
+  void pushCurrentCheckpoint();
+  RelativeEvidenceV2 makeUnavailableEvidence(FrontendHealth health, UnavailableReason reason) const;
+  RelativeEvidenceV2 buildPairwiseEvidence(const EndpointSummary & epA,
+                                           const EndpointSummary & epB,
+                                           const PairwiseSlotBlocks & blocks) const;
+  void computeAvailability(Availability & outAvail, UnavailableReason & outReason) const noexcept;
+
+  CompanionConfig cfg_{};
+  SkfPackedUpperStorage storage_;
+  SpatialKeyframeManager kfMgr_;
+  PinRegistry pins_;
+  CausalCheckpointRing ckptRing_;
+
+  bool initialized_ = false;
+  bool thetaCapacityExceeded_ = false;
+  bool priorMapActive_ = false;
+  bool touchedPreEpochAnchor_ = false;
+
+  std::uint64_t exportEpoch_ = 1;
+  std::uint64_t coordinateEpoch_ = 1;
+  std::uint32_t mapGeneration_ = 1;
+  std::uint64_t scanSequence_ = 0;
+
+  FrontendHealth health_ = FrontendHealth::kUnspecified;
+  SourceRelationship stochasticRelationship_ = SourceRelationship::kKnown;
+  BoundBlock stochasticBound_{};
+
+  ClockStamp completeThrough_{};
+  std::int64_t epochStartStampNs_ = 0;
+  std::int64_t liveStateStampNs_ = 0;
+  EndpointSummary latestEndpoint_{};
+  Row6xLiveMatrix latestFBaseLive_;
+  JacobianThetaMatrix latestLBaseTheta_;
+  std::vector<std::uint16_t> retiredSlotsScratch_;
+};
+
+}  // namespace lio_slam_core::fe_export_v2
+
+#include <fast_lio_interfaces/fe_export_v2/detail/fixed_map_skf_companion_impl.hpp>

@@ -1,0 +1,1762 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <vector>
+
+namespace lio_slam_core::fe_export_v2
+{
+namespace detail::companion
+{
+
+inline int liveDimForMode(MapInsertionPoseMode mode) noexcept
+{
+  return (mode == MapInsertionPoseMode::kMainFilterPose) ? kLiveDimStage2MainPose : kLiveDimStage1Levelled;
+}
+
+inline bool isValidEndpointGeometry(const EndpointSummary & ep) noexcept
+{
+  return !ep.stamp.clockDomain.empty() && ep.pOdomBase.allFinite() && isValidUnitQuaternion(ep.qOdomBase) &&
+         ep.timeJacobianOdom.allFinite();
+}
+
+inline Matrix6d makeRigidTransportGamma(const Eigen::Vector3d & pAnchor, const Eigen::Vector3d & pScan) noexcept
+{
+  Matrix6d gamma = Matrix6d::Identity();
+  gamma.topRightCorner<kPositionDim, kRotationDim>() = -skewSymmetric(pScan - pAnchor);
+  return gamma;
+}
+
+inline Matrix6d rotateCovarianceOdomToBody(const Eigen::Quaterniond & qOdomAnchor, const Matrix6d & covOdom) noexcept
+{
+  const Eigen::Matrix3d rAT = qOdomAnchor.normalized().toRotationMatrix().transpose();
+  Matrix6d rotBlock = Matrix6d::Zero();
+  rotBlock.topLeftCorner<kPositionDim, kPositionDim>() = rAT;
+  rotBlock.bottomRightCorner<kRotationDim, kRotationDim>() = rAT;
+  const Matrix6d covBody = rotBlock * covOdom * rotBlock.transpose();
+  return 0.5 * (covBody + covBody.transpose());
+}
+
+}  // namespace detail::companion
+
+// ── PinRegistry ──────────────────────────────────────────────────────────────
+
+inline void PinRegistry::clear() noexcept
+{
+  for (PinnedSlotEntry & slot : physicalSlots_) {
+    slot = PinnedSlotEntry{};
+  }
+  for (PinHandleEntry & handle : handles_) {
+    handle = PinHandleEntry{};
+  }
+  activeHandleCount_ = 0;
+  activePhysicalSlotCount_ = 0;
+  activeTrackerPhysicalSlotCount_ = 0;
+}
+
+inline std::optional<std::size_t> PinRegistry::findFreeHandleSlot() const noexcept
+{
+  for (std::size_t i = 0; i < handles_.size(); ++i) {
+    if (!handles_[i].active) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+inline std::optional<std::size_t> PinRegistry::findFreePhysicalSlot() const noexcept
+{
+  for (std::size_t i = 0; i < physicalSlots_.size(); ++i) {
+    if (!physicalSlots_[i].active) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+inline void PinRegistry::recordRetiredHandle(const PinHandleEntry & handle, bool expiredByEpoch) noexcept
+{
+  auditRing_[auditCursor_] = HandleAuditRecord{handle.handleId, handle.consumer, handle.exportEpoch, expiredByEpoch};
+  auditCursor_ = (auditCursor_ + 1) % auditRing_.size();
+  if (auditCount_ < auditRing_.size()) {
+    ++auditCount_;
+  }
+}
+
+inline bool PinRegistry::tryResolveExistingOrAlias(const ConsumerId & consumer,
+                                                   ConsumerRole role,
+                                                   const ClockStamp & targetStamp,
+                                                   const ObservationId & callerObsId,
+                                                   std::uint64_t currentExportEpoch,
+                                                   SkfPackedUpperStorage & storage,
+                                                   PinOutcome & out) noexcept
+{
+  // 1. Idempotency / conflict check on (consumer, callerObsId) in current exportEpoch.
+  for (const PinHandleEntry & h : handles_) {
+    if (!h.active || h.exportEpoch != currentExportEpoch) {
+      continue;
+    }
+    if (h.consumer == consumer && h.callerObsId == callerObsId) {
+      if (h.stamp != targetStamp || h.role != role) {
+        out.error = PinError::kObservationIdConflict;
+        return true;
+      }
+      const PinnedSlotEntry & phys = physicalSlots_[h.physicalEntryIndex];
+      out.error = PinError::kNone;
+      out.receipt.pinHandleId = h.handleId;
+      out.receipt.physicalSlotIndex = h.physicalEntryIndex;
+      out.receipt.storageSlot = phys.storageSlot;
+      out.receipt.exportEpoch = currentExportEpoch;
+      out.receipt.aliased = (phys.refCount > 1U);
+      out.receipt.refCount = phys.refCount;
+      out.receipt.endpoint = phys.endpoint;
+      out.receipt.endpoint.pinHandleId = h.handleId;
+      return true;
+    }
+  }
+
+  // 2. Same-timestamp aliasing across consumers in current exportEpoch.
+  for (std::size_t pIdx = 0; pIdx < physicalSlots_.size(); ++pIdx) {
+    PinnedSlotEntry & phys = physicalSlots_[pIdx];
+    if (!phys.active || phys.exportEpoch != currentExportEpoch || phys.stamp != targetStamp) {
+      continue;
+    }
+    const std::optional<std::size_t> freeHandle = findFreeHandleSlot();
+    if (!freeHandle.has_value()) {
+      out.error = PinError::kPinCapacityExceeded;
+      return true;
+    }
+    const bool isTracker = (role == ConsumerRole::kYawTracker);
+    if (isTracker && phys.trackerRefCount == 0U && activeTrackerPhysicalSlotCount_ >= kMaxTrackerPinnedSlots) {
+      out.error = PinError::kTrackerSlotQuotaExceeded;
+      return true;
+    }
+    if (isTracker && phys.trackerRefCount == 0U) {
+      if (!storage.setPinnedSlotTrackerFlag(phys.storageSlot, true)) {
+        out.error = PinError::kTrackerSlotQuotaExceeded;
+        return true;
+      }
+      ++activeTrackerPhysicalSlotCount_;
+    }
+
+    ++phys.refCount;
+    if (isTracker) {
+      ++phys.trackerRefCount;
+    }
+    PinHandleEntry & h = handles_[*freeHandle];
+    h.active = true;
+    h.handleId = nextHandleId_++;
+    h.physicalEntryIndex = static_cast<std::uint8_t>(pIdx);
+    h.exportEpoch = currentExportEpoch;
+    h.consumer = consumer;
+    h.role = role;
+    h.callerObsId = callerObsId;
+    h.stamp = targetStamp;
+    ++activeHandleCount_;
+
+    out.error = PinError::kNone;
+    out.receipt.pinHandleId = h.handleId;
+    out.receipt.physicalSlotIndex = h.physicalEntryIndex;
+    out.receipt.storageSlot = phys.storageSlot;
+    out.receipt.exportEpoch = currentExportEpoch;
+    out.receipt.aliased = true;
+    out.receipt.refCount = phys.refCount;
+    out.receipt.endpoint = phys.endpoint;
+    out.receipt.endpoint.pinHandleId = h.handleId;
+    return true;
+  }
+
+  return false;
+}
+
+inline PinError PinRegistry::checkNewPhysicalSlotCapacity(ConsumerRole role) const noexcept
+{
+  if (activeHandleCount_ >= kMaxPinHandles || activePhysicalSlotCount_ >= kMaxPinnedBases) {
+    return PinError::kPinCapacityExceeded;
+  }
+  if (role == ConsumerRole::kYawTracker && activeTrackerPhysicalSlotCount_ >= kMaxTrackerPinnedSlots) {
+    return PinError::kTrackerSlotQuotaExceeded;
+  }
+  return PinError::kNone;
+}
+
+inline PinOutcome PinRegistry::registerNewPhysicalPin(const ConsumerId & consumer,
+                                                      ConsumerRole role,
+                                                      const ObservationId & callerObsId,
+                                                      std::uint16_t storageSlot,
+                                                      std::uint64_t currentExportEpoch,
+                                                      const EndpointSummary & endpoint) noexcept
+{
+  PinOutcome out;
+  const std::optional<std::size_t> pIdx = findFreePhysicalSlot();
+  const std::optional<std::size_t> hIdx = findFreeHandleSlot();
+  if (!pIdx.has_value() || !hIdx.has_value()) {
+    out.error = PinError::kPinCapacityExceeded;
+    return out;
+  }
+
+  const bool isTracker = (role == ConsumerRole::kYawTracker);
+  PinnedSlotEntry & phys = physicalSlots_[*pIdx];
+  phys = PinnedSlotEntry{};
+  phys.active = true;
+  phys.storageSlot = storageSlot;
+  phys.pinInstanceSeq = nextPinInstanceSeq_++;
+  phys.exportEpoch = currentExportEpoch;
+  phys.stamp = endpoint.stamp;
+  phys.endpoint = endpoint;
+  phys.refCount = 1;
+  phys.trackerRefCount = isTracker ? 1 : 0;
+  phys.isVirtualPostCheckpoint = false;
+  phys.causalSharedNoiseFolded = true;
+  phys.causalBaseScanSeq = 0;
+  phys.causalBaseStampNs = endpoint.stamp.ns;
+  ++activePhysicalSlotCount_;
+  if (isTracker) {
+    ++activeTrackerPhysicalSlotCount_;
+  }
+
+  PinHandleEntry & h = handles_[*hIdx];
+  h.active = true;
+  h.handleId = nextHandleId_++;
+  h.physicalEntryIndex = static_cast<std::uint8_t>(*pIdx);
+  h.exportEpoch = currentExportEpoch;
+  h.consumer = consumer;
+  h.role = role;
+  h.callerObsId = callerObsId;
+  h.stamp = endpoint.stamp;
+  ++activeHandleCount_;
+
+  out.error = PinError::kNone;
+  out.receipt.pinHandleId = h.handleId;
+  out.receipt.physicalSlotIndex = h.physicalEntryIndex;
+  out.receipt.storageSlot = storageSlot;
+  out.receipt.exportEpoch = currentExportEpoch;
+  out.receipt.aliased = false;
+  out.receipt.refCount = 1;
+  out.receipt.endpoint = endpoint;
+  out.receipt.endpoint.pinHandleId = h.handleId;
+  return out;
+}
+
+inline ReleaseStatus PinRegistry::release(const ConsumerId & consumer,
+                                          std::uint64_t handleId,
+                                          std::uint64_t currentExportEpoch,
+                                          SkfPackedUpperStorage & storage,
+                                          std::optional<RetiredPinIdentity> * outRetiredPhysical) noexcept
+{
+  if (outRetiredPhysical != nullptr)
+    outRetiredPhysical->reset();
+  for (PinHandleEntry & h : handles_) {
+    if (!h.active || h.handleId != handleId) {
+      continue;
+    }
+    if (h.consumer != consumer) {
+      return ReleaseStatus::kConsumerMismatch;
+    }
+    const bool expired = (h.exportEpoch != currentExportEpoch);
+    PinnedSlotEntry & phys = physicalSlots_[h.physicalEntryIndex];
+    const bool wasTracker = (h.role == ConsumerRole::kYawTracker);
+    recordRetiredHandle(h, expired);
+
+    h = PinHandleEntry{};
+    --activeHandleCount_;
+
+    if (phys.active) {
+      if (wasTracker && phys.trackerRefCount > 0U) {
+        --phys.trackerRefCount;
+        if (phys.trackerRefCount == 0U) {
+          --activeTrackerPhysicalSlotCount_;
+          storage.setPinnedSlotTrackerFlag(phys.storageSlot, false);
+        }
+      }
+      if (phys.refCount > 0U) {
+        --phys.refCount;
+      }
+      if (phys.refCount == 0U) {
+        if (outRetiredPhysical != nullptr)
+          *outRetiredPhysical = RetiredPinIdentity{phys.storageSlot, phys.pinInstanceSeq};
+        storage.retireSlot(phys.storageSlot);
+        phys = PinnedSlotEntry{};
+        --activePhysicalSlotCount_;
+      }
+    }
+    return expired ? ReleaseStatus::kEpochExpired : ReleaseStatus::kOk;
+  }
+
+  for (std::size_t i = 0; i < auditCount_; ++i) {
+    const HandleAuditRecord & rec = auditRing_[i];
+    if (rec.handleId != handleId) {
+      continue;
+    }
+    if (rec.consumer != consumer) {
+      return ReleaseStatus::kConsumerMismatch;
+    }
+    return rec.expiredByEpoch ? ReleaseStatus::kEpochExpired : ReleaseStatus::kAlreadyReleased;
+  }
+  return ReleaseStatus::kAlreadyReleased;
+}
+
+inline void
+PinRegistry::expireAll(std::uint64_t expiredEpoch, SkfPackedUpperStorage & storage, bool retireStorageSlots) noexcept
+{
+  for (PinHandleEntry & h : handles_) {
+    if (!h.active) {
+      continue;
+    }
+    if (h.exportEpoch <= expiredEpoch) {
+      recordRetiredHandle(h, true);
+      h = PinHandleEntry{};
+      --activeHandleCount_;
+    }
+  }
+  for (PinnedSlotEntry & phys : physicalSlots_) {
+    if (!phys.active) {
+      continue;
+    }
+    if (phys.exportEpoch <= expiredEpoch) {
+      if (retireStorageSlots && storage.isSlotActive(phys.storageSlot)) {
+        storage.retireSlot(phys.storageSlot);
+      }
+      if (phys.trackerRefCount > 0U) {
+        --activeTrackerPhysicalSlotCount_;
+      }
+      phys = PinnedSlotEntry{};
+      --activePhysicalSlotCount_;
+    }
+  }
+}
+
+inline const PinnedSlotEntry * PinRegistry::lookupActiveHandleSlot(std::uint64_t handleId,
+                                                                   std::uint64_t currentExportEpoch) const noexcept
+{
+  for (const PinHandleEntry & h : handles_) {
+    if (h.active && h.handleId == handleId && h.exportEpoch == currentExportEpoch) {
+      const PinnedSlotEntry & phys = physicalSlots_[h.physicalEntryIndex];
+      return phys.active ? &phys : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+inline const PinHandleEntry * PinRegistry::lookupActiveHandle(std::uint64_t handleId) const noexcept
+{
+  for (const PinHandleEntry & h : handles_) {
+    if (h.active && h.handleId == handleId) {
+      return &h;
+    }
+  }
+  return nullptr;
+}
+
+// ── CausalCheckpointRing ─────────────────────────────────────────────────────
+
+inline CausalCheckpointRing::CausalCheckpointRing(std::size_t capacity) : capacity_(std::max<std::size_t>(1, capacity))
+{}
+
+inline void CausalCheckpointRing::reserveBuffers()
+{
+  if (checkpoints_.size() != capacity_) {
+    checkpoints_.resize(capacity_);
+  }
+  if (imuSegments_.size() != kMaxCausalImuSegments) {
+    imuSegments_.resize(kMaxCausalImuSegments);
+  }
+}
+
+inline void CausalCheckpointRing::clear() noexcept
+{
+  ckptHead_ = 0;
+  ckptCount_ = 0;
+  imuHead_ = 0;
+  imuCount_ = 0;
+}
+
+inline void CausalCheckpointRing::push(const ScanCheckpoint & ckpt)
+{
+  if (checkpoints_.size() != capacity_) {
+    reserveBuffers();
+  }
+  if (ckptCount_ == capacity_) {
+    checkpoints_[ckptHead_] = ckpt;
+    ckptHead_ = (ckptHead_ + 1) % capacity_;
+  } else {
+    checkpoints_[(ckptHead_ + ckptCount_) % capacity_] = ckpt;
+    ++ckptCount_;
+  }
+  // Drop IMU segments older than the oldest retained checkpoint.
+  const std::int64_t minKeepNs = ckptAt(0).endpoint.stamp.ns;
+  while (imuCount_ > 0 && imuAt(0).tEndNs < minKeepNs) {
+    imuHead_ = (imuHead_ + 1) % kMaxCausalImuSegments;
+    --imuCount_;
+  }
+}
+
+inline void CausalCheckpointRing::pushImuSegment(const CausalImuSegment & seg)
+{
+  if (seg.tEndNs <= seg.tStartNs) {
+    return;
+  }
+  if (imuSegments_.size() != kMaxCausalImuSegments) {
+    reserveBuffers();
+  }
+  // Fast O(1) path for monotonic chronological segments.
+  if (imuCount_ == 0 || seg.tStartNs >= imuAt(imuCount_ - 1).tEndNs) {
+    if (imuCount_ == kMaxCausalImuSegments) {
+      imuSegments_[imuHead_] = seg;
+      imuHead_ = (imuHead_ + 1) % kMaxCausalImuSegments;
+    } else {
+      imuSegments_[(imuHead_ + imuCount_) % kMaxCausalImuSegments] = seg;
+      ++imuCount_;
+    }
+    return;
+  }
+
+  // Check exact match from newest backward (e.g. onImuStep confirming a pre-recorded causal segment).
+  for (std::size_t i = imuCount_; i > 0; --i) {
+    CausalImuSegment & existing = imuAt(i - 1);
+    if (existing.tStartNs == seg.tStartNs && existing.tEndNs == seg.tEndNs) {
+      existing = seg;
+      return;
+    }
+    if (existing.tEndNs <= seg.tStartNs) {
+      break;
+    }
+  }
+
+  // Replace any strictly overlapping sub-segments in place (zero heap allocations).
+  std::size_t ins = 0;
+  while (ins < imuCount_ && imuAt(ins).tEndNs <= seg.tStartNs) {
+    ++ins;
+  }
+  std::size_t endOverlap = ins;
+  while (endOverlap < imuCount_ && imuAt(endOverlap).tStartNs < seg.tEndNs) {
+    ++endOverlap;
+  }
+  const std::size_t del = endOverlap - ins;
+  if (del == 1) {
+    imuAt(ins) = seg;
+  } else if (del > 1) {
+    imuAt(ins) = seg;
+    for (std::size_t k = endOverlap; k < imuCount_; ++k) {
+      imuAt(ins + 1 + (k - endOverlap)) = imuAt(k);
+    }
+    imuCount_ -= (del - 1);
+  } else {
+    if (imuCount_ == kMaxCausalImuSegments) {
+      imuHead_ = (imuHead_ + 1) % kMaxCausalImuSegments;
+      --imuCount_;
+      if (ins > 0) {
+        --ins;
+      }
+    }
+    for (std::size_t k = imuCount_; k > ins; --k) {
+      imuAt(k) = imuAt(k - 1);
+    }
+    imuAt(ins) = seg;
+    ++imuCount_;
+  }
+}
+
+inline std::int64_t CausalCheckpointRing::earliestStampNs() const noexcept
+{
+  return (ckptCount_ == 0) ? 0 : ckptAt(0).endpoint.stamp.ns;
+}
+
+inline std::int64_t CausalCheckpointRing::latestStampNs() const noexcept
+{
+  return (ckptCount_ == 0) ? 0 : ckptAt(ckptCount_ - 1).endpoint.stamp.ns;
+}
+
+inline bool CausalCheckpointRing::integrateImuInterval(std::int64_t tStartNs,
+                                                       std::int64_t tEndNs,
+                                                       int dX,
+                                                       int dTheta,
+                                                       LiveStateMatrix & outPhi,
+                                                       LiveStateMatrix & outQ,
+                                                       LiveThetaMatrix & outDeltaBTheta) const noexcept
+{
+  if (dX <= 0 || dX > kLiveDimStage1Levelled || dTheta < 0 || dTheta > kMaxThetaCols || tEndNs < tStartNs) {
+    return false;
+  }
+  outPhi = LiveStateMatrix::Identity(dX, dX);
+  outQ = LiveStateMatrix::Zero(dX, dX);
+  outDeltaBTheta = LiveThetaMatrix::Zero(dX, dTheta);
+  if (tEndNs == tStartNs) {
+    return true;
+  }
+
+  std::int64_t cursorNs = tStartNs;
+  for (std::size_t i = 0; i < imuCount_; ++i) {
+    const CausalImuSegment & seg = imuAt(i);
+    if (seg.tEndNs <= cursorNs) {
+      continue;
+    }
+    if (seg.tStartNs > cursorNs) {
+      return false;  // Causal IMU gap; refuse interpolation.
+    }
+    if (seg.fStep.rows() != dX || seg.fStep.cols() != dX || seg.qStep.rows() != dX || seg.qStep.cols() != dX ||
+        seg.bThetaStep.rows() != dX || seg.bThetaStep.cols() != dTheta || !seg.fStep.allFinite() ||
+        !seg.qStep.allFinite() || !seg.bThetaStep.allFinite()) {
+      return false;
+    }
+    const auto segDur = static_cast<double>(seg.tEndNs - seg.tStartNs);
+    const std::int64_t stepEndNs = std::min(seg.tEndNs, tEndNs);
+    const double alphaSeg = static_cast<double>(stepEndNs - cursorNs) / segDur;
+
+    LiveStateMatrix fPart(dX, dX);
+    if (stepEndNs == seg.tEndNs && cursorNs == seg.tStartNs) {
+      fPart = seg.fStep;
+    } else {
+      fPart = LiveStateMatrix::Identity(dX, dX);
+      fPart.noalias() += alphaSeg * (seg.fStep - LiveStateMatrix::Identity(dX, dX));
+    }
+
+    LiveStateMatrix phiNext(dX, dX);
+    phiNext.noalias() = fPart * outPhi;
+    outPhi = phiNext;
+
+    LiveStateMatrix fpQ(dX, dX);
+    fpQ.noalias() = fPart * outQ;
+    outQ.noalias() = fpQ * fPart.transpose() + alphaSeg * seg.qStep;
+    fpQ = 0.5 * (outQ + outQ.transpose());
+    outQ = fpQ;
+
+    if (dTheta > 0) {
+      LiveThetaMatrix bNext(dX, dTheta);
+      bNext.noalias() = fPart * outDeltaBTheta + alphaSeg * seg.bThetaStep;
+      outDeltaBTheta = bNext;
+    }
+
+    cursorNs = stepEndNs;
+    if (cursorNs >= tEndNs) {
+      break;
+    }
+  }
+  return cursorNs == tEndNs;
+}
+
+inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFromCheckpoint(const ScanCheckpoint & ckpt,
+                                                                                            std::int64_t targetNs) const
+{
+  const std::int64_t ckptNs = ckpt.endpoint.stamp.ns;
+  if (targetNs < ckptNs) {
+    return std::nullopt;
+  }
+
+  const auto dX = static_cast<int>(ckpt.fBaseLive.cols());
+  const auto dTheta = static_cast<int>(ckpt.lBaseTheta.cols());
+
+  ReconstructedEndpoint out;
+  out.checkpointScanSeq = ckpt.scanSequence;
+  out.checkpointStampNs = ckptNs;
+  out.endpoint = ckpt.endpoint;
+  out.endpoint.stamp.ns = targetNs;
+  out.endpoint.pinHandleId = 0;
+  out.endpoint.construction =
+    (targetNs == ckptNs) ? EndpointConstruction::kCommittedFeScan : EndpointConstruction::kCausalImuReconstruction;
+  out.phiFromCheckpoint = LiveStateMatrix::Identity(dX, dX);
+  out.qAdded = LiveStateMatrix::Zero(dX, dX);
+  out.deltaBTheta = LiveThetaMatrix::Zero(dX, dTheta);
+  out.fBaseLive = ckpt.fBaseLive;
+  out.lBaseTheta = ckpt.lBaseTheta;
+
+  if (targetNs == ckptNs) {
+    return out;
+  }
+
+  std::int64_t cursorNs = ckptNs;
+  Eigen::Vector3d pCur = ckpt.endpoint.pOdomBase;
+  Eigen::Quaterniond qCur = ckpt.endpoint.qOdomBase.normalized();
+  Vector6d timeJacCur = ckpt.endpoint.timeJacobianOdom;
+
+  for (std::size_t i = 0; i < imuCount_; ++i) {
+    const CausalImuSegment & seg = imuAt(i);
+    if (seg.tEndNs <= cursorNs) {
+      continue;
+    }
+    if (seg.tStartNs > cursorNs) {
+      return std::nullopt;  // Causal IMU gap; refuse interpolation.
+    }
+    if (seg.fStep.rows() != dX || seg.fStep.cols() != dX || seg.qStep.rows() != dX || seg.qStep.cols() != dX ||
+        seg.bThetaStep.rows() != dX || seg.bThetaStep.cols() != dTheta || !seg.fStep.allFinite() ||
+        !seg.qStep.allFinite() || !seg.bThetaStep.allFinite() || !seg.pEndOdom.allFinite() ||
+        !isValidUnitQuaternion(seg.qEndOdom) || !seg.timeJacobianEndOdom.allFinite()) {
+      return std::nullopt;
+    }
+    const auto segDur = static_cast<double>(seg.tEndNs - seg.tStartNs);
+    const auto remDur = static_cast<double>(seg.tEndNs - cursorNs);
+    const std::int64_t stepEndNs = std::min(seg.tEndNs, targetNs);
+    const double alphaSeg = static_cast<double>(stepEndNs - cursorNs) / segDur;
+    const double alphaRem = static_cast<double>(stepEndNs - cursorNs) / remDur;
+
+    LiveStateMatrix fPart(dX, dX);
+    if (stepEndNs == seg.tEndNs && cursorNs == seg.tStartNs) {
+      fPart = seg.fStep;
+    } else {
+      fPart = LiveStateMatrix::Identity(dX, dX);
+      fPart.noalias() += alphaSeg * (seg.fStep - LiveStateMatrix::Identity(dX, dX));
+    }
+
+    LiveStateMatrix phiNext(dX, dX);
+    phiNext.noalias() = fPart * out.phiFromCheckpoint;
+    out.phiFromCheckpoint = phiNext;
+
+    LiveStateMatrix fpQ(dX, dX);
+    fpQ.noalias() = fPart * out.qAdded;
+    out.qAdded.noalias() = fpQ * fPart.transpose() + alphaSeg * seg.qStep;
+    fpQ = 0.5 * (out.qAdded + out.qAdded.transpose());
+    out.qAdded = fpQ;
+
+    if (dTheta > 0) {
+      LiveThetaMatrix bNext(dX, dTheta);
+      bNext.noalias() = fPart * out.deltaBTheta + alphaSeg * seg.bThetaStep;
+      out.deltaBTheta = bNext;
+    }
+
+    pCur = pCur + alphaRem * (seg.pEndOdom - pCur);
+    qCur = qCur.slerp(alphaRem, seg.qEndOdom.normalized()).normalized();
+    timeJacCur = seg.timeJacobianEndOdom;
+    cursorNs = stepEndNs;
+    if (cursorNs >= targetNs) {
+      break;
+    }
+  }
+
+  if (cursorNs < targetNs) {
+    return std::nullopt;
+  }
+
+  out.endpoint.pOdomBase = pCur;
+  out.endpoint.qOdomBase = qCur;
+  out.endpoint.timeJacobianOdom = timeJacCur;
+  return out;
+}
+
+inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFromLatest(std::int64_t targetNs) const
+{
+  if (ckptCount_ == 0) {
+    return std::nullopt;
+  }
+  return reconstructFromCheckpoint(ckptAt(ckptCount_ - 1), targetNs);
+}
+
+inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructAt(std::int64_t targetNs,
+                                                                                std::uint64_t exportEpoch,
+                                                                                const ScanCheckpoint ** outCkpt) const
+{
+  for (std::size_t i = ckptCount_; i > 0; --i) {
+    const ScanCheckpoint & ckpt = ckptAt(i - 1);
+    if (ckpt.exportEpoch == exportEpoch && ckpt.endpoint.stamp.ns <= targetNs) {
+      if (outCkpt != nullptr) {
+        *outCkpt = &ckpt;
+      }
+      return reconstructFromCheckpoint(ckpt, targetNs);
+    }
+  }
+  return std::nullopt;
+}
+
+// ── FixedMapSkfCompanion ─────────────────────────────────────────────────────
+
+inline void FixedMapSkfCompanion::pushCurrentCheckpoint()
+{
+  ScanCheckpoint ckpt;
+  ckpt.exportEpoch = exportEpoch_;
+  ckpt.scanSequence = scanSequence_;
+  ckpt.endpoint = latestEndpoint_;
+  ckpt.fBaseLive = latestFBaseLive_;
+  ckpt.lBaseTheta = latestLBaseTheta_;
+  ckpt.pLl = storage_.pLl();
+  ckpt.jL = storage_.jL();
+
+  LiveBy6Matrix pLPin;
+  for (const PinnedSlotEntry & phys : pins_.physicalSlots()) {
+    if (!phys.active || phys.exportEpoch != exportEpoch_) {
+      continue;
+    }
+    if (storage_.extractSlotLiveCross(phys.storageSlot, pLPin)) {
+      ckpt.recordPinnedCross(phys.storageSlot, phys.pinInstanceSeq, pLPin);
+    }
+  }
+  ckptRing_.push(ckpt);
+}
+
+inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
+                                             const Eigen::Ref<const Eigen::MatrixXd> & initPLl,
+                                             const Eigen::Ref<const Eigen::MatrixXd> & initJL,
+                                             const EndpointSummary & initEndpoint,
+                                             const Eigen::Ref<const Eigen::MatrixXd> & initFBaseLive,
+                                             const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta)
+{
+  cfg_ = cfg;
+  initialized_ = false;
+  thetaCapacityExceeded_ = false;
+  priorMapActive_ = cfg.priorMapActive;
+  touchedPreEpochAnchor_ = false;
+  exportEpoch_ = 1;
+  coordinateEpoch_ = 1;
+  mapGeneration_ = 1;
+  scanSequence_ = 0;
+  pins_.clear();
+  ckptRing_.clear();
+
+  // Q3: Hard non-truncation check for thetaCols > kMaxThetaCols (32) or out-of-range group.
+  const ValidateStatus layoutStatus = validateThetaLayout(cfg.thetaCols, cfg.thetaLayout);
+  if (layoutStatus == ValidateStatus::kThetaColCapacityExceeded) {
+    thetaCapacityExceeded_ = true;
+    health_ = FrontendHealth::kDegraded;
+    return false;
+  }
+  if (layoutStatus != ValidateStatus::kOk) {
+    return false;
+  }
+
+  const int dX = detail::companion::liveDimForMode(cfg.mapInsertionMode);
+  const int dTheta = static_cast<int>(cfg.thetaCols);
+  if (initPLl.rows() != dX || initPLl.cols() != dX || initJL.rows() != dX || initJL.cols() != dTheta ||
+      initFBaseLive.rows() != kPoseTangentDim || initFBaseLive.cols() != dX ||
+      initLBaseTheta.rows() != kPoseTangentDim || initLBaseTheta.cols() != dTheta || !initPLl.allFinite() ||
+      !initJL.allFinite() || !initFBaseLive.allFinite() || !initLBaseTheta.allFinite() ||
+      !detail::companion::isValidEndpointGeometry(initEndpoint)) {
+    return false;
+  }
+
+  if (!storage_.configure(dX, dTheta, cfg.keyframeConfig.mMaxSpatialKeyframes)) {
+    return false;
+  }
+  if (!storage_.resetAll(initPLl, initJL)) {
+    return false;
+  }
+  if (!kfMgr_.configure(cfg.keyframeConfig, storage_.totalSlotCapacity())) {
+    return false;
+  }
+  ckptRing_.reserveBuffers();
+  retiredSlotsScratch_.clear();
+  retiredSlotsScratch_.reserve(static_cast<std::size_t>(storage_.totalSlotCapacity()));
+
+  health_ = FrontendHealth::kHealthy;
+  stochasticRelationship_ = SourceRelationship::kKnown;
+  stochasticBound_ = BoundBlock{};
+  stochasticBound_.kind = BoundKind::kUnknown;
+
+  latestEndpoint_ = initEndpoint;
+  latestEndpoint_.qOdomBase.normalize();
+  latestFBaseLive_ = initFBaseLive;
+  latestLBaseTheta_ = initLBaseTheta;
+  completeThrough_ = initEndpoint.stamp;
+  epochStartStampNs_ = initEndpoint.stamp.ns;
+  liveStateStampNs_ = initEndpoint.stamp.ns;
+
+  pushCurrentCheckpoint();
+
+  initialized_ = true;
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::onImuStep(const ImuStepWitness & witness)
+{
+  if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched()) {
+    return false;
+  }
+  if (witness.tEndNs <= witness.tStartNs || !witness.pEndOdom.allFinite() || !isValidUnitQuaternion(witness.qEndOdom) ||
+      !witness.timeJacobianEndOdom.allFinite()) {
+    return false;
+  }
+  if (!storage_.predict(witness.fStep, witness.qStep, witness.bThetaStep)) {
+    return false;
+  }
+
+  // Fold shared IMU process noise into P_{L, pin} for any virtual post-checkpoint pins traversed by this IMU step.
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  for (PinnedSlotEntry & phys : pins_.mutablePhysicalSlots()) {
+    if (!phys.active || phys.exportEpoch != exportEpoch_ || !phys.isVirtualPostCheckpoint ||
+        phys.causalSharedNoiseFolded || phys.stamp.ns <= witness.tStartNs) {
+      continue;
+    }
+    if (witness.tEndNs <= phys.stamp.ns) {
+      LiveStateMatrix phiEndToPin = LiveStateMatrix::Identity(dX, dX);
+      bool ok = true;
+      if (witness.tEndNs < phys.stamp.ns) {
+        LiveStateMatrix unusedQ;
+        LiveThetaMatrix unusedB;
+        ok = ckptRing_.integrateImuInterval(witness.tEndNs, phys.stamp.ns, dX, dTheta, phiEndToPin, unusedQ, unusedB);
+      }
+      if (ok) {
+        LiveStateMatrix qPhiT(dX, dX);
+        qPhiT.noalias() = witness.qStep * phiEndToPin.transpose();
+        LiveBy6Matrix deltaPLb(dX, kPoseTangentDim);
+        deltaPLb.noalias() = qPhiT * phys.causalFBaseLive.transpose();
+        storage_.addSlotLiveCrossCovariance(phys.storageSlot, deltaPLb);
+      }
+      if (witness.tEndNs == phys.stamp.ns) {
+        phys.causalSharedNoiseFolded = true;
+      }
+    } else {
+      // witness.tStartNs < phys.stamp.ns < witness.tEndNs (IMU step straddles virtual pin).
+      LiveStateMatrix unusedPhi1;
+      LiveStateMatrix qStartToPin;
+      LiveThetaMatrix unusedB1;
+      LiveStateMatrix phiPinToEnd;
+      LiveStateMatrix unusedQ2;
+      LiveThetaMatrix unusedB2;
+      const bool hasPre =
+        ckptRing_.integrateImuInterval(witness.tStartNs, phys.stamp.ns, dX, dTheta, unusedPhi1, qStartToPin, unusedB1);
+      const bool hasPost =
+        ckptRing_.integrateImuInterval(phys.stamp.ns, witness.tEndNs, dX, dTheta, phiPinToEnd, unusedQ2, unusedB2);
+      if (!hasPre || !hasPost) {
+        const auto dur = static_cast<double>(witness.tEndNs - witness.tStartNs);
+        const double alpha1 = static_cast<double>(phys.stamp.ns - witness.tStartNs) / dur;
+        const double alpha2 = 1.0 - alpha1;
+        qStartToPin = alpha1 * witness.qStep;
+        phiPinToEnd = LiveStateMatrix::Identity(dX, dX);
+        phiPinToEnd.noalias() += alpha2 * (witness.fStep - LiveStateMatrix::Identity(dX, dX));
+      }
+      LiveStateMatrix phiQ(dX, dX);
+      phiQ.noalias() = phiPinToEnd * qStartToPin;
+      LiveBy6Matrix deltaPLb(dX, kPoseTangentDim);
+      deltaPLb.noalias() = phiQ * phys.causalFBaseLive.transpose();
+      storage_.addSlotLiveCrossCovariance(phys.storageSlot, deltaPLb);
+      phys.causalSharedNoiseFolded = true;
+    }
+  }
+
+  liveStateStampNs_ = witness.tEndNs;
+  if (witness.tEndNs > completeThrough_.ns) {
+    completeThrough_.ns = witness.tEndNs;
+  }
+
+  CausalImuSegment seg;
+  seg.tStartNs = witness.tStartNs;
+  seg.tEndNs = witness.tEndNs;
+  seg.fStep = witness.fStep;
+  seg.qStep = witness.qStep;
+  seg.bThetaStep = witness.bThetaStep;
+  seg.pEndOdom = witness.pEndOdom;
+  seg.qEndOdom = witness.qEndOdom.normalized();
+  seg.timeJacobianEndOdom = witness.timeJacobianEndOdom;
+  ckptRing_.pushImuSegment(seg);
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::recordCausalImuSegment(const CausalImuSegment & segment)
+{
+  if (!initialized_ || thetaCapacityExceeded_ || segment.tEndNs <= segment.tStartNs) {
+    return false;
+  }
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  if (segment.fStep.rows() != dX || segment.fStep.cols() != dX || segment.qStep.rows() != dX ||
+      segment.qStep.cols() != dX || segment.bThetaStep.rows() != dX || segment.bThetaStep.cols() != dTheta ||
+      !segment.fStep.allFinite() || !segment.qStep.allFinite() || !segment.bThetaStep.allFinite() ||
+      !segment.pEndOdom.allFinite() || !isValidUnitQuaternion(segment.qEndOdom) ||
+      !segment.timeJacobianEndOdom.allFinite()) {
+    return false;
+  }
+  CausalImuSegment normalized = segment;
+  normalized.qEndOdom.normalize();
+  if (normalized.tEndNs > completeThrough_.ns) {
+    completeThrough_.ns = normalized.tEndNs;
+  }
+  ckptRing_.pushImuSegment(normalized);
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::onTiltWindowClose(const TiltWindowCloseWitness & witness)
+{
+  if (!initialized_ || thetaCapacityExceeded_) {
+    return false;
+  }
+  // Stage 2 (kMainFilterPose): ImuTiltReference is absent from map insertion; zero tilt coupling.
+  if (cfg_.mapInsertionMode == MapInsertionPoseMode::kMainFilterPose) {
+    return true;
+  }
+  if (!witness.closed || storage_.isOverflowLatched()) {
+    return true;
+  }
+  if (!storage_.predict(witness.psiClose, witness.qEdge, witness.bThetaClose)) {
+    return false;
+  }
+  // Q5 = A: Stage 1 walking window without proven kinematic envelope latches (kUnknown, kUnknown).
+  if (!witness.windowStatic) {
+    stochasticRelationship_ = SourceRelationship::kUnknown;
+    if (cfg_.hasProvenTiltMotionBound &&
+        validateBoundBlock(cfg_.provenTiltMotionBound, static_cast<std::size_t>(kPoseTangentDim))) {
+      stochasticBound_ = cfg_.provenTiltMotionBound;
+    } else {
+      stochasticBound_ = BoundBlock{};
+      stochasticBound_.kind = BoundKind::kUnknown;
+    }
+  }
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::onLidarClusterUpdate(const LidarUpdateWitness & witness)
+{
+  if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched()) {
+    return false;
+  }
+
+  // Detect hits on pre-epoch anchors retained after ResetFilterOnly / non-continuous recovery.
+  bool hitPreEpoch = false;
+  for (const std::uint16_t slot : witness.hitSlots) {
+    const SpatialAnchorRecord * rec = kfMgr_.anchorRecord(slot);
+    if (rec != nullptr && rec->bornExportEpoch < exportEpoch_) {
+      hitPreEpoch = true;
+      break;
+    }
+  }
+
+  const auto kHit = static_cast<int>(witness.hitSlots.size());
+  const std::uint16_t * hitPtr = (kHit > 0) ? witness.hitSlots.data() : nullptr;
+  if (!storage_.updateFixedMapSkf(witness.aTop18, hitPtr, kHit, witness.wTop18, witness.cThetaTop18, witness.qKTop18)) {
+    return false;
+  }
+  // Monotonically latch pre-epoch contamination for the remainder of this export epoch.
+  touchedPreEpochAnchor_ = touchedPreEpochAnchor_ || hitPreEpoch;
+  // Keep health_ == kLost intact until an explicit recovery epoch transition commits.
+  if (health_ != FrontendHealth::kLost) {
+    health_ = witness.degraded ? FrontendHealth::kDegraded : FrontendHealth::kHealthy;
+  }
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::onScanCommitted(const EndpointSummary & committedEndpoint,
+                                                  const Eigen::Ref<const Eigen::MatrixXd> & fBaseLive,
+                                                  const Eigen::Ref<const Eigen::MatrixXd> & lBaseTheta)
+{
+  if (!initialized_ || thetaCapacityExceeded_) {
+    return false;
+  }
+  if (fBaseLive.rows() != kPoseTangentDim || fBaseLive.cols() != storage_.liveDim() ||
+      lBaseTheta.rows() != kPoseTangentDim || lBaseTheta.cols() != storage_.thetaDim() || !fBaseLive.allFinite() ||
+      !lBaseTheta.allFinite() || !detail::companion::isValidEndpointGeometry(committedEndpoint)) {
+    return false;
+  }
+
+  ++scanSequence_;
+  latestEndpoint_ = committedEndpoint;
+  latestEndpoint_.qOdomBase.normalize();
+  latestFBaseLive_ = fBaseLive;
+  latestLBaseTheta_ = lBaseTheta;
+  liveStateStampNs_ = committedEndpoint.stamp.ns;
+  if (committedEndpoint.stamp.ns > completeThrough_.ns || completeThrough_.clockDomain.empty()) {
+    completeThrough_ = committedEndpoint.stamp;
+  }
+
+  pushCurrentCheckpoint();
+  return true;
+}
+
+inline MapWriteResult FixedMapSkfCompanion::onMapWriteCommitted(const MapWriteWitness & witness)
+{
+  MapWriteResult result;
+  if (!initialized_ || thetaCapacityExceeded_) {
+    result.decision.action = AnchorAction::kCapacityExceeded;
+    return result;
+  }
+  if (storage_.isOverflowLatched() || kfMgr_.hasWritePoseBatch(witness.writeKey)) {
+    result.decision.action = AnchorAction::kCapacityExceeded;
+    return result;
+  }
+  if (!std::isfinite(witness.scanTimeSec) || !std::isfinite(witness.parkedDurationSec) ||
+      !std::isfinite(witness.onlinePointSigma3mM) || !witness.positionOdom.allFinite() ||
+      !isValidUnitQuaternion(witness.rotationOdom) || witness.fWriteClone.rows() != kPoseTangentDim ||
+      witness.fWriteClone.cols() != storage_.liveDim() || !witness.fWriteClone.allFinite() ||
+      witness.lWriteTheta.rows() != kPoseTangentDim || witness.lWriteTheta.cols() != storage_.thetaDim() ||
+      !witness.lWriteTheta.allFinite() ||
+      (witness.gammaAnchorToCurOverride.has_value() && !witness.gammaAnchorToCurOverride->allFinite())) {
+    result.decision.action = AnchorAction::kCapacityExceeded;
+    return result;
+  }
+
+  AnchorScanContext scanCtx;
+  scanCtx.scanTimeSec = witness.scanTimeSec;
+  scanCtx.positionOdom = witness.positionOdom;
+  scanCtx.rotationOdom = witness.rotationOdom.normalized();
+  scanCtx.parked = witness.parked;
+  scanCtx.parkedDurationSec = witness.parkedDurationSec;
+  scanCtx.onlinePointSigma3mM = witness.onlinePointSigma3mM;
+  scanCtx.currentExportEpoch = exportEpoch_;
+  scanCtx.currentMapGeneration = mapGeneration_;
+
+  // Prepare RevisitGateInput for nearest exited-ball candidate in current epoch/generation if one exists.
+  // Exact rigid transport Gamma_{a->s} = [[I_3, -[p_s - p_a]_x], [0, I_3]] cancels Odom yaw/translation gauge,
+  // and Gate 4/5 relCovAnchorToScan is expressed in anchor body frame B_a via diag(R_a^T, R_a^T).
+  RevisitGateInput computedGateInput;
+  const RevisitGateInput * gatePtr = nullptr;
+  const std::optional<std::uint16_t> candSlot =
+    kfMgr_.findNearestRevisitCandidate(scanCtx.positionOdom, scanCtx.currentExportEpoch, scanCtx.currentMapGeneration);
+  if (candSlot.has_value()) {
+    const SpatialAnchorRecord * candRec = kfMgr_.anchorRecord(*candSlot);
+    if (candRec != nullptr) {
+      const Matrix6d gammaCand = witness.gammaAnchorToCurOverride.value_or(
+        detail::companion::makeRigidTransportGamma(candRec->positionOdom, scanCtx.positionOdom));
+      if (witness.revisitGateOverride.has_value()) {
+        computedGateInput = *witness.revisitGateOverride;
+        if (witness.useCompanionRelCovForRevisit &&
+            (!computedGateInput.hasExplicitChi2 || !computedGateInput.hasExplicitSigma10m) &&
+            !computedGateInput.relCovAnchorToScan.has_value()) {
+          const Matrix6d deltaOdom = storage_.computeIntraAnchorDeltaSigma(*candSlot, witness.fWriteClone, gammaCand);
+          computedGateInput.relCovAnchorToScan =
+            detail::companion::rotateCovarianceOdomToBody(candRec->rotationOdom, deltaOdom);
+        }
+        gatePtr = &computedGateInput;
+      } else if (witness.useCompanionRelCovForRevisit) {
+        const Matrix6d deltaOdom = storage_.computeIntraAnchorDeltaSigma(*candSlot, witness.fWriteClone, gammaCand);
+        computedGateInput.relCovAnchorToScan =
+          detail::companion::rotateCovarianceOdomToBody(candRec->rotationOdom, deltaOdom);
+        gatePtr = &computedGateInput;
+      }
+    }
+  }
+
+  result.decision = kfMgr_.selectAnchor(scanCtx, gatePtr);
+
+  if (result.decision.action == AnchorAction::kCreateNewAnchor) {
+    const SlotAllocResult alloc =
+      storage_.allocateClonedSlot(witness.fWriteClone, witness.lWriteTheta, SlotKind::kSpatialKeyframe, false);
+    if (alloc.status != SlotAllocStatus::kOk) {
+      result.decision.action = AnchorAction::kCapacityExceeded;
+      result.decision.anchorSlot = kInvalidSlotIndex;
+      kfMgr_.updateExitedBalls(scanCtx.positionOdom);
+      return result;
+    }
+    const auto newSlot = static_cast<std::uint16_t>(alloc.slot);
+    kfMgr_.registerCreatedAnchor(
+      newSlot, witness.scanTimeSec, scanCtx.positionOdom, scanCtx.rotationOdom, exportEpoch_, mapGeneration_);
+    result.decision.anchorSlot = alloc.slot;
+    result.intraAnchorDeltaSigmaOdom = Matrix6d::Zero();
+    kfMgr_.onWritePoseBatchStaged(witness.writeKey, newSlot, result.intraAnchorDeltaSigmaOdom);
+    kfMgr_.updateExitedBalls(scanCtx.positionOdom);
+    return result;
+  }
+
+  const auto anchorSlot = static_cast<std::uint16_t>(result.decision.anchorSlot);
+  const SpatialAnchorRecord * anchorRec = kfMgr_.anchorRecord(anchorSlot);
+  if (anchorRec != nullptr) {
+    const Matrix6d gammaAnchor = witness.gammaAnchorToCurOverride.value_or(
+      detail::companion::makeRigidTransportGamma(anchorRec->positionOdom, scanCtx.positionOdom));
+    result.intraAnchorDeltaSigmaOdom =
+      storage_.computeIntraAnchorDeltaSigma(anchorSlot, witness.fWriteClone, gammaAnchor);
+  }
+  kfMgr_.onWritePoseBatchStaged(witness.writeKey, anchorSlot, result.intraAnchorDeltaSigmaOdom);
+  kfMgr_.updateExitedBalls(scanCtx.positionOdom);
+  return result;
+}
+
+inline void FixedMapSkfCompanion::onNonWriteScan(double scanTimeSec,
+                                                 double dtSec,
+                                                 const Eigen::Vector3d & positionOdom,
+                                                 bool parked) noexcept
+{
+  if (!initialized_) {
+    return;
+  }
+  kfMgr_.onNonWriteScan(scanTimeSec, dtSec, positionOdom, parked);
+}
+
+inline std::size_t FixedMapSkfCompanion::onWritePosesRetired(const std::vector<WritePoseKey> & retiredKeys)
+{
+  if (!initialized_) {
+    return 0;
+  }
+  kfMgr_.onWritePoseBatchesRetired(retiredKeys, retiredSlotsScratch_);
+  for (const std::uint16_t slot : retiredSlotsScratch_) {
+    storage_.retireSlot(slot);
+  }
+  return retiredSlotsScratch_.size();
+}
+
+inline SlotAllocResult FixedMapSkfCompanion::allocateInternalAnchor(
+  const Eigen::Ref<const Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic>> & fClone,
+  const Eigen::Ref<const Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic>> & lTheta) noexcept
+{
+  if (!initialized_ || thetaCapacityExceeded_) {
+    return {kInvalidSlotIndex, SlotAllocStatus::kInvalidDimensions};
+  }
+  return storage_.allocateClonedSlot(fClone, lTheta, SlotKind::kInternalAnchor, false);
+}
+
+inline bool FixedMapSkfCompanion::applyStaticHold(std::uint16_t internalAnchorSlot, double velSigma) noexcept
+{
+  if (!initialized_ || thetaCapacityExceeded_ || health_ == FrontendHealth::kLost || storage_.isOverflowLatched() ||
+      storage_.slotKind(internalAnchorSlot) != SlotKind::kInternalAnchor) {
+    return false;
+  }
+  return storage_.overwriteLivePoseFromSlot(internalAnchorSlot, velSigma);
+}
+
+inline bool FixedMapSkfCompanion::retireInternalAnchor(std::uint16_t internalAnchorSlot) noexcept
+{
+  if (!initialized_ || storage_.slotKind(internalAnchorSlot) != SlotKind::kInternalAnchor) {
+    return false;
+  }
+  return storage_.retireSlot(internalAnchorSlot);
+}
+
+inline bool FixedMapSkfCompanion::validateTransitionResets(const EpochTransition & transition) const noexcept
+{
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  if (transition.resetPLl.has_value() != transition.resetJL.has_value()) {
+    return false;
+  }
+  if (transition.resetPLl.has_value()) {
+    if (transition.resetPLl->rows() != dX || transition.resetPLl->cols() != dX || !transition.resetPLl->allFinite() ||
+        transition.resetJL->rows() != dX || transition.resetJL->cols() != dTheta || !transition.resetJL->allFinite()) {
+      return false;
+    }
+  }
+  if (transition.resetFBaseLive.has_value() &&
+      (transition.resetFBaseLive->rows() != kPoseTangentDim || transition.resetFBaseLive->cols() != dX ||
+       !transition.resetFBaseLive->allFinite())) {
+    return false;
+  }
+  if (transition.resetLBaseTheta.has_value() &&
+      (transition.resetLBaseTheta->rows() != kPoseTangentDim || transition.resetLBaseTheta->cols() != dTheta ||
+       !transition.resetLBaseTheta->allFinite())) {
+    return false;
+  }
+  if (transition.resetEndpoint.has_value() && !detail::companion::isValidEndpointGeometry(*transition.resetEndpoint)) {
+    return false;
+  }
+  return true;
+}
+
+inline void FixedMapSkfCompanion::finishEpochTransition(const EpochTransition & transition)
+{
+  health_ = FrontendHealth::kHealthy;
+  stochasticRelationship_ = SourceRelationship::kKnown;
+  stochasticBound_ = BoundBlock{};
+  stochasticBound_.kind = BoundKind::kUnknown;
+  if (transition.resetEndpoint.has_value()) {
+    latestEndpoint_ = *transition.resetEndpoint;
+    latestEndpoint_.qOdomBase.normalize();
+    epochStartStampNs_ = latestEndpoint_.stamp.ns;
+    completeThrough_ = latestEndpoint_.stamp;
+  } else {
+    epochStartStampNs_ = latestEndpoint_.stamp.ns;
+  }
+  liveStateStampNs_ = latestEndpoint_.stamp.ns;
+  if (transition.resetFBaseLive.has_value()) {
+    latestFBaseLive_ = *transition.resetFBaseLive;
+  }
+  if (transition.resetLBaseTheta.has_value()) {
+    latestLBaseTheta_ = *transition.resetLBaseTheta;
+  }
+  ckptRing_.clear();
+  pushCurrentCheckpoint();
+}
+
+inline bool FixedMapSkfCompanion::applyRecoveryEpochTransition(const EpochTransition & transition)
+{
+  if (!validateTransitionResets(transition)) {
+    return false;
+  }
+  const std::uint64_t oldEpoch = exportEpoch_;
+  ++exportEpoch_;
+  if (transition.incrementCoordinateEpoch) {
+    ++coordinateEpoch_;
+  }
+  pins_.expireAll(oldEpoch, storage_, true);
+  storage_.retireAllOfKind(SlotKind::kInternalAnchor);
+  kfMgr_.breakFirstPassChain();
+  if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
+    touchedPreEpochAnchor_ = false;
+    // Explicit non-continuous live reset: do NOT retag old anchors to new exportEpoch.
+    if (!storage_.resetLiveOnly(*transition.resetPLl, *transition.resetJL)) {
+      return false;
+    }
+  } else {
+    // Continuous recovery on current map: SKF stayed live during kLost observation.
+    kfMgr_.retagActiveAnchorsOnGeneration(mapGeneration_, oldEpoch, exportEpoch_);
+  }
+  // Note: overflowLatched_ is intentionally NOT cleared without clearing the map
+  // (kResetMapOnly/kResetMapAndFilter).
+  finishEpochTransition(transition);
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::applyResetFilterOnlyTransition(const EpochTransition & transition)
+{
+  if (!validateTransitionResets(transition)) {
+    return false;
+  }
+  const std::uint64_t oldEpoch = exportEpoch_;
+  ++exportEpoch_;
+  if (transition.incrementCoordinateEpoch) {
+    ++coordinateEpoch_;
+  }
+  pins_.expireAll(oldEpoch, storage_, true);
+  storage_.retireAllOfKind(SlotKind::kInternalAnchor);
+  kfMgr_.breakFirstPassChain();
+  if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
+    if (!storage_.resetLiveOnly(*transition.resetPLl, *transition.resetJL)) {
+      return false;
+    }
+  } else {
+    const LiveStateMatrix defaultP = LiveStateMatrix::Identity(storage_.liveDim(), storage_.liveDim());
+    const LiveThetaMatrix defaultJ = LiveThetaMatrix::Zero(storage_.liveDim(), storage_.thetaDim());
+    storage_.resetLiveOnly(defaultP, defaultJ);
+  }
+  touchedPreEpochAnchor_ = false;
+  finishEpochTransition(transition);
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::applyResetMapAndFilterTransition(const EpochTransition & transition)
+{
+  if (!validateTransitionResets(transition)) {
+    return false;
+  }
+  const std::uint64_t oldEpoch = exportEpoch_;
+  ++exportEpoch_;
+  if (transition.incrementCoordinateEpoch) {
+    ++coordinateEpoch_;
+  }
+  ++mapGeneration_;
+  pins_.expireAll(oldEpoch, storage_, false);
+  kfMgr_.clear();
+  if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
+    if (!storage_.resetAll(*transition.resetPLl, *transition.resetJL)) {
+      return false;
+    }
+  } else {
+    const LiveStateMatrix defaultP = LiveStateMatrix::Identity(storage_.liveDim(), storage_.liveDim());
+    const LiveThetaMatrix defaultJ = LiveThetaMatrix::Zero(storage_.liveDim(), storage_.thetaDim());
+    storage_.resetAll(defaultP, defaultJ);
+  }
+  touchedPreEpochAnchor_ = false;
+  finishEpochTransition(transition);
+  return true;
+}
+
+inline bool FixedMapSkfCompanion::onEpochTransition(const EpochTransition & transition)
+{
+  if (!initialized_ || thetaCapacityExceeded_) {
+    return false;
+  }
+
+  switch (transition.kind) {
+    case EpochTransitionKind::kEnterLost: {
+      health_ = FrontendHealth::kLost;
+      pins_.expireAll(exportEpoch_, storage_, true);
+      storage_.retireAllOfKind(SlotKind::kInternalAnchor);
+      kfMgr_.breakFirstPassChain();
+      return true;
+    }
+    case EpochTransitionKind::kCommitRecoveryEpochOnCurrentMap:
+      return applyRecoveryEpochTransition(transition);
+    case EpochTransitionKind::kResetFilterOnly:
+      return applyResetFilterOnlyTransition(transition);
+    case EpochTransitionKind::kResetMapOnly: {
+      ++mapGeneration_;
+      kfMgr_.clear();
+      storage_.retireAllOfKind(SlotKind::kSpatialKeyframe);
+      return true;
+    }
+    case EpochTransitionKind::kResetMapAndFilter:
+      return applyResetMapAndFilterTransition(transition);
+    case EpochTransitionKind::kSetPriorMapActive: {
+      priorMapActive_ = transition.priorMapActive;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline PinError FixedMapSkfCompanion::checkPinPreconditions(const ClockStamp & targetStamp) const noexcept
+{
+  if (thetaCapacityExceeded_) {
+    return PinError::kThetaColCapacityExceeded;
+  }
+  if (!initialized_) {
+    return PinError::kFrontendLost;
+  }
+  if (priorMapActive_) {
+    return PinError::kPriorMapSourceUnknown;
+  }
+  if (health_ == FrontendHealth::kLost) {
+    return PinError::kFrontendLost;
+  }
+  if (storage_.isOverflowLatched()) {
+    return PinError::kCompanionResourceOverflow;
+  }
+  if (touchedPreEpochAnchor_) {
+    return PinError::kTargetBeforeCheckpointHorizon;
+  }
+  if (targetStamp.clockDomain != cfg_.clockDomain || targetStamp.clockEpoch != cfg_.clockEpoch) {
+    return PinError::kClockDomainMismatch;
+  }
+  if (targetStamp.ns > completeThrough_.ns) {
+    return PinError::kTargetInFuture;
+  }
+  const std::int64_t horizonFloorNs =
+    std::max(epochStartStampNs_, std::max(ckptRing_.earliestStampNs(), completeThrough_.ns - kMaxCheckpointHistoryNs));
+  if (targetStamp.ns < horizonFloorNs) {
+    return PinError::kTargetBeforeCheckpointHorizon;
+  }
+
+  return PinError::kNone;
+}
+
+inline bool FixedMapSkfCompanion::preparePinCloneMatrices(const ClockStamp & targetStamp,
+                                                          EndpointSummary & pinEndpoint,
+                                                          Row6xLiveMatrix & fClone,
+                                                          JacobianThetaMatrix & lClone,
+                                                          Matrix6d & qExtra,
+                                                          std::optional<ReconstructedEndpoint> & reconOpt) const
+{
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  if (targetStamp.ns == latestEndpoint_.stamp.ns && liveStateStampNs_ == latestEndpoint_.stamp.ns) {
+    pinEndpoint.construction = EndpointConstruction::kCommittedFeScan;
+  } else if (targetStamp.ns > latestEndpoint_.stamp.ns && liveStateStampNs_ == latestEndpoint_.stamp.ns) {
+    reconOpt = ckptRing_.reconstructFromLatest(targetStamp.ns);
+    if (!reconOpt.has_value()) {
+      return false;
+    }
+    pinEndpoint = reconOpt->endpoint;
+    fClone.resize(kPoseTangentDim, dX);
+    fClone.noalias() = reconOpt->fBaseLive * reconOpt->phiFromCheckpoint;
+    lClone.resize(kPoseTangentDim, dTheta);
+    if (dTheta > 0) {
+      lClone.noalias() = reconOpt->fBaseLive * reconOpt->deltaBTheta + reconOpt->lBaseTheta;
+    }
+    Row6xLiveMatrix fQ(kPoseTangentDim, dX);
+    fQ.noalias() = reconOpt->fBaseLive * reconOpt->qAdded;
+    qExtra.noalias() = fQ * reconOpt->fBaseLive.transpose();
+  } else {
+    // Target predates the latest committed scan without an existing alias, or companion is mid-scan.
+    return false;
+  }
+
+  return true;
+}
+
+inline void FixedMapSkfCompanion::accumulateVirtualPinSharedNoise(std::uint16_t storageSlot,
+                                                                  const ClockStamp & targetStamp,
+                                                                  const Matrix6d & qExtra,
+                                                                  const ReconstructedEndpoint & recon)
+{
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  if (!qExtra.isZero(0.0)) {
+    storage_.addAdditionalSlotDiagonalCovariance(storageSlot, qExtra);
+  }
+  // Add exact shared IMU process noise cross-covariance against any other active virtual pin
+  // reconstructed from the same checkpoint: Cov(w_{ckpt->t_min}, w_{ckpt->t_max}) = Q_{ckpt->t_min} * Phi^T.
+  for (const PinnedSlotEntry & other : pins_.physicalSlots()) {
+    if (!other.active || other.exportEpoch != exportEpoch_ || !other.isVirtualPostCheckpoint ||
+        other.causalBaseScanSeq != recon.checkpointScanSeq) {
+      continue;
+    }
+    LiveStateMatrix phiBetween;
+    LiveStateMatrix unusedQ;
+    LiveThetaMatrix unusedB;
+    if (other.stamp.ns <= targetStamp.ns) {
+      if (ckptRing_.integrateImuInterval(other.stamp.ns, targetStamp.ns, dX, dTheta, phiBetween, unusedQ, unusedB)) {
+        Row6xLiveMatrix fQ(kPoseTangentDim, dX);
+        fQ.noalias() = other.causalFBaseLive * other.causalQAddedFromBase;
+        Row6xLiveMatrix fQPhiT(kPoseTangentDim, dX);
+        fQPhiT.noalias() = fQ * phiBetween.transpose();
+        Matrix6d deltaPOtherNew;
+        deltaPOtherNew.noalias() = fQPhiT * recon.fBaseLive.transpose();
+        storage_.addCrossSlotCovariance(other.storageSlot, storageSlot, deltaPOtherNew);
+      }
+    } else {
+      if (ckptRing_.integrateImuInterval(targetStamp.ns, other.stamp.ns, dX, dTheta, phiBetween, unusedQ, unusedB)) {
+        Row6xLiveMatrix fQ(kPoseTangentDim, dX);
+        fQ.noalias() = recon.fBaseLive * recon.qAdded;
+        Row6xLiveMatrix fQPhiT(kPoseTangentDim, dX);
+        fQPhiT.noalias() = fQ * phiBetween.transpose();
+        Matrix6d deltaPNewOther;
+        deltaPNewOther.noalias() = fQPhiT * other.causalFBaseLive.transpose();
+        storage_.addCrossSlotCovariance(storageSlot, other.storageSlot, deltaPNewOther);
+      }
+    }
+  }
+}
+
+inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
+                                                ConsumerRole role,
+                                                const ClockStamp & targetStamp,
+                                                const ObservationId & callerObsId)
+{
+  PinOutcome out;
+  out.error = checkPinPreconditions(targetStamp);
+  if (out.error != PinError::kNone)
+    return out;
+
+  // Check idempotency, obs conflict, or same-timestamp aliasing first.
+  if (pins_.tryResolveExistingOrAlias(consumer, role, targetStamp, callerObsId, exportEpoch_, storage_, out)) {
+    return out;
+  }
+
+  // Check capacity before allocating a new physical slot (never silently evict).
+  const PinError capErr = pins_.checkNewPhysicalSlotCapacity(role);
+  if (capErr != PinError::kNone) {
+    out.error = capErr;
+    return out;
+  }
+
+  // Clone from live state (committed scan or causal IMU forward reconstruction from latest checkpoint).
+  EndpointSummary pinEndpoint = latestEndpoint_;
+  Row6xLiveMatrix fClone = latestFBaseLive_;
+  JacobianThetaMatrix lClone = latestLBaseTheta_;
+  Matrix6d qExtra = Matrix6d::Zero();
+  std::optional<ReconstructedEndpoint> reconOpt;
+
+  if (!preparePinCloneMatrices(targetStamp, pinEndpoint, fClone, lClone, qExtra, reconOpt)) {
+    out.error = PinError::kTargetBeforeCheckpointHorizon;
+    return out;
+  }
+
+  const bool isTracker = (role == ConsumerRole::kYawTracker);
+  const SlotAllocResult alloc = storage_.allocateClonedSlot(fClone, lClone, SlotKind::kPinnedBase, isTracker);
+  if (alloc.status == SlotAllocStatus::kTrackerSlotQuotaExceeded) {
+    out.error = PinError::kTrackerSlotQuotaExceeded;
+    return out;
+  }
+  if (alloc.status != SlotAllocStatus::kOk) {
+    out.error = PinError::kPinCapacityExceeded;
+    return out;
+  }
+
+  const auto storageSlot = static_cast<std::uint16_t>(alloc.slot);
+  if (reconOpt)
+    accumulateVirtualPinSharedNoise(storageSlot, targetStamp, qExtra, *reconOpt);
+
+  PinOutcome regOut = pins_.registerNewPhysicalPin(consumer, role, callerObsId, storageSlot, exportEpoch_, pinEndpoint);
+  if (regOut.error == PinError::kNone) {
+    PinnedSlotEntry * phys = pins_.mutablePhysicalSlot(regOut.receipt.physicalSlotIndex);
+    if (phys != nullptr) {
+      if (reconOpt) {
+        phys->isVirtualPostCheckpoint = true;
+        phys->causalSharedNoiseFolded = false;
+        phys->causalBaseScanSeq = reconOpt->checkpointScanSeq;
+        phys->causalBaseStampNs = reconOpt->checkpointStampNs;
+        phys->causalFBaseLive = reconOpt->fBaseLive;
+        phys->causalPhiFromBase = reconOpt->phiFromCheckpoint;
+        phys->causalQAddedFromBase = reconOpt->qAdded;
+      } else if (ScanCheckpoint * latestCkpt = ckptRing_.latestMutable(); latestCkpt != nullptr) {
+        phys->causalBaseScanSeq = latestCkpt->scanSequence;
+        phys->causalBaseStampNs = latestCkpt->endpoint.stamp.ns;
+        LiveBy6Matrix pLPin;
+        if (storage_.extractSlotLiveCross(storageSlot, pLPin)) {
+          latestCkpt->recordPinnedCross(storageSlot, phys->pinInstanceSeq, pLPin);
+        }
+      }
+    }
+  }
+  return regOut;
+}
+
+inline ReleaseStatus FixedMapSkfCompanion::releaseBase(const ConsumerId & consumer, std::uint64_t handleId) noexcept
+{
+  std::optional<RetiredPinIdentity> retired;
+  const auto status = pins_.release(consumer, handleId, exportEpoch_, storage_, &retired);
+  auto * checkpoint = ckptRing_.latestMutable();
+  if (retired && checkpoint) {
+    for (auto & cross : checkpoint->pinnedCross) {
+      if (cross.storageSlot == retired->storageSlot && cross.pinInstanceSeq == retired->pinInstanceSeq)
+        cross.active = false;
+    }
+  }
+  return status;
+}
+
+inline void FixedMapSkfCompanion::computeAvailability(Availability & outAvail,
+                                                      UnavailableReason & outReason) const noexcept
+{
+  if (thetaCapacityExceeded_) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kThetaColCapacityExceeded;
+    return;
+  }
+  if (!initialized_) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kHistoryIncomplete;
+    return;
+  }
+  if (priorMapActive_) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kPriorMapSourceUnknown;
+    return;
+  }
+  if (health_ == FrontendHealth::kLost) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kFrontendLost;
+    return;
+  }
+  if (storage_.isOverflowLatched()) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kResourceOverflow;
+    return;
+  }
+  if (touchedPreEpochAnchor_) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kHistoryIncomplete;
+    return;
+  }
+  outAvail = Availability::kAvailable;
+  outReason = UnavailableReason::kNone;
+}
+
+inline RelativeEvidenceV2 FixedMapSkfCompanion::makeUnavailableEvidence(FrontendHealth health,
+                                                                        UnavailableReason reason) const
+{
+  RelativeEvidenceV2 ev;
+  ev.contractVersion = kContractVersionV2;
+  ev.contractHash = cfg_.contractHash;
+  ev.producerInstance = cfg_.producerInstance;
+  ev.exportEpoch = exportEpoch_;
+  ev.coordinateEpoch = coordinateEpoch_;
+  ev.mapGeneration = mapGeneration_;
+  ev.modelId = cfg_.modelId;
+  ev.availability = Availability::kNotAvailable;
+  ev.health = health;
+  ev.unavailableReason = reason;
+  ev.boundMethod = BoundMethod::kUnspecified;
+  ev.stochasticRelationship = SourceRelationship::kUnspecified;
+  ev.stochasticBound.kind = BoundKind::kUnknown;
+  ev.hasNumericPayload = false;
+  ev.sigmaStoch = Matrix6d::Zero();
+  ev.thetaCols = 0;
+  ev.thetaLayout.clear();
+  ev.jTheta = JacobianThetaMatrix::Zero(kPoseTangentDim, 0);
+  return ev;
+}
+
+inline RelativeEvidenceV2 FixedMapSkfCompanion::buildPairwiseEvidence(const EndpointSummary & epA,
+                                                                      const EndpointSummary & epB,
+                                                                      const PairwiseSlotBlocks & blocks) const
+{
+  if (epA.stamp.ns > epB.stamp.ns) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+
+  const Eigen::Matrix3d rA = epA.qOdomBase.normalized().toRotationMatrix();
+  const Eigen::Matrix3d rB = epB.qOdomBase.normalized().toRotationMatrix();
+  const Matrix6x12d jAb = makeRelativePoseJacobian(rA, epA.pOdomBase, epB.pOdomBase);
+
+  Eigen::Matrix<double, 2 * kPoseTangentDim, 2 * kPoseTangentDim> pJoint;
+  pJoint.topLeftCorner<kPoseTangentDim, kPoseTangentDim>() = blocks.pAA;
+  pJoint.topRightCorner<kPoseTangentDim, kPoseTangentDim>() = blocks.pAB;
+  pJoint.bottomLeftCorner<kPoseTangentDim, kPoseTangentDim>() = blocks.pAB.transpose();
+  pJoint.bottomRightCorner<kPoseTangentDim, kPoseTangentDim>() = blocks.pBB;
+
+  Matrix6d sigmaStoch = jAb * pJoint * jAb.transpose();
+  sigmaStoch = (0.5 * (sigmaStoch + sigmaStoch.transpose())).eval();
+
+  const int dTheta = storage_.thetaDim();
+  JacobianThetaMatrix jTheta = JacobianThetaMatrix::Zero(kPoseTangentDim, dTheta);
+  if (dTheta > 0) {
+    Eigen::Matrix<double, 2 * kPoseTangentDim, Eigen::Dynamic, Eigen::RowMajor, 2 * kPoseTangentDim, kMaxThetaCols>
+      jStack(2 * kPoseTangentDim, dTheta);
+    jStack.topRows<kPoseTangentDim>() = blocks.jA;
+    jStack.bottomRows<kPoseTangentDim>() = blocks.jB;
+    jTheta.noalias() = jAb * jStack;
+  }
+
+  RelativeEvidenceV2 ev;
+  ev.contractVersion = kContractVersionV2;
+  ev.contractHash = cfg_.contractHash;
+  ev.producerInstance = cfg_.producerInstance;
+  ev.exportEpoch = exportEpoch_;
+  ev.coordinateEpoch = coordinateEpoch_;
+  ev.mapGeneration = mapGeneration_;
+  ev.modelId = cfg_.modelId;
+  ev.availability = Availability::kAvailable;
+  ev.health = health_;
+  ev.unavailableReason = UnavailableReason::kNone;
+  ev.boundMethod = BoundMethod::kExactSpatialKeyframe;
+  ev.stochasticRelationship = stochasticRelationship_;
+  ev.stochasticBound = stochasticBound_;
+  ev.endpointA = epA;
+  ev.endpointB = epB;
+  ev.dRelBa = rA.transpose() * (epB.pOdomBase - epA.pOdomBase);
+  ev.qRelBaBb = Eigen::Quaterniond(rA.transpose() * rB).normalized();
+  ev.hasNumericPayload = true;
+  ev.sigmaStoch = sigmaStoch;
+  ev.thetaCols = cfg_.thetaCols;
+  ev.thetaLayout = cfg_.thetaLayout;
+  ev.jTheta = jTheta;
+
+  if (validateRelativeEvidenceV2(ev) != ValidateStatus::kOk) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kSelfCheckFailed);
+  }
+  return ev;
+}
+
+inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeBetweenPins(std::uint64_t baseHandleId,
+                                                                         std::uint64_t targetHandleId) const
+{
+  Availability avail = Availability::kNotAvailable;
+  UnavailableReason reason = UnavailableReason::kHistoryIncomplete;
+  computeAvailability(avail, reason);
+  if (avail != Availability::kAvailable) {
+    return makeUnavailableEvidence(health_, reason);
+  }
+
+  const PinnedSlotEntry * slotA = pins_.lookupActiveHandleSlot(baseHandleId, exportEpoch_);
+  const PinnedSlotEntry * slotB = pins_.lookupActiveHandleSlot(targetHandleId, exportEpoch_);
+  if (slotA == nullptr || slotB == nullptr) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+
+  PairwiseSlotBlocks blocks;
+  if (!storage_.extractPairwiseBlocks(slotA->storageSlot, slotB->storageSlot, blocks)) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kSelfCheckFailed);
+  }
+  EndpointSummary epA = slotA->endpoint;
+  epA.pinHandleId = baseHandleId;
+  EndpointSummary epB = slotB->endpoint;
+  epB.pinHandleId = targetHandleId;
+  return buildPairwiseEvidence(epA, epB, blocks);
+}
+
+inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToCurrent(std::uint64_t baseHandleId) const
+{
+  Availability avail = Availability::kNotAvailable;
+  UnavailableReason reason = UnavailableReason::kHistoryIncomplete;
+  computeAvailability(avail, reason);
+  if (avail != Availability::kAvailable) {
+    return makeUnavailableEvidence(health_, reason);
+  }
+
+  const PinnedSlotEntry * slotA = pins_.lookupActiveHandleSlot(baseHandleId, exportEpoch_);
+  if (slotA == nullptr) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+
+  PairwiseSlotBlocks blocks;
+  if (!storage_.extractSlotToLiveBlocks(
+        slotA->storageSlot, latestFBaseLive_, latestLBaseTheta_, Matrix6d::Zero(), blocks)) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kSelfCheckFailed);
+  }
+  EndpointSummary epA = slotA->endpoint;
+  epA.pinHandleId = baseHandleId;
+  return buildPairwiseEvidence(epA, latestEndpoint_, blocks);
+}
+
+inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64_t baseHandleId,
+                                                                     const ClockStamp & targetStamp) const
+{
+  Availability avail = Availability::kNotAvailable;
+  UnavailableReason reason = UnavailableReason::kHistoryIncomplete;
+  computeAvailability(avail, reason);
+  if (avail != Availability::kAvailable) {
+    return makeUnavailableEvidence(health_, reason);
+  }
+  if (targetStamp.clockDomain != cfg_.clockDomain || targetStamp.clockEpoch != cfg_.clockEpoch ||
+      targetStamp.ns > completeThrough_.ns) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+  const std::int64_t horizonFloorNs =
+    std::max(epochStartStampNs_, std::max(ckptRing_.earliestStampNs(), completeThrough_.ns - kMaxCheckpointHistoryNs));
+  if (targetStamp.ns < horizonFloorNs) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+  if (targetStamp.ns == latestEndpoint_.stamp.ns && liveStateStampNs_ == latestEndpoint_.stamp.ns) {
+    return queryRelativeToCurrent(baseHandleId);
+  }
+
+  const PinnedSlotEntry * slotA = pins_.lookupActiveHandleSlot(baseHandleId, exportEpoch_);
+  if (slotA == nullptr || slotA->stamp.ns > targetStamp.ns) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+
+  const ScanCheckpoint * ckpt = nullptr;
+  const std::optional<ReconstructedEndpoint> recon = ckptRing_.reconstructAt(targetStamp.ns, exportEpoch_, &ckpt);
+  if (!recon.has_value() || ckpt == nullptr) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+  }
+
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  Row6xLiveMatrix fLiveB(kPoseTangentDim, dX);
+  fLiveB.noalias() = recon->fBaseLive * recon->phiFromCheckpoint;
+  JacobianThetaMatrix lThetaB(kPoseTangentDim, dTheta);
+  if (dTheta > 0) {
+    lThetaB.noalias() = recon->fBaseLive * recon->deltaBTheta + recon->lBaseTheta;
+  }
+  Row6xLiveMatrix fQb(kPoseTangentDim, dX);
+  fQb.noalias() = recon->fBaseLive * recon->qAdded;
+  Matrix6d qExtraB;
+  qExtraB.noalias() = fQb * recon->fBaseLive.transpose();
+
+  PairwiseSlotBlocks blocks;
+  if (!storage_.extractSingleSlotBlocks(slotA->storageSlot, blocks.pAA, blocks.jA)) {
+    return makeUnavailableEvidence(health_, UnavailableReason::kSelfCheckFailed);
+  }
+  Row6xLiveMatrix fBPll(kPoseTangentDim, dX);
+  fBPll.noalias() = fLiveB * ckpt->pLl;
+  Matrix6d pBB;
+  pBB.noalias() = fBPll * fLiveB.transpose() + qExtraB;
+  blocks.pBB = 0.5 * (pBB + pBB.transpose());
+  blocks.jB.resize(kPoseTangentDim, dTheta);
+  if (dTheta > 0) {
+    blocks.jB.noalias() = fLiveB * ckpt->jL + lThetaB;
+  }
+
+  if (slotA->isVirtualPostCheckpoint && slotA->causalBaseScanSeq == ckpt->scanSequence) {
+    // Both virtual pin A and target B stem causally from the same checkpoint without an intervening scan update.
+    // Exact cross-covariance includes shared IMU process noise on [t_ckpt, t_A]:
+    //   P_AB = F_A Phi_{A<-ckpt} P_LL(ckpt) Phi_{B<-ckpt}^T F_B^T + F_A Q_{ckpt->A} Phi_{B<-A}^T F_B^T.
+    LiveStateMatrix phiAToB;
+    LiveStateMatrix unusedQ;
+    LiveThetaMatrix unusedB;
+    if (!ckptRing_.integrateImuInterval(slotA->stamp.ns, targetStamp.ns, dX, dTheta, phiAToB, unusedQ, unusedB)) {
+      return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+    }
+    Row6xLiveMatrix fLiveA(kPoseTangentDim, dX);
+    fLiveA.noalias() = slotA->causalFBaseLive * slotA->causalPhiFromBase;
+    Row6xLiveMatrix fAPll(kPoseTangentDim, dX);
+    fAPll.noalias() = fLiveA * ckpt->pLl;
+    Matrix6d pAB;
+    pAB.noalias() = fAPll * fLiveB.transpose();
+    Row6xLiveMatrix fAQ(kPoseTangentDim, dX);
+    fAQ.noalias() = slotA->causalFBaseLive * slotA->causalQAddedFromBase;
+    Row6xLiveMatrix fAQPhiT(kPoseTangentDim, dX);
+    fAQPhiT.noalias() = fAQ * phiAToB.transpose();
+    pAB.noalias() += fAQPhiT * recon->fBaseLive.transpose();
+    blocks.pAB = pAB;
+  } else {
+    // Historical checkpoint cached exact Cov(x_L(t_ckpt), e_A) for every active pinned slot (Q2=A).
+    const LiveBy6Matrix * pLPin = ckpt->findPinnedCross(slotA->storageSlot, slotA->pinInstanceSeq);
+    if (pLPin == nullptr) {
+      return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
+    }
+    blocks.pAB.noalias() = pLPin->transpose() * fLiveB.transpose();
+  }
+
+  EndpointSummary epA = slotA->endpoint;
+  epA.pinHandleId = baseHandleId;
+  return buildPairwiseEvidence(epA, recon->endpoint, blocks);
+}
+
+inline EpochHealthSnapshot FixedMapSkfCompanion::queryEpochHealth() const
+{
+  EpochHealthSnapshot snap;
+  snap.producerInstance = cfg_.producerInstance;
+  snap.exportEpoch = exportEpoch_;
+  snap.coordinateEpoch = coordinateEpoch_;
+  snap.mapGeneration = mapGeneration_;
+  snap.health = health_;
+  computeAvailability(snap.availability, snap.unavailableReason);
+  snap.completeThrough = completeThrough_;
+  snap.activePinHandles = pins_.activeHandleCount();
+  snap.activePinnedSlots = pins_.activePhysicalSlotCount();
+  snap.activeTrackerPinnedSlots = pins_.activeTrackerPhysicalSlotCount();
+  snap.activeSpatialKeyframes = kfMgr_.activeAnchorCount();
+  snap.overflowLatched = storage_.isOverflowLatched();
+  return snap;
+}
+
+}  // namespace lio_slam_core::fe_export_v2

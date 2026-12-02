@@ -92,6 +92,31 @@ TEST(SequenceLedger, ReorderedSampleWithinTheBoundIsProcessedOnce)
   EXPECT_EQ(l.counts().processed, 4U);
 }
 
+TEST(SequenceLedger, FirstSampleAtOrPastTheDeadlineCannotFillAnExpiredGap)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 1, 0);
+  ASSERT_EQ(l.observe(source(1), 0, 3, 10), StreamAdmission::Process);
+  EXPECT_EQ(l.observe(source(1), 0, 2, 10 + kLatenessNs), StreamAdmission::LateAfterGap);
+  l.progress(source(1), 0, 4, 0, true, 10 + kLatenessNs);
+  EXPECT_EQ(l.observe(source(1), 0, 4, 11 + kLatenessNs + kRetentionNs), StreamAdmission::LateAfterGap);
+  EXPECT_EQ(l.counts().missing, 2U);
+  EXPECT_EQ(l.counts().lateAfterGap, 2U);
+  EXPECT_EQ(l.counts().processed, 2U);
+}
+
+TEST(SequenceLedger, ZeroLatenessClosesANewGapImmediately)
+{
+  SequenceLedger l(kWindow, 0, 0, kRecords);
+  l.progress(source(1), 0, 3, 0, false, 0);
+  feed(l, source(1), 1, 1, 0);
+  EXPECT_EQ(l.counts().missing, 2U);
+  EXPECT_EQ(l.observe(source(1), 0, 2, 0), StreamAdmission::LateAfterGap);
+  ASSERT_EQ(l.observe(source(1), 0, 5, 0), StreamAdmission::Process);
+  EXPECT_EQ(l.counts().missing, 3U);
+  EXPECT_EQ(l.observe(source(1), 0, 4, 0), StreamAdmission::LateAfterGap);
+}
+
 TEST(SequenceLedger, MissingSequenceClosesOnceTheReorderWindowHasPassed)
 {
   auto l = ledger();
@@ -183,7 +208,7 @@ TEST(SequenceLedger, AnnouncedSequenceArrivingWithinTheRetentionIsProcessed)
 {
   auto l = ledger();
   feed(l, source(1), 1, 5, 0);
-  l.progress(source(1), 0, 8, 0, false, 100);
+  l.progress(source(1), 0, 8, 0, true, 100);
   feed(l, source(1), 6, 8, 100 + kRetentionNs - 1);
   l.expire(10 * kRetentionNs);
   EXPECT_TRUE(l.takeGaps().empty());
@@ -288,6 +313,29 @@ TEST(SequenceLedger, LateJoinerCountsTheUnmatchedPrefixApartFromGaps)
   l.expire(10 * kLatenessNs);
   EXPECT_TRUE(l.takeGaps().empty());
   EXPECT_EQ(l.highestContiguous(), 40U);
+}
+
+TEST(SequenceLedger, ReorderedProgressPreservesTheCumulativeSnapshotBeforeAndAfterJoining)
+{
+  auto l = ledger();
+  feed(l, source(1), 1, 1, 0);
+  l.progress(source(1), 0, 1, 0, true, 0);
+  l.progress(source(2), 0, 10, 2, true, 1);
+  l.progress(source(2), 0, 8, 0, false, 2);
+  EXPECT_EQ(l.source(), source(1));
+  feed(l, source(2), 1, 8, 3);
+  EXPECT_EQ(l.announced(), 10U);
+  EXPECT_EQ(l.counts().producerPublishFailures, 2U);
+  EXPECT_TRUE(l.endOfStream());
+  l.progress(source(2), 0, 7, 1, false, 4);
+  EXPECT_EQ(l.counts().producerPublishFailures, 2U);
+  EXPECT_TRUE(l.endOfStream());
+  l.expire(3 + kRetentionNs);
+  const auto gaps = l.takeGaps();
+  ASSERT_EQ(gaps.size(), 1U);
+  EXPECT_EQ(gaps[0].source, source(2));
+  EXPECT_EQ(gaps[0].firstSequence, 9U);
+  EXPECT_EQ(gaps[0].lastSequence, 10U);
 }
 
 TEST(SequenceLedger, NewEpochKeepsCountingTheSameInstance)

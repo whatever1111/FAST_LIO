@@ -147,6 +147,7 @@ public:
       ++counts_.epochChanges;
       epoch_ = epoch;
     }
+    expire(nowNs);
     const std::uint64_t known = std::max(received_, announced_);
     if (sequence > known) {
       if (sequence > known + 1)
@@ -166,7 +167,8 @@ public:
       return StreamAdmission::Duplicate;
     }
     closeOutsideWindow();
-    expire(nowNs);
+    if (latenessNs_ == 0)
+      expire(nowNs);  // A gap opened by this sample is already due.
     return StreamAdmission::Process;
   }
 
@@ -183,7 +185,13 @@ public:
       return;
     if (!active_ || source != source_) {
       // Applied when this source's first sample arrives; announcing never retires the current one.
-      pending_ = Announcement{source, last, publishFailures, endOfStream};
+      if (pending_ && pending_->source == source) {
+        pending_->last = std::max(pending_->last, last);
+        pending_->publishFailures = std::max(pending_->publishFailures, publishFailures);
+        pending_->endOfStream = pending_->endOfStream || endOfStream;
+      } else {
+        pending_ = Announcement{source, last, publishFailures, endOfStream};
+      }
       return;
     }
     announce(epoch, last, publishFailures, endOfStream, nowNs);
@@ -197,11 +205,22 @@ public:
     record({source, epoch, sequence, sequence, StreamGapReason::ConsumerOverflow, true, 1});
   }
 
-  // Closes every gap whose closing time has come, a higher one possibly before a lower one.
-  void expire(std::int64_t nowNs)
+  void expire(std::int64_t nowNs) { expireAndGetNextDeadline(nowNs); }
+
+  // Closes due gaps in any order and returns the earliest deadline still outstanding.
+  std::optional<std::int64_t> expireAndGetNextDeadline(std::int64_t nowNs)
   {
-    for (auto it = holes_.begin(); it != holes_.end();)
-      it = nowNs >= it->closeAtNs ? close(it) : std::next(it);
+    std::optional<std::int64_t> next;
+    for (auto it = holes_.begin(); it != holes_.end();) {
+      if (nowNs >= it->closeAtNs) {
+        it = close(it);
+      } else {
+        if (!next || it->closeAtNs < *next)
+          next = it->closeAtNs;
+        ++it;
+      }
+    }
+    return next;
   }
 
   std::vector<StreamGap> takeGaps()
@@ -279,8 +298,10 @@ private:
     closedThrough_ = 0;
     closed_.clear();
     endOfStream_ = false;
-    if (pending_ && pending_->source == source)
+    if (pending_ && pending_->source == source) {
       announce(epoch, pending_->last, pending_->publishFailures, pending_->endOfStream, nowNs);
+      expire(nowNs);
+    }
     pending_.reset();
   }
 
@@ -305,7 +326,7 @@ private:
     if (last > known)
       holes_.push_back({known + 1, last, nowNs + retentionNs_, epoch});
     announced_ = std::max(announced_, last);
-    counts_.producerPublishFailures = publishFailures;
+    counts_.producerPublishFailures = std::max(counts_.producerPublishFailures, publishFailures);
     endOfStream_ = endOfStream_ || endOfStream;
   }
 

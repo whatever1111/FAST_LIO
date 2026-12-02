@@ -7,6 +7,8 @@
 // callbacks all run in one mutually exclusive callback group reads through
 // GroupSerializedSubscription, which holds no lock.
 
+#include <rclcpp/create_timer.hpp>
+#include <rclcpp/expand_topic_or_service_name.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <rcl/remap.h>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -77,6 +80,36 @@ inline std::int64_t steadyNowNs()
 {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
     .count();
+}
+
+// Resolve the canonical name before adding the envelope/progress suffix. Foxy's topics
+// interface lacks resolve_topic_name(); these are the expansion and remap APIs its endpoints use.
+template<typename NodeT>
+std::string resolvedStreamTopic(NodeT & node, std::string topic)
+{
+  if constexpr (std::is_base_of_v<rclcpp::Node, NodeT>)
+    topic = rclcpp::extend_name_with_sub_namespace(topic, node.get_sub_namespace());
+  const auto expanded = rclcpp::expand_topic_or_service_name(topic, node.get_name(), node.get_namespace(), false);
+  const auto * handle = node.get_node_base_interface()->get_rcl_node_handle();
+  const auto * options = rcl_node_get_options(handle);
+  if (!options)
+    throw std::runtime_error("cannot resolve stream topic without ROS node options");
+  const auto * global = options->use_global_arguments ? &handle->context->global_arguments : nullptr;
+  char * remapped = nullptr;
+  const auto ret = rcl_remap_topic_name(&options->arguments,
+                                        global,
+                                        expanded.c_str(),
+                                        node.get_name(),
+                                        node.get_namespace(),
+                                        options->allocator,
+                                        &remapped);
+  if (ret != RCL_RET_OK)
+    rclcpp::exceptions::throw_from_rcl_error(ret, "remapping stream topic " + expanded);
+  const auto release = [allocator = options->allocator](char * value) {
+    allocator.deallocate(value, allocator.state);
+  };
+  const std::unique_ptr<char, decltype(release)> name(remapped, release);
+  return name ? std::string(name.get()) : expanded;
 }
 
 inline StreamSourceInstance instanceOf(const msg::StreamSequence & sequence)
@@ -158,15 +191,12 @@ private:
   std::atomic<bool> entered_{false};
 };
 
-// One consumer's ledger of a complete-sequence stream, fed by the envelopes the consumer
-// receives and by the producer's progress snapshot. It logs each join, each closed gap and each
-// run of samples that arrived after their gap had closed, and hands every gap to an optional sink
-// for the node's health output. BasicSequencedSubscription owns one together with the envelope
-// subscription, and the progress subscription joins that subscription's callback group. Lock
-// guards ledger_ and lateRun_ only and is never held across a log or the sink: std::mutex where
-// calls may overlap, CallbackGroupSerialized where they cannot.
+namespace detail
+{
+// Shared while a callback is executing. The ROS endpoints take weak references so that an
+// executor-selected callback can safely outlive the subscription that owned the stream.
 template<typename Lock>
-class BasicSequencedStreamReader
+class StreamReaderState : public std::enable_shared_from_this<StreamReaderState<Lock>>
 {
 public:
   using Now = std::function<std::int64_t()>;
@@ -174,19 +204,22 @@ public:
 
   // group: the envelope subscription's callback group, nullptr for the node's default group.
   template<typename NodeT>
-  BasicSequencedStreamReader(NodeT & node,
-                             std::string consumer,
-                             std::string topic,
-                             const StreamDepth & depth,
-                             GapSink sink = {},
-                             Now now = detail::steadyNowNs,
-                             rclcpp::CallbackGroup::SharedPtr group = nullptr)
+  StreamReaderState(NodeT & node,
+                    std::string consumer,
+                    std::string topic,
+                    const StreamDepth & depth,
+                    GapSink sink,
+                    Now now,
+                    rclcpp::CallbackGroup::SharedPtr group)
       : logger_(node.get_logger()),
         consumer_(std::move(consumer)),
-        topic_(std::move(topic)),
+        topic_(resolvedStreamTopic(node, std::move(topic))),
         depth_(depth),
         sink_(std::move(sink)),
         now_(std::move(now)),
+        base_(node.get_node_base_interface()),
+        timers_(node.get_node_timers_interface()),
+        group_(std::move(group)),
         // A gap a newer sample shows closes after L_src, one only the producer's progress announced
         // after T_ret, the horizon the depth covers. One call closes at most every interval the
         // window holds, the announced tail, one overflow and one retired tail, so nothing is
@@ -194,26 +227,12 @@ public:
         ledger_(depth.depth, depth.latenessNs(), depth.retentionNs(), depth.depth + 3)
   {
     if constexpr (std::is_same_v<Lock, CallbackGroupSerialized>) {
-      const auto serializing = group ? group : node.get_node_base_interface()->get_default_callback_group();
+      const auto serializing = group_ ? group_ : base_->get_default_callback_group();
       if (serializing->type() != rclcpp::CallbackGroupType::MutuallyExclusive)
         throw std::invalid_argument("stream reader " + consumer_ + " of " + sequencedTopic(topic_) +
                                     " holds no lock and needs a mutually exclusive callback group");
     }
-    rclcpp::SubscriptionOptions snapshot;
-    snapshot.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
-    snapshot.callback_group = std::move(group);
-    snapshot.event_callbacks.incompatible_qos_callback = incompatibleCallback(progressTopic(topic_));
-    progress_ =
-      detail::withQosEvents(logger_, progressTopic(topic_), snapshot, [&](const rclcpp::SubscriptionOptions & o) {
-        return node.template create_subscription<msg::StreamProgress>(
-          progressTopic(topic_),
-          snapshotReaderQos(depth.progressUnreadOnExit()),
-          [this](msg::StreamProgress::ConstSharedPtr progress) { onProgress(*progress); },
-          o);
-      });
   }
-  BasicSequencedStreamReader(const BasicSequencedStreamReader &) = delete;
-  BasicSequencedStreamReader & operator=(const BasicSequencedStreamReader &) = delete;
 
   const StreamDepth & depth() const { return depth_; }
   const std::string & topic() const { return topic_; }
@@ -222,9 +241,9 @@ public:
 
   // The options of this consumer's envelope subscription: a QoS mismatch with the writer is
   // counted and logged instead of leaving the stream silently empty.
-  rclcpp::SubscriptionOptions subscriptionOptions(rclcpp::SubscriptionOptions options = {})
+  rclcpp::SubscriptionOptions subscriptionOptions(rclcpp::SubscriptionOptions options, const std::string & endpoint)
   {
-    options.event_callbacks.incompatible_qos_callback = incompatibleCallback(sequencedTopic(topic_));
+    options.event_callbacks.incompatible_qos_callback = incompatibleCallback(endpoint);
     return options;
   }
 
@@ -350,7 +369,29 @@ private:
   // Every call but a late sample that continues the run ends it.
   void collect(Report & report)
   {
-    ledger_.expire(now_());
+    const auto now = now_();
+    const auto next = ledger_.expireAndGetNextDeadline(now);
+    // Only a change of earliest deadline changes the executor timer. An idle stream with
+    // every advertised sample accounted for has no timer to service.
+    if (next != expiryNs_) {
+      if (expiryTimer_)
+        expiryTimer_->cancel();
+      expiryTimer_.reset();
+      if (next) {
+        expiryTimer_ = rclcpp::create_wall_timer(
+          std::chrono::nanoseconds(*next - now),
+          [weak = this->weak_from_this()](rclcpp::TimerBase & timer) {
+            if (const auto state = weak.lock())
+              state->expire();
+            else
+              timer.cancel();
+          },
+          group_,
+          base_.get(),
+          timers_.get());
+      }
+      expiryNs_ = next;
+    }
     report.gaps = ledger_.takeGaps();
     report.counts = ledger_.counts();
     if (!report.lateContinues && lateRun_) {
@@ -410,16 +451,20 @@ private:
 
   std::function<void(rclcpp::QOSRequestedIncompatibleQoSInfo &)> incompatibleCallback(std::string endpoint)
   {
-    return [this, endpoint = std::move(endpoint)](rclcpp::QOSRequestedIncompatibleQoSInfo & info) {
-      incompatible_.fetch_add(1);
-      RCLCPP_ERROR(logger_,
-                   "stream_qos_mismatch consumer=%s reader=%s policy=%d total=%d: the writer does not offer what "
-                   "this complete-sequence reader requests, so nothing is delivered",
-                   consumer_.c_str(),
-                   endpoint.c_str(),
-                   static_cast<int>(info.last_policy_kind),
-                   info.total_count);
-    };
+    return
+      [weak = this->weak_from_this(), endpoint = std::move(endpoint)](rclcpp::QOSRequestedIncompatibleQoSInfo & info) {
+        const auto state = weak.lock();
+        if (!state)
+          return;
+        state->incompatible_.fetch_add(1);
+        RCLCPP_ERROR(state->logger_,
+                     "stream_qos_mismatch consumer=%s reader=%s policy=%d total=%d: the writer does not offer what "
+                     "this complete-sequence reader requests, so nothing is delivered",
+                     state->consumer_.c_str(),
+                     endpoint.c_str(),
+                     static_cast<int>(info.last_policy_kind),
+                     info.total_count);
+      };
   }
 
   rclcpp::Logger logger_;
@@ -428,10 +473,77 @@ private:
   const StreamDepth depth_;
   const GapSink sink_;
   const Now now_;
-  mutable Lock lock_;  // leaf lock: guards ledger_ and lateRun_ only
+  rclcpp::node_interfaces::NodeBaseInterface::SharedPtr base_;
+  rclcpp::node_interfaces::NodeTimersInterface::SharedPtr timers_;
+  rclcpp::CallbackGroup::SharedPtr group_;
+  mutable Lock lock_;  // guards ledger_, lateRun_ and the deadline timer; released before logging or calling the sink
   SequenceLedger ledger_;
   std::optional<LateRun> lateRun_;  // the run of late samples not yet logged
   std::atomic<std::uint64_t> incompatible_{0};
+  std::optional<std::int64_t> expiryNs_;
+  rclcpp::TimerBase::SharedPtr expiryTimer_;
+};
+}  // namespace detail
+
+// One consumer's reader. Its progress, data and deadline callbacks share the requested group.
+template<typename Lock>
+class BasicSequencedStreamReader
+{
+  using State = detail::StreamReaderState<Lock>;
+
+public:
+  using Now = typename State::Now;
+  using GapSink = typename State::GapSink;
+
+  template<typename NodeT>
+  BasicSequencedStreamReader(NodeT & node,
+                             std::string consumer,
+                             std::string topic,
+                             const StreamDepth & depth,
+                             GapSink sink = {},
+                             Now now = detail::steadyNowNs,
+                             rclcpp::CallbackGroup::SharedPtr group = nullptr)
+      : state_(std::make_shared<State>(
+          node, std::move(consumer), std::move(topic), depth, std::move(sink), std::move(now), group))
+  {
+    const auto endpoint = progressTopic(state_->topic());
+    auto options = state_->subscriptionOptions({}, endpoint);
+    options.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+    options.callback_group = std::move(group);
+    progress_ = detail::withQosEvents(logger(), endpoint, options, [&](const rclcpp::SubscriptionOptions & o) {
+      return node.template create_subscription<msg::StreamProgress>(
+        endpoint,
+        snapshotReaderQos(depth.progressUnreadOnExit()),
+        [weak = std::weak_ptr<State>(state_)](msg::StreamProgress::ConstSharedPtr progress) {
+          if (const auto state = weak.lock())
+            state->onProgress(*progress);
+        },
+        o);
+    });
+  }
+  BasicSequencedStreamReader(const BasicSequencedStreamReader &) = delete;
+  BasicSequencedStreamReader & operator=(const BasicSequencedStreamReader &) = delete;
+
+  const StreamDepth & depth() const { return state_->depth(); }
+  const std::string & topic() const { return state_->topic(); }
+  std::string envelopeTopic() const { return state_->envelopeTopic(); }
+  const rclcpp::Logger & logger() const { return state_->logger(); }
+  rclcpp::SubscriptionOptions subscriptionOptions(rclcpp::SubscriptionOptions options = {})
+  {
+    return state_->subscriptionOptions(std::move(options), envelopeTopic());
+  }
+  bool admit(const msg::StreamSequence & sequence) { return state_->admit(sequence); }
+  void consumerOverflow(const msg::StreamSequence & sequence) { state_->consumerOverflow(sequence); }
+  void expire() { state_->expire(); }
+  StreamLedgerCounts counts() const { return state_->counts(); }
+  std::uint64_t highestContiguous() const { return state_->highestContiguous(); }
+  std::uint64_t pendingCount() const { return state_->pendingCount(); }
+  bool endOfStream() const { return state_->endOfStream(); }
+  std::uint64_t incompatibleWriters() const { return state_->incompatibleWriters(); }
+  void onProgress(const msg::StreamProgress & progress) { state_->onProgress(progress); }
+
+private:
+  std::shared_ptr<State> state_;
   rclcpp::Subscription<msg::StreamProgress>::SharedPtr progress_;
 };
 
@@ -455,37 +567,31 @@ public:
                              typename Reader::GapSink sink = {},
                              rclcpp::SubscriptionOptions options = {},
                              typename Reader::Now now = detail::steadyNowNs)
-      : reader_(
-          node, std::move(consumer), std::move(topic), depth, std::move(sink), std::move(now), options.callback_group),
-        callback_(withInfo(std::move(callback)))
+      : reader_(std::make_shared<Reader>(
+          node, std::move(consumer), std::move(topic), depth, std::move(sink), std::move(now), options.callback_group))
   {
+    const auto deliver = [weak = std::weak_ptr<Reader>(reader_), cb = withInfo(std::move(callback))](
+                           std::unique_ptr<Envelope> envelope, const rclcpp::MessageInfo & info) {
+      if (const auto reader = weak.lock(); reader && reader->admit(envelope->sequence))
+        cb(std::move(envelope), info);
+    };
     subscription_ =
-      detail::withQosEvents(reader_.logger(),
-                            reader_.envelopeTopic(),
-                            reader_.subscriptionOptions(std::move(options)),
+      detail::withQosEvents(reader_->logger(),
+                            reader_->envelopeTopic(),
+                            reader_->subscriptionOptions(std::move(options)),
                             [&](const rclcpp::SubscriptionOptions & o) {
                               return node.template create_subscription<Envelope>(
-                                reader_.envelopeTopic(),
-                                completeSequenceReaderQos(depth.depth),
-                                [this](std::unique_ptr<Envelope> envelope, const rclcpp::MessageInfo & info) {
-                                  if (reader_.admit(envelope->sequence))
-                                    callback_(std::move(envelope), info);
-                                },
-                                o);
+                                reader_->envelopeTopic(), completeSequenceReaderQos(depth.depth), deliver, o);
                             });
   }
   BasicSequencedSubscription(const BasicSequencedSubscription &) = delete;
   BasicSequencedSubscription & operator=(const BasicSequencedSubscription &) = delete;
 
-  Reader & reader() { return reader_; }
-  const Reader & reader() const { return reader_; }
+  Reader & reader() { return *reader_; }
+  const Reader & reader() const { return *reader_; }
   const typename rclcpp::Subscription<Envelope>::SharedPtr & subscription() const { return subscription_; }
   // The fully qualified canonical topic whose envelope this subscription reads.
-  std::string canonicalTopic() const
-  {
-    const std::string name = subscription_->get_topic_name();
-    return name.substr(0, name.size() - sequencedTopic("").size());
-  }
+  std::string canonicalTopic() const { return reader_->topic(); }
 
 private:
   template<typename CallbackT>
@@ -500,12 +606,11 @@ private:
     }
   }
 
-  Reader reader_;
-  const Callback callback_;
+  const std::shared_ptr<Reader> reader_;
   typename rclcpp::Subscription<Envelope>::SharedPtr subscription_;
 };
 
-// Invariant: every call into a GroupSerializedStreamReader (its envelope and progress callbacks,
+// Invariant: every call into a GroupSerializedStreamReader (its envelope, progress and expiry callbacks,
 // and any read of its counts) runs in the callbacks of the one mutually exclusive callback group
 // its subscription was created in. Nothing outside that group reads the reader's state.
 using GroupSerializedStreamReader = BasicSequencedStreamReader<CallbackGroupSerialized>;

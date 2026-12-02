@@ -34,7 +34,7 @@ public:
   SequencedStreamWriter(rclcpp::Node & node, const std::string & topic, std::size_t depth)
       : logger_(node.get_logger()),
         context_(node.get_node_base_interface()->get_context()),
-        topic_(topic),
+        topic_(detail::resolvedStreamTopic(node, topic)),
         source_(newSourceInstance())
   {
     rclcpp::PublisherOptions options;
@@ -48,12 +48,12 @@ public:
                    info.total_count);
     };
     publisher_ =
-      detail::withQosEvents(logger_, sequencedTopic(topic), options, [&](const rclcpp::PublisherOptions & o) {
-        return node.create_publisher<Envelope>(sequencedTopic(topic), completeSequenceQos(depth), o);
+      detail::withQosEvents(logger_, sequencedTopic(topic_), options, [&](const rclcpp::PublisherOptions & o) {
+        return node.create_publisher<Envelope>(sequencedTopic(topic_), completeSequenceQos(depth), o);
       });
     rclcpp::PublisherOptions snapshot;
     snapshot.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
-    progress_ = node.create_publisher<msg::StreamProgress>(progressTopic(topic), snapshotQos(), snapshot);
+    progress_ = node.create_publisher<msg::StreamProgress>(progressTopic(topic_), snapshotQos(), snapshot);
     timer_ = node.create_wall_timer(kStreamProgressPeriod, [this] { publishProgress(false); });
   }
   SequencedStreamWriter(const SequencedStreamWriter &) = delete;

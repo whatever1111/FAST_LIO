@@ -185,7 +185,7 @@ double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot4[MAXN], s_pl
   s_plot8[MAXN], s_plot9[MAXN], s_plot10[MAXN], s_plot11[MAXN];
 double solve_const_H_time = 0;
 int ekf_iters = 0;
-int kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
+int kdtree_size_st = 0, kdtree_size_end = 0, kdtree_delete_counter = 0;
 bool runtime_pos_log = false, pcd_save_en = false;
 bool ikd_profile = false;  // [ikd-profile] per-scan rebuild-split line, gated by env FLIO_IKD_PROFILE
 // Mapping pause/resume gate. Owned by PGO node (lio_slam_fastLioPGO publishes
@@ -3260,16 +3260,15 @@ void submitMapInsertion(MapInsertionQueue::Batch & ready, fast_lio::TimeAdmissio
   fast_lio::stageMapProvenance(ikdtree, std::move(ready.provenance));
   if (async_map_en) {
     // Off-thread: the worker calls Add_Points during the inter-scan gap; joined before
-    // the next scan's first tree op. add_point_size is known here (sizes); the Add wall
-    // time lands in g_async_add_us (see mapWorkerLoop). kdtree_incremental_time is left
+    // the next scan's first tree op. The Add wall time lands in g_async_add_us
+    // (see mapWorkerLoop). kdtree_incremental_time is left
     // untouched in this path — it is a main-thread debug stat and the worker must not
     // write plain globals the main thread reads.
-    add_point_size = (int)(PointToAdd.size() + PointNoNeedDownsample.size());
     dispatchMapAdd(PointToAdd, PointNoNeedDownsample, observer);
   } else {
     double st_time = omp_get_wtime();
     // One staged call adds both lists, as on the worker; both kinds are submitted before it, as on dispatch.
-    add_point_size = observeMapOperation(
+    observeMapOperation(
       observer,
       fast_lio::AdmissionMapKind::kIncrementalDownsampled,
       [&] { return std::array<std::uint64_t, 3>{PointToAdd.size(), 0, 0}; },
@@ -3280,7 +3279,6 @@ void submitMapInsertion(MapInsertionQueue::Batch & ready, fast_lio::TimeAdmissio
           [&] { return std::array<std::uint64_t, 3>{PointNoNeedDownsample.size(), 0, 0}; },
           [&] { return fast_lio::addStagedPoints(ikdtree, PointToAdd, PointNoNeedDownsample); });
       });
-    add_point_size = PointToAdd.size() + PointNoNeedDownsample.size();
     kdtree_incremental_time = omp_get_wtime() - st_time;
   }
 }
@@ -5571,7 +5569,7 @@ private:
 
   // One normal match after every state update, including wheel fusion. Operator/prior/recovery freezes pause
   // the whole insertion pipeline; a parked scan only withholds its own batch while earlier ones mature.
-  void
+  std::size_t
   updateMapAfterScan(const state_ikfom & before, double scan_rms_range, fast_lio::TimeAdmissionAccounting * observer)
   {
     const bool frozen_by_prior = params_.values().prior_map_freeze && prior_map_installed_;
@@ -5603,12 +5601,12 @@ private:
       }
       ready = map_insert_pending.advance(std::move(batch), map_insert_delay_scans);
     }
-    const bool writes_points = ready && (!ready->first.empty() || !ready->second.empty());
+    const std::size_t submitted_points = ready ? ready->first.size() + ready->second.size() : 0;
+    const bool writes_points = submitted_points != 0;
     if (degeneracy_debug)
       traceScan(before, flio_in_degraded, writes_points, map_reach_radius);
     if (stage_scan || writes_points)
       fast_lio::stageMapReach(ikdtree, pos_lid, map_reach_radius);
-    add_point_size = 0;
     if (ready) {
       submitMapInsertion(*ready, observer);
       if (writes_points)
@@ -5616,6 +5614,7 @@ private:
     } else if (stage_scan) {
       fast_lio::applyStagedMapReach(ikdtree);
     }
+    return submitted_points;
   }
 
   // The per-scan [SCAN] trace and the [DEGEN] line, while degeneracy_debug is on, after the scan's update and before
@@ -7118,7 +7117,8 @@ private:
 
       /*** add the feature points to map kdtree, then delete what this scan left out of reach ***/
       t3 = omp_get_wtime();
-      updateMapAfterScan(state_before_update, scan_ranges.rms_range, observer);
+      const int add_point_size =
+        static_cast<int>(updateMapAfterScan(state_before_update, scan_ranges.rms_range, observer));
       t5 = omp_get_wtime();
 
       // [ikd-profile] per-scan split: iEKF (search-bound) vs map_incre Add vs transform

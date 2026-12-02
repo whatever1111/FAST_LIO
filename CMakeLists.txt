@@ -567,7 +567,7 @@ ${sanitizer_tests}
   target_include_directories(test_imu_static_init_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   ament_add_gtest(test_plane_fit test/test_plane_fit.cpp)
   ament_add_gtest(test_simple_update_tangent test/test_simple_update_tangent.cpp)
-  ament_add_gtest(test_imu_process_validity test/test_imu_process_validity.cpp)
+  ament_add_gtest(test_imu_process_validity test/test_imu_process_validity.cpp src/frontend_parameters_ros.cpp)
   ament_add_gtest(test_imu_0906_timing test/test_imu_0906_timing.cpp TIMEOUT 240)
   target_compile_definitions(test_imu_0906_timing PRIVATE
     FASTLIO_0906_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/test/m20_0906_scan_timing.txt")

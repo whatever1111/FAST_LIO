@@ -3,11 +3,13 @@
 #include <iostream>
 #include <limits>
 #include <omp.h>
+#include <rclcpp/context.hpp>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 
 #include "IMU_Processing.hpp"
+#include "frontend_parameters_ros.hpp"
 #include "imu_initialization_validity.hpp"
 #include "reanchor_gate.hpp"
 
@@ -123,6 +125,7 @@ struct StaticInitFixture
   ImuProcess process;
   GapFixture::Filter filter;
   PointCloudXYZI::Ptr output = std::make_shared<PointCloudXYZI>();
+  double rawAccelZ = 9.81;
 
   StaticInitFixture()
   {
@@ -140,7 +143,7 @@ struct StaticInitFixture
     auto result = scan(origin + frame * 0.1);
     for (int i = frame == 0 ? 0 : 1; i <= 20; ++i) {
       const double x = moving ? (i % 2 == 0 ? 1.0 : -1.0) : 0.0;
-      addImu(result, origin + (frame * 20 + i) * 0.005, V3D(x, 0.0, 9.81), V3D(0.0, 0.0, moving ? 0.2 : 0.0));
+      addImu(result, origin + (frame * 20 + i) * 0.005, V3D(x, 0.0, rawAccelZ), V3D(0.0, 0.0, moving ? 0.2 : 0.0));
     }
     // Include both the point-derived end and the actual nanosecond-quantized IMU tail.
     result.lidar_end_time = std::max(result.lidar_end_time, rclcpp::Time(result.imu.back()->header.stamp).seconds());
@@ -170,6 +173,34 @@ TEST(ImuProcessValidity, T13SustainedStillInitializesAtFirstOneSecondFrameEnd)
     EXPECT_FALSE(f.process.initializationDegraded());
   }
   EXPECT_EQ(completeFrame, 9);
+}
+
+TEST(ImuProcessValidity, RawLivoxProfilesInitializeAtOneSecondWithoutDegradation)
+{
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  for (const char * profile : {"avia.yaml", "horizon.yaml", "mid360.yaml", "mower.yaml", "mower_flat.yaml"}) {
+    SCOPED_TRACE(profile);
+    rclcpp::NodeOptions options;
+    options.context(context);
+    options.arguments({"--ros-args", "--params-file", std::string(ROOT_DIR) + "config/" + profile});
+    rclcpp::Node node("laser_mapping", options);
+    fast_lio::FrontendParameters parameters;
+    fast_lio::FrontendStartup startup;
+    parameters.declareFront(node);
+    parameters.readImuInit(node, startup);
+
+    StaticInitFixture f;
+    f.process.init_static_params = startup.imu_init_static_params;
+    f.process.init_still_tol = startup.imu_init_still_tol;
+    f.process.init_still_timeout_s = startup.imu_init_still_timeout_s;
+    f.rawAccelZ = 1.0;  // Stationary Livox measurement in g, independent of the profile's expected magnitude.
+    for (int frame = 0; frame < 10; ++frame)
+      f.process.Process(f.input(frame), f.filter, f.output);
+    EXPECT_EQ(f.process.lastOutcome().reason, fast_lio::ImuProcessReason::kInitializationComplete);
+    EXPECT_FALSE(f.process.initializationDegraded());
+  }
+  context->shutdown("test complete");
 }
 
 TEST(ImuProcessValidity, T14MovingTimeoutCompletesWarnsAndDegradationSurvivesReset)

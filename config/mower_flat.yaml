@@ -8,6 +8,8 @@
         runtime_pos_log_enable: false
         map_file_path: "/data/fast_lio_map.pcd"
 
+        imu_init_still_gravity_ref: 1.0  # Raw /livox/imu acceleration is in g.
+
         common:
             lid_topic:  "/livox/lidar"
             imu_topic:  "/livox/imu"

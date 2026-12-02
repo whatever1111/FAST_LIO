@@ -620,4 +620,53 @@ TEST(SpatialKeyframeWitness, IdentityAndParallelCollectionPreserveFilterStateAnd
   const auto & p = off->filter.get_P();
   EXPECT_EQ(std::memcmp(p.data(), on->filter.get_P().data(), sizeof(double) * p.size()), 0);
 }
+
+TEST(SpatialKeyframeWitness, RecoveryOverRetainedPriorSkipsZeroAdmittedSeedAndStagesNonzeroSeed)
+{
+  const auto pt = [](float x) {
+    PointType p{};
+    p.x = x;
+    return p;
+  };
+  MapBackend map;
+  map.Init(0.5F, 26, 50, 1000);
+  map.set_downsample_param(0.1F);
+  ASSERT_TRUE(map.enablePointIdentity());
+  PointVector prior{pt(1.0F)};
+  ASSERT_EQ(map.AddPinnedPoints(prior), 1);
+
+  FrontendExportCompanionHost host;
+  host.configure(0.1);
+
+  const auto runRecovery = [&](std::uint64_t seq, float seedX) {
+    map.clearLive();
+    const auto sizeAfterClear = static_cast<std::size_t>(map.size());
+    PointVector seedPts{pt(seedX)};
+    addScanSeed(map, seedPts, seq);
+    const bool admitted = static_cast<std::size_t>(map.size()) > sizeAfterClear;
+    const std::uint32_t gen = *mapGeneration(map);
+    host.onMapReset(gen, false);
+    if (admitted) {
+      host.onSeedCommitted(
+        seq, gen, 0.1 * static_cast<double>(seq), Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity());
+    } else {
+      std::vector<WritePoseKey> retired;
+      takeRetiredWritePoses(map, retired);
+      host.onRetired(retired);
+    }
+    return std::make_pair(admitted, gen);
+  };
+
+  // Seed landing inside the pinned prior's fine cell admits 0 points: no spatial anchor or write batch is staged.
+  const auto [admittedDup, genDup] = runRecovery(5, 1.0F);
+  EXPECT_FALSE(admittedDup);
+  EXPECT_EQ(host.manager().activeAnchorCount(), 0U);
+  EXPECT_EQ(host.manager().lookupWriteBatchShortCov({static_cast<std::uint32_t>(5), genDup, 1}), nullptr);
+
+  // Seed over the same pinned prior entering a fresh fine cell admits >=1 point: stages 1 anchor and 1 write batch.
+  const auto [admittedNew, genNew] = runRecovery(6, 5.0F);
+  EXPECT_TRUE(admittedNew);
+  EXPECT_EQ(host.manager().activeAnchorCount(), 1U);
+  EXPECT_NE(host.manager().lookupWriteBatchShortCov({static_cast<std::uint32_t>(6), genNew, 1}), nullptr);
+}
 }  // namespace

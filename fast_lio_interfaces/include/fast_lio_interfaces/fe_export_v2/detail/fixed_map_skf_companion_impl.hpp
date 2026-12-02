@@ -1129,8 +1129,11 @@ inline bool FixedMapSkfCompanion::applyStaticHold(std::uint16_t internalAnchorSl
       storage_.slotKind(internalAnchorSlot) != SlotKind::kInternalAnchor) {
     return false;
   }
+  if (!storage_.overwriteLivePoseFromSlot(internalAnchorSlot, velSigma)) {
+    return false;
+  }
   ++liveRevision_;
-  return storage_.overwriteLivePoseFromSlot(internalAnchorSlot, velSigma);
+  return true;
 }
 
 inline bool FixedMapSkfCompanion::retireInternalAnchor(std::uint16_t internalAnchorSlot) noexcept

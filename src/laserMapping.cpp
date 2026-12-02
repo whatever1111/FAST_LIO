@@ -271,9 +271,9 @@ bool corr_dump_scan_active = false;  // this scan lies inside a dump window (set
 int corr_dump_iter = 0;              // measurement-model evaluations dumped so far on this scan
 
 // Engulfment latch; FrontendParams documents the divergence guard and the engulfment release.
-int consec_engulf_clear = 0;                  // running healthy-scan streak while latched
-bool engulf_latched = false;                  // sticky engulfed state (entered, not yet released)
-double engulf_latch_time = -1.0;              // lidar_end_time of the scan that latched (blind duration at release)
+int consec_engulf_clear = 0;      // running healthy-scan streak while latched
+bool engulf_latched = false;      // sticky engulfed state (entered, not yet released)
+double engulf_latch_time = -1.0;  // lidar_end_time of the scan that latched (blind duration at release)
 // Release policy (engulf_release.hpp): what velocity leaves the blind stretch. The default reproduces the legacy zero
 // velocity.
 fast_lio::ReleaseVelocityParams release_vel_params;
@@ -518,7 +518,7 @@ esekfom::esekf<state_ikfom, 12, input_ikfom> kf;
 // innovations after a release are explained as a roll error (docs/PGO_LOOP_TUNING.md §7.7). With a
 // sigma > 0 the assigned velocity gets that 1-σ and no cross terms; 0 keeps the legacy behaviour bit for bit.
 // The sigma of a discarded velocity (engulfment release, hole clamp, runaway/parked) is in FrontendParams.
-double zupt_vel_reset_sigma = 0.0;   // m/s; a velocity zeroed on static evidence (ZUPT, parked hold)
+double zupt_vel_reset_sigma = 0.0;  // m/s; a velocity zeroed on static evidence (ZUPT, parked hold)
 int vel_cov_resets = 0;
 inline void resetVelocityCovariance(double sigma_v)
 {
@@ -3073,7 +3073,8 @@ void readMapEnvironment(const rclcpp::Logger & logger)
 bool rebuildLocalMapStorage(int & map_before,
                             std::uint64_t seed_scan_seq,
                             fast_lio::TimeAdmissionAccounting * observer,
-                            bool prior_map_installed = false)
+                            bool prior_map_installed = false,
+                            bool * seed_admitted = nullptr)
 {
 #ifdef FASTLIO_TEST_HOOKS
   if (fast_lio_test::beforeResetJoin)
@@ -3105,11 +3106,14 @@ bool rebuildLocalMapStorage(int & map_before,
     // stopped fitting, the delivered map did not. Recovery drops what this run learned
     // and re-registers against what it was given.
     ikdtree.clearLive();
+    const auto size_after_clear = static_cast<std::size_t>(ikdtree.size());
     observeMapOperation(
       observer,
       fast_lio::AdmissionMapKind::kRecoveryAdd,
       [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
       [&] { return fast_lio::addScanSeed(ikdtree, feats_down_world->points, seed_scan_seq); });
+    if (seed_admitted)
+      *seed_admitted = static_cast<std::size_t>(ikdtree.size()) > size_after_clear;
     kept_prior = true;
   } else
 #endif
@@ -3119,6 +3123,8 @@ bool rebuildLocalMapStorage(int & map_before,
       fast_lio::AdmissionMapKind::kRecoveryBuild,
       [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
       [&] { return fast_lio::buildScanMap(ikdtree, feats_down_world->points, seed_scan_seq); });
+    if (seed_admitted)
+      *seed_admitted = fast_lio::mapBackendHoldsPoints(ikdtree);
   }
 #if defined(FASTLIO_TEST_HOOKS) && defined(USE_IVOX)
   if (seed_scan_seq == 0)
@@ -3138,9 +3144,9 @@ void dispatchMapAdd(PointVector & downsampled, PointVector & direct)
 {
   dispatchMapAdd(downsampled, direct, nullptr);
 }
-bool rebuildLocalMapStorage(int & before, std::uint64_t seed_scan_seq)
+bool rebuildLocalMapStorage(int & before, std::uint64_t seed_scan_seq, bool * seed_admitted = nullptr)
 {
-  return rebuildLocalMapStorage(before, seed_scan_seq, nullptr);
+  return rebuildLocalMapStorage(before, seed_scan_seq, nullptr, false, seed_admitted);
 }
 #endif
 
@@ -3888,7 +3894,6 @@ public:
     // double deltaT, deltaR, aver_time_consu = 0, aver_time_icp = 0, aver_time_match = 0, aver_time_incre = 0,
     // aver_time_solve = 0, aver_time_const_H_time = 0; bool flg_EKF_converged, EKF_stop_flg = 0;
 
-
     _featsArray.reset(new PointCloudXYZI());
 
     configureMapSampling();
@@ -3922,7 +3927,8 @@ public:
 #endif
     const auto mappingOutputQos = completeSequenceQos(kMappingOutputDepth);
     pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", mappingOutputQos);
-    pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", mappingOutputQos);
+    pubLaserCloudFull_body_ =
+      this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", mappingOutputQos);
     pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", latestValueQos());
     pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", latestValueQos());
 #ifdef FASTLIO_TEST_HOOKS
@@ -5033,15 +5039,16 @@ private:
       fast_lio::resetRecoveryReference(&recovery_state, fast_lio::traceNs(lidar_end_time), recovery_params),
       fast_lio::traceNs(lidar_end_time));
     int map_before = 0;
+    bool seed_admitted = true;
     std::uint64_t seed_scan_seq = lifecycle_scan_seq;
 #ifdef FASTLIO_TEST_HOOKS
     if (std::strcmp(tag, "TEST_PRE_REFERENCE") == 0)
       seed_scan_seq = 0;
 #endif
     const bool kept_prior =
-      rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_);
+      rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_, &seed_admitted);
     exportWitness_.onMapReset(fast_lio::mapGeneration(ikdtree).value_or(0), false);
-    recordSeedWitness(seed_scan_seq, prior_map_installed_);
+    recordSeedWitness(seed_scan_seq, prior_map_installed_, seed_admitted);
     map_reach_.noteWritten();                           // the rebuilt map is seeded from this scan
     fast_lio::resetParkedMapWrite(&parked_map_write_);  // nothing proves rest on the rebuilt map yet
     const auto prior =
@@ -5696,8 +5703,12 @@ private:
     exportWitness_.configure(filter_size_map_min);
   }
 
-  void recordSeedWitness(std::uint64_t seq, bool priorInstalled)
+  void recordSeedWitness(std::uint64_t seq, bool priorInstalled, bool admitted = true)
   {
+    if (!admitted) {
+      consumeRetiredWritePoses();
+      return;
+    }
     if (fast_lio::mapPointIdentityStatus(ikdtree) == fast_lio::MapIdentityStatus::kOk &&
         fast_lio::mapBackendHoldsPoints(ikdtree))
       exportWitness_.onSeedCommitted(
@@ -5715,10 +5726,7 @@ private:
     // point of wrote nothing to anchor, and the map has already retired its key: take that key out.
     const auto sizeBefore = static_cast<std::size_t>(ikdtree.size());
     fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq);
-    if (static_cast<std::size_t>(ikdtree.size()) > sizeBefore)
-      recordSeedWitness(lifecycle_scan_seq, priorInstalled);
-    else
-      consumeRetiredWritePoses();
+    recordSeedWitness(lifecycle_scan_seq, priorInstalled, static_cast<std::size_t>(ikdtree.size()) > sizeBefore);
   }
 
   void consumeRetiredWritePoses()

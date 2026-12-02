@@ -22,7 +22,7 @@ extern int feats_down_size;
 extern void startMapWorker();
 extern void stopMapWorker();
 extern void dispatchMapAdd(PointVector &, PointVector &);
-extern bool rebuildLocalMapStorage(int &, std::uint64_t);
+extern bool rebuildLocalMapStorage(int &, std::uint64_t, bool * = nullptr);
 
 namespace
 {
@@ -254,5 +254,44 @@ TEST(AsyncMapReset, WithoutTheWorkerOrADelayTheResetStillRebuilds)
 TEST(AsyncMapReset, WithoutTheWorkerEveryBatchOfAMultiScanDelayIsDiscarded)
 {
   expectResetWithoutTheWorker(3);
+}
+
+TEST(AsyncMapReset, RetainedPinnedPriorReportsZeroAndNonzeroSeedAdmission)
+{
+  async_map_en = false;
+  map_insert_pending.reset();
+  ikdtree.clear();
+  ikdtree = lio_ivox::IVox<PointType>();
+  ikdtree.Init(0.5f, 26, 50, 100);
+  ikdtree.set_downsample_param(0.1f);
+  ASSERT_TRUE(ikdtree.enablePointIdentity());
+
+  auto prior = pointAt(1.0f);
+  ASSERT_EQ(ikdtree.AddPinnedPoints(prior), 1);
+  ASSERT_EQ(ikdtree.pinnedVoxels(), 1u);
+
+  // Recovery seed landing entirely in an occupied pinned fine cell: 0 admitted, key immediately retired.
+  feats_down_body->points = pointAt(1.0f);
+  feats_down_size = 1;
+  int before = 0;
+  bool admitted = true;
+  EXPECT_TRUE(rebuildLocalMapStorage(before, 5, &admitted));
+  EXPECT_FALSE(admitted);
+  std::vector<fast_lio::WritePoseKey> retired;
+  ikdtree.takeRetiredWritePoses(retired);
+  ASSERT_EQ(retired.size(), 1u);
+  EXPECT_EQ(retired.front().frame_seq, 5u);
+  EXPECT_EQ(retired.front().generation, ikdtree.mapGeneration());
+  EXPECT_EQ(retired.front().origin, fast_lio::MapPointOrigin::kScanSeed);
+
+  // Recovery seed over the same pinned prior with at least one unoccupied fine cell: admitted == true.
+  feats_down_body->points = pointAt(50.0f);
+  feats_down_size = 1;
+  admitted = false;
+  EXPECT_TRUE(rebuildLocalMapStorage(before, 6, &admitted));
+  EXPECT_TRUE(admitted);
+  retired.clear();
+  ikdtree.takeRetiredWritePoses(retired);
+  EXPECT_TRUE(retired.empty());
 }
 }  // namespace

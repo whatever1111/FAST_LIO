@@ -189,6 +189,8 @@ struct Step
   Guard guard = Guard::kNatural;
   bool inject = false;
   std::array<double, 3> pos = {0.0, 0.0, 0.0};
+  std::array<double, 3> vel = kFixtureVelocity;
+  double cov_x_vx = 0.0;
   bool trip = false;
   Cloud cloud = Cloud::kDense;
   // IMU samples strictly inside (scan end + hole_from, scan end + hole_to) are not sent; equal bounds, no hole.
@@ -202,6 +204,7 @@ struct Step
   bool wheel = true;         // a wheel sample is published before the scan; by default a fresh zero
   double wheel_speed = 0.0;  // m/s; NaN is the bridge saying it cannot measure
   double wheel_age = 0.01;   // s between the wheel sample's stamp and the scan end
+  bool wheel_pair = false;   // also send the same speed 20 ms earlier, for an identifiable fit at scan end
   int relocalization = -1;   // index into Scenario::relocalizations, published before the scan
   // Input-driven slots: the cloud is queued before any IMU sample of the slot; the slot sends no IMU sample (a
   // later slot sends them, in stamp order); one more IMU sample is stamped exactly at the slot's scan end.
@@ -814,11 +817,12 @@ private:
       fixture.overwrite = true;
       for (int i = 0; i < 3; ++i) {
         fixture.pos[i] = s->pos[i];
-        fixture.vel[i] = kFixtureVelocity[i];
+        fixture.vel[i] = s->vel[i];
       }
       fixture.rot_wxyz[0] = 1.0;
       fixture.rot_wxyz[1] = fixture.rot_wxyz[2] = fixture.rot_wxyz[3] = 0.0;
       fixture.overwrite_cov = true;
+      fixture.cov_x_vx = s->cov_x_vx;
       for (std::size_t i = 0; i < kFixtureCovDiag.size(); ++i)
         fixture.cov_diag[i] = kFixtureCovDiag[i];
     };
@@ -1014,8 +1018,14 @@ private:
     if (!s.wheel)
       return;
     geometry_msgs::msg::TwistStamped message;
-    message.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround((scanEnd(scan) - s.wheel_age) * 1e9)));
+    const auto stamp = static_cast<std::int64_t>(std::llround((scanEnd(scan) - s.wheel_age) * 1e9));
     message.twist.linear.x = s.wheel_speed;
+    if (s.wheel_pair) {
+      message.header.stamp = rclcpp::Time(stamp - 20000000);
+      wheel_->publish(message);
+      executor_->spin_some();
+    }
+    message.header.stamp = rclcpp::Time(stamp);
     wheel_->publish(message);
     executor_->spin_some();
   }
@@ -3814,13 +3824,18 @@ constexpr int kParkedMapWriteScans = 8;  // parked at the origin: the anchor is 
 constexpr int kMovingOffScans = 4;
 constexpr double kMovingOffStep = 0.04;  // m per scan along x, more than half of the fixture's filter_size_map 0.05
 
-// One healthy moving scan, then healthy and parked at the origin, then moving off along x, every scan a step further.
-Scenario parkedThenMovingOff()
+Scenario parkedAtOrigin()
 {
   Scenario s = baseParams("parked_map_write", true);
   s.steps.push_back(step(Phase::kAnchorMove, Imu::kMoving, Guard::kHealthy, {0.0, 0.0, 0.0}));
   for (int i = 0; i < kParkedMapWriteScans; ++i)
     s.steps.push_back(step(Phase::kAnchorStatic, Imu::kStatic, Guard::kHealthy, {0.0, 0.0, 0.0}));
+  return s;
+}
+
+Scenario parkedThenMovingOff()
+{
+  auto s = parkedAtOrigin();
   for (int i = 1; i <= kMovingOffScans; ++i)
     s.steps.push_back(step(Phase::kAfter, Imu::kMoving, Guard::kHealthy, {kMovingOffStep * i, 0.0, 0.0}));
   return s;
@@ -3868,6 +3883,70 @@ TEST(AnchorLifecycleParkedMapWrite, AParkedScanStaysOutOfTheMapOnceTheAnchorIsUs
     EXPECT_FALSE(o->record.usable) << "step " << o->step;
     EXPECT_TRUE(o->record.map_updated) << "step " << o->step;
   }
+}
+
+TEST(AnchorLifecycleParkedMapWrite, ParkedMatchesReleaseEarlierBatchesAndUseEachSubmittedPose)
+{
+  Scenario s = parkedAtOrigin();
+  setParam(s, rclcpp::Parameter("mapping.map_insert_delay_scans", 2));
+  s.view_probe = true;
+  // All three scans are beyond the origin while their predecessors are still pending. The first batch goes to
+  // the map on the third match. Each subsequent scan returns to the most recently submitted pose.
+  for (double x : {5.0, 5.0, 5.1})
+    s.steps.push_back(step(Phase::kEvent, Imu::kStatic, Guard::kHealthy, {x, 0.0, 0.0}));
+  for (double x : {5.0, 5.0, 5.1})
+    s.steps.push_back(step(Phase::kAfter, Imu::kStatic, Guard::kHealthy, {x, 0.0, 0.0}));
+  const ChildResult r = runScenario(s);
+  ASSERT_TRUE(r.ok()) << r.describe();
+  const auto inserts = linesWhere(r, "[VIEW-PROBE]", "event", "insert");
+  for (const Phase phase : {Phase::kEvent, Phase::kAfter}) {
+    const auto scans = r.phase(phase);
+    ASSERT_EQ(scans.size(), 3u);
+    for (std::size_t i = 0; i < scans.size(); ++i) {
+      const auto & scan = scans[i]->record;
+      SCOPED_TRACE(scans[i]->step);
+      ASSERT_TRUE(scan.usable);
+      EXPECT_EQ(scan.map_updated, phase == Phase::kEvent);
+      const auto end_ms = std::to_string(msKey(scan.end_ns * 1e-9));
+      EXPECT_EQ(std::count_if(inserts.begin(),
+                              inserts.end(),
+                              [&](const std::string & line) { return valueOf(line, "end_ms") == end_ms; }),
+                phase == Phase::kEvent ? i == 2 : i < 2);
+    }
+  }
+}
+
+TEST(AnchorLifecycleParkedMapWrite, WheelPosteriorCrossesHalfACellAndBecomesTheWrittenReference)
+{
+  Scenario s = parkedAtOrigin();
+  setParam(s, rclcpp::Parameter("wheel_odom_en", true));
+  setParam(s, rclcpp::Parameter("wheel_vel_noise_vx", 0.01));
+  Step wheel = step(Phase::kEvent, Imu::kStatic, Guard::kHealthy, {0.010, 0.0, 0.0});
+  wheel.vel = {0.0, 0.0, 0.0};
+  wheel.cov_x_vx = 0.008;  // positive definite with Pxx = Pvx,vx = 0.01
+  wheel.wheel_pair = true;
+  wheel.wheel_speed = 0.04;  // inside the 0.05 m/s static-evidence gate
+  s.steps.push_back(wheel);
+  s.steps.push_back(step(Phase::kAfter, Imu::kStatic, Guard::kHealthy, {0.050, 0.0, 0.0}));
+  const ChildResult r = runScenario(s);
+  ASSERT_TRUE(r.ok()) << r.describe();
+  const auto parked = r.phase(Phase::kAnchorStatic);
+  ASSERT_FALSE(parked.empty());
+  ASSERT_TRUE(parked.back()->record.usable);
+  ASSERT_FALSE(parked.back()->record.map_updated);
+  const auto event = r.phase(Phase::kEvent);
+  ASSERT_EQ(event.size(), 1u);
+  const auto & corrected = *event.front();
+  ASSERT_TRUE(corrected.record.usable && corrected.odom_seen);
+  constexpr double half_cell = 0.025;
+  ASSERT_GT(corrected.odom_p[0], half_cell);  // the DDS wheel input moved the posterior across the write threshold
+  EXPECT_TRUE(corrected.record.map_updated);
+  const auto after = r.phase(Phase::kAfter);
+  ASSERT_EQ(after.size(), 1u);
+  ASSERT_TRUE(after.front()->record.usable && after.front()->odom_seen);
+  EXPECT_GT(std::abs(after.front()->odom_p[0] - wheel.pos[0]), half_cell);
+  EXPECT_LT(std::abs(after.front()->odom_p[0] - corrected.odom_p[0]), half_cell);
+  EXPECT_FALSE(after.front()->record.map_updated);
 }
 
 // An IMU coverage gap returns from the scan path before the anchor step, and ends the anchor right there: the

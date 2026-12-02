@@ -1,10 +1,8 @@
 // parked_map_write.hpp — whether a scan taken while the platform is parked writes to the map.
 //
-// The map keeps one point per fine cell of edge filter_size_map. Once the platform has been proven at rest, a scan
-// whose points lie less than half a cell from where the last written scan put them falls into the cells that scan
-// already filled: writing it adds no view of the scene, only one more write pose for every later search to mix in.
-// Such a scan is not written. The first scan whose points have moved more than half a cell is written again, so
-// what a parked map misses stays below its resolution.
+// With rest proven, hold back a scan if the bound on its points' RMS displacement is at most half a fine map cell.
+// The reference pose belongs to the last nonempty batch submitted to the map. With an insertion delay, later scans
+// can already be queued by the time that batch is submitted.
 //
 // Rest is proven by the front end's existing stationary anchor, unchanged. Once proven it stays proven until a scan
 // is written while the anchor is not usable, so a parked platform whose anchor drops keeps not writing; a platform
@@ -24,15 +22,14 @@
 namespace fast_lio
 {
 
-// Share of a map cell the scan's points may have moved since the last written scan and still not be written: half
-// a cell. The map keeps one point per fine cell, and the points of a scan that have moved less than half a cell
-// since the last written one land in the cells that scan already filled (design.md 2.6).
+// Parked displacement threshold in units of filter_size_map (design.md 2.6).
 constexpr double kParkedMapWriteCellShare = 0.5;
 
 struct ParkedMapWriteState
 {
   bool has_place = false;    // a scan has been written since the last reset
   bool rest_proven = false;  // the anchor has been usable since the last scan written without one
+  std::uint64_t last_anchored_scan = 0;
   Eigen::Vector3d place_pos = Eigen::Vector3d::Zero();            // the last written scan's lidar origin
   Eigen::Quaterniond place_rot = Eigen::Quaterniond::Identity();  // and its write rotation
   std::uint32_t map_generation = 0;                               // the map the place was written to
@@ -46,6 +43,7 @@ struct ParkedMapWriteInput
   bool anchor_usable = false;   // this scan's stationary anchor step found a usable anchor
   double map_cell = 0.0;        // filter_size_map (m)
   std::uint32_t map_generation = 0;
+  std::uint64_t scan_seq = 0;
 };
 
 struct ParkedMapWriteDecision
@@ -81,8 +79,10 @@ inline ParkedMapWriteDecision decideParkedMapWrite(ParkedMapWriteState * state, 
     resetParkedMapWrite(state);
     state->map_generation = in.map_generation;
   }
-  if (in.anchor_usable)
+  if (in.anchor_usable) {
     state->rest_proven = true;
+    state->last_anchored_scan = in.scan_seq;
+  }
   if (!state->has_place)
     return decision;
   // A body rotation by angle a moves a point at range r from the lidar origin by 2·r·sin(a/2) <= a·r, so the RMS
@@ -93,7 +93,8 @@ inline ParkedMapWriteDecision decideParkedMapWrite(ParkedMapWriteState * state, 
 }
 
 /// The scan described by `in` was written to the map: it becomes the place later scans are compared with. Written
-/// without a usable anchor, it ends the proof of rest. An unusable input leaves no place.
+/// without a usable anchor, it ends the proof of rest unless a later scan already proved rest while this batch
+/// was pending. An unusable input leaves no place.
 inline void noteMapWritten(ParkedMapWriteState * state, const ParkedMapWriteInput & in)
 {
   if (!parkedMapWriteInputUsable(in)) {
@@ -104,7 +105,7 @@ inline void noteMapWritten(ParkedMapWriteState * state, const ParkedMapWriteInpu
   state->place_pos = in.pos;
   state->place_rot = in.rot;
   state->map_generation = in.map_generation;
-  if (!in.anchor_usable)
+  if (!in.anchor_usable && in.scan_seq >= state->last_anchored_scan)
     state->rest_proven = false;
 }
 

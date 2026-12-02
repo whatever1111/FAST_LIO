@@ -113,6 +113,25 @@ TEST(ParkedMapWrite, ACreepWithTheAnchorHeldWritesOnceEveryHalfCell)
   EXPECT_EQ(writes, 20);
 }
 
+TEST(ParkedMapWrite, ADelayedWriteOnlyEndsRestProvenBeforeItsScan)
+{
+  fast_lio::ParkedMapWriteState state;
+  auto moving = scanAt(1.0, false);
+  moving.scan_seq = 10;
+  ASSERT_TRUE(fast_lio::decideParkedMapWrite(&state, moving).write);
+  auto parked = scanAt(1.0, true);
+  parked.scan_seq = 11;
+  ASSERT_TRUE(fast_lio::decideParkedMapWrite(&state, parked).write);  // nothing submitted yet
+  fast_lio::noteMapWritten(&state, moving);
+  auto lost_anchor = scanAt(1.0, false);
+  lost_anchor.scan_seq = 12;
+  EXPECT_FALSE(fast_lio::decideParkedMapWrite(&state, lost_anchor).write);
+  lost_anchor.pos.x() += kCell;
+  EXPECT_TRUE(fast_lio::decideParkedMapWrite(&state, lost_anchor).write);
+  fast_lio::noteMapWritten(&state, lost_anchor);
+  EXPECT_TRUE(fast_lio::decideParkedMapWrite(&state, lost_anchor).write);
+}
+
 TEST(ParkedMapWrite, ANewMapStartsOverAndWritesUntilTheAnchorIsUsableAgain)
 {
   fast_lio::ParkedMapWriteState state;

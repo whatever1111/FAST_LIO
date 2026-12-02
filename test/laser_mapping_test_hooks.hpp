@@ -43,6 +43,7 @@ struct AnchorFixtureState
   double vel[3] = {0.0, 0.0, 0.0};
   bool overwrite_cov = false;
   double cov_diag[23] = {};
+  double cov_x_vx = 0.0;
 };
 
 extern std::function<void()> beforeMapAdd;

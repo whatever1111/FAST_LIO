@@ -1155,7 +1155,7 @@ Scenario inputEpochScenario()
 
 // The map worker on (FLIO_ASYNC_MAP=1) with a two-scan insertion delay, and a runaway map reset in the middle: the
 // worker's additions, the batches the delay holds back, and the reset's join and discard, on the production path.
-Scenario workerScenario()
+Scenario workerScenario(int parked_after_reset = 6)
 {
   Scenario s = baseScenario("worker_delay_reset");
   s.async_map = true;
@@ -1167,7 +1167,7 @@ Scenario workerScenario()
   Slot reset = slot("runaway_reset", false, kGuardNatural);
   reset.trip = true;
   s.slots.push_back(reset);
-  append(s, 6, slot("static", false, kGuardNatural));
+  append(s, parked_after_reset, slot("static", false, kGuardNatural));
   s.claims = {"async_map_add", "delayed_insertion", "runaway_trip", "map_reset", "published", "odometry"};
   return s;
 }
@@ -3250,7 +3250,8 @@ TEST(FrontendPipelineWorker, AsyncMapDelayAndReset)
 
 TEST(FrontendPipelineWorker, AccountingDelayedResetAndShutdownJoinPreserveOriginalRecord)
 {
-  const auto run = checkAccountingScenario(workerScenario());
+  // Stop before parked scans drain the delay queue. Shutdown must observe both the pending batches and the join.
+  const auto run = checkAccountingScenario(workerScenario(3));
   EXPECT_GT(run.count("accounting.delayed_reset"), 0u);
   EXPECT_GT(run.count("accounting.delayed_pending"), 0u);
   EXPECT_GT(run.count("accounting.async_dispatch"), 0u);

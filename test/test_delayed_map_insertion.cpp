@@ -184,6 +184,32 @@ TEST(DelayedMapInsertion, ADelayedBatchIsLabelledWithItsStagingScan)
   EXPECT_FALSE(contains(map, 60));
 }
 
+TEST(DelayedMapInsertion, MatchesWithoutNewPointsReleaseTheAcceptedScanWithItsIdentity)
+{
+  Map map;
+  map.Init(0.3f, 26, 50, 1000);
+  ASSERT_TRUE(map.enablePointIdentity());
+  fast_lio::DelayedMapInsertion<Cloud, fast_lio::MapInsertProvenance> queue;
+  auto provenance = fast_lio::beginScanProvenance(true, 17, 1);
+  provenance.noteDirect(0);
+  ASSERT_FALSE(queue.stage({}, point(8), 2, std::move(provenance)));
+  EXPECT_FALSE(queue.advance(std::nullopt, 2));
+  EXPECT_FALSE(contains(map, 8));
+  auto ready = queue.advance(std::nullopt, 2);
+  ASSERT_TRUE(ready);
+  map.stagePointProvenance(std::move(ready->provenance));
+  map.addStagedPoints(ready->first, ready->second);
+  Cloud near;
+  std::vector<float> distances;
+  std::vector<fast_lio::MapPointIdentity> ids;
+  ASSERT_EQ(map.Nearest_Search_Identified(point(8).front(), 1, near, distances, ids), fast_lio::MapIdentityStatus::kOk);
+  ASSERT_EQ(ids.size(), 1u);
+  EXPECT_EQ(ids.front().frame_seq, 17u);
+  EXPECT_EQ(ids.front().origin, fast_lio::MapPointOrigin::kScanIncremental);
+  EXPECT_EQ(queue.pendingSize(), 0u);
+  EXPECT_FALSE(queue.advance(std::nullopt, 2));
+}
+
 TEST(DelayedMapInsertion, ResetDropsProvenanceWithItsPoints)
 {
   Map map;

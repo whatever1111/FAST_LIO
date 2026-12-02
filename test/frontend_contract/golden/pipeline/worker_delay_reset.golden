@@ -1,5 +1,5 @@
 # frontend contract golden: pipeline/worker_delay_reset
-# fork_sha: 7cdc821060f663455f9959cb8452059056820a0f
+# fork_sha: b684292f7ed57269760eda02d299985c9ad19c0e
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
@@ -426,7 +426,7 @@ slot 13 runaway_reset scan=13 start=2.2999999999999998 end=2.3499999999999996 im
 scan_begin end=2.3499999999999996
 imu_process
 imu_batch seq=14 disposition=committed reason=processed samples=20 pending=1 first_id=253
-scan_prepared count=2000 end=2.3499999999999996 map_adds=7
+scan_prepared count=2000 end=2.3499999999999996 map_adds=8
 h_rows feats=2000 end=2.3499999999999996 effective=2000
 h_select.v1 end=0x4002cccccccccccc call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4002cccccccccccc valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -466,7 +466,7 @@ slot 14 static scan=14 start=2.4000000000000004 end=2.4500000000000002 imu=stati
 scan_begin end=2.4499999999999997
 imu_process
 imu_batch seq=15 disposition=committed reason=processed samples=20 pending=1 first_id=273
-scan_prepared count=2000 end=2.4499999999999997 map_adds=7
+scan_prepared count=2000 end=2.4499999999999997 map_adds=8
 h_rows feats=2000 end=2.4499999999999997 effective=2000
 h_select.v1 end=0x4003999999999999 call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4003999999999999 valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -502,7 +502,7 @@ slot 15 static scan=15 start=2.5 end=2.5499999999999998 imu=static cloud=dense g
 scan_begin end=2.5499999999999998
 imu_process
 imu_batch seq=16 disposition=committed reason=processed samples=20 pending=1 first_id=293
-scan_prepared count=2000 end=2.5499999999999998 map_adds=7
+scan_prepared count=2000 end=2.5499999999999998 map_adds=8
 h_rows feats=2000 end=2.5499999999999998 effective=2000
 h_select.v1 end=0x4004666666666666 call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4004666666666666 valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -537,7 +537,7 @@ slot 16 static scan=16 start=2.6000000000000001 end=2.6499999999999999 imu=stati
 scan_begin end=2.6499999999999999
 imu_process
 imu_batch seq=17 disposition=committed reason=processed samples=20 pending=1 first_id=313
-scan_prepared count=2000 end=2.6499999999999999 map_adds=8
+scan_prepared count=2000 end=2.6499999999999999 map_adds=9
 h_rows feats=2000 end=2.6499999999999999 effective=2000
 h_select.v1 end=0x4005333333333333 call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4005333333333333 valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -573,7 +573,7 @@ slot 17 static scan=17 start=2.7000000000000002 end=2.75 imu=static cloud=dense 
 scan_begin end=2.75
 imu_process
 imu_batch seq=18 disposition=committed reason=processed samples=20 pending=1 first_id=333
-scan_prepared count=2000 end=2.75 map_adds=9
+scan_prepared count=2000 end=2.75 map_adds=10
 h_rows feats=2000 end=2.75 effective=2000
 h_select.v1 end=0x4006000000000000 call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4006000000000000 valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -608,7 +608,7 @@ slot 18 static scan=18 start=2.7999999999999998 end=2.8499999999999996 imu=stati
 scan_begin end=2.8499999999999996
 imu_process
 imu_batch seq=19 disposition=committed reason=processed samples=20 pending=1 first_id=353
-scan_prepared count=2000 end=2.8499999999999996 map_adds=9
+scan_prepared count=2000 end=2.8499999999999996 map_adds=11
 h_rows feats=2000 end=2.8499999999999996 effective=2000
 h_select.v1 end=0x4006cccccccccccc call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4006cccccccccccc valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -643,7 +643,7 @@ slot 19 static scan=19 start=2.9000000000000004 end=2.9500000000000002 imu=stati
 scan_begin end=2.9499999999999997
 imu_process
 imu_batch seq=20 disposition=committed reason=processed samples=20 pending=1 first_id=373
-scan_prepared count=2000 end=2.9499999999999997 map_adds=9
+scan_prepared count=2000 end=2.9499999999999997 map_adds=12
 h_rows feats=2000 end=2.9499999999999997 effective=2000
 h_select.v1 end=0x4007999999999999 call=1 requested=1 searched=1 refresh_skips=0 refresh_max_shift=0x0000000000000000 points=2000 selected=2000 selected_sha256=236b232fb94678b33f7cfe5d9b11edf49949b02c5a5820277d2c7b6f65a12a55 residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 gate_rejected=0 gate_scan_sigma=0x0000000000000000 ground_rows=0 rows=2000 rows_weighted=0 row_points_sha256=236aaa04910011dc4a4595c8bcde7534941d32e6b94c781344ebb7ff02bc7e65 row_normals_sha256=45d81411786001b9ffc0363837caffcb27fefacb6417aef52b040831335457c8 row_residuals_sha256=f85f2c34eb2843d2aa5951ee6e8e76985655b2e3ae2cbdd76bdfd654ecf19997 row_weights_sha256=9c7d87294de0610ce1ba95775bb9e8ae510ec6e3b29772fa9d31f0a01fa99de3
 h_matrix.v1 end=0x4007999999999999 valid=1 h_x=2000x12 h_x_sha256=bc5134c9ca621b844bbc37d7f0cff30e9e126acf122c00622b351279f4107471 h=2000 h_sha256=bb190df17874f194704f8acdc3bb6d3476a140b2ee127316da838e83c8385deb
@@ -675,4 +675,4 @@ odom.twist linear=[0,0,0] angular=[0,0,0]
 odom.twist_cov [1,0,-0,-0,-9.8100000000000005,0,0,-1,0,0,0,0,0,0,2000,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 inputs lidar_queued=0 imu_queued=1 rejected_lidar=0 rejected_imu=0 discarded_lidar=0 discarded_imu=0 faulted=0 map_frozen=0 degraded_odom=0 filter_end=2.9499999999999997
 trace "[ZUPT-ANCHOR] v=6 event=counters event_seq=10 scans=20 events=9 candidates=3 created=2 candidates_dropped=1 invalidated=1 invalidated_motion=0 invalidated_evidence_unknown=0 invalidated_scan_hole=0 invalidated_imu_coverage_gap=0 invalidated_imu_bridge=0 invalidated_map_reset=1 invalidated_reference_changed=0 invalidated_time_epoch=0 invalidated_lost=0 invalidated_not_qualified=0 pin_applied=0 parked_prior_applied=0 zero_only_unanchored=0 blocked_stale_use=0 evidence_unknown=0 motion=1 scan_hole=0 imu_coverage_gap=0 imu_bridge=0 map_reset=1 reference_changed=0 lost=0 time_epoch=0 recovery_started=0 recovery_qualified=0 recovery_expired=0 map_reset_unanchored=0 sequence_exhausted=0"
-teardown odometry_received=17 map_adds=9
+teardown odometry_received=17 map_adds=12

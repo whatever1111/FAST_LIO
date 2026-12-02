@@ -5569,8 +5569,10 @@ private:
 
   // One normal match after every state update, including wheel fusion. Operator/prior/recovery freezes pause
   // the whole insertion pipeline; a parked scan only withholds its own batch while earlier ones mature.
-  std::size_t
-  updateMapAfterScan(const state_ikfom & before, double scan_rms_range, fast_lio::TimeAdmissionAccounting * observer)
+  std::size_t updateMapAfterScan(const state_ikfom & before,
+                                 bool degraded,
+                                 double scan_rms_range,
+                                 fast_lio::TimeAdmissionAccounting * observer)
   {
     const bool frozen_by_prior = params_.values().prior_map_freeze && prior_map_installed_;
     const bool map_enabled = mapping_enabled.load(std::memory_order_relaxed);
@@ -5604,7 +5606,7 @@ private:
     const std::size_t submitted_points = ready ? ready->first.size() + ready->second.size() : 0;
     const bool writes_points = submitted_points != 0;
     if (degeneracy_debug)
-      traceScan(before, flio_in_degraded, writes_points, map_reach_radius);
+      traceScan(before, degraded, writes_points, map_reach_radius);
     if (stage_scan || writes_points)
       fast_lio::stageMapReach(ikdtree, pos_lid, map_reach_radius);
     if (ready) {
@@ -7118,7 +7120,7 @@ private:
       /*** add the feature points to map kdtree, then delete what this scan left out of reach ***/
       t3 = omp_get_wtime();
       const int add_point_size =
-        static_cast<int>(updateMapAfterScan(state_before_update, scan_ranges.rms_range, observer));
+        static_cast<int>(updateMapAfterScan(state_before_update, flio_in_degraded, scan_ranges.rms_range, observer));
       t5 = omp_get_wtime();
 
       // [ikd-profile] per-scan split: iEKF (search-bound) vs map_incre Add vs transform

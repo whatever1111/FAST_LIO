@@ -41,6 +41,7 @@
 #include <Eigen/Sparse>
 
 #include <cstdlib>
+#include <omp.h>
 #include <stdexcept>
 #include <vector>
 

@@ -106,7 +106,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 ament_export_dependencies(rosidl_default_runtime)
 
 add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
-  src/frontend_parameters_ros.cpp src/frontend_measurement.cpp)
+  src/frontend_parameters_ros.cpp src/frontend_measurement.cpp src/frontend_export_witness.cpp)
+target_include_directories(fastlio_mapping BEFORE PRIVATE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
 target_include_directories(fastlio_mapping PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -152,7 +153,8 @@ ament_target_dependencies(fastlio_mapping ${dependencies})
 # globals are safe because exactly ONE LaserMappingNode is ever loaded.
 add_library(fastlio_mapping_component SHARED
   src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
-  src/frontend_parameters_ros.cpp src/frontend_measurement.cpp)
+  src/frontend_parameters_ros.cpp src/frontend_measurement.cpp src/frontend_export_witness.cpp)
+target_include_directories(fastlio_mapping_component BEFORE PRIVATE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
 target_compile_definitions(fastlio_mapping_component PRIVATE FASTLIO_AS_COMPONENT)
 target_include_directories(fastlio_mapping_component PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -229,6 +231,9 @@ function(fastlio_test_sanitize target)
   if(FASTLIO_TEST_SANITIZER)
     target_compile_options(${target} PRIVATE -fsanitize=${FASTLIO_TEST_SANITIZER} -fno-omit-frame-pointer)
     target_link_options(${target} PRIVATE -fsanitize=${FASTLIO_TEST_SANITIZER})
+    if(FASTLIO_TEST_SANITIZER STREQUAL "thread")
+      target_compile_definitions(${target} PRIVATE EIGEN_DONT_PARALLELIZE)
+    endif()
   endif()
 endfunction()
 # Selects a registered test for the sanitizer phase: the label ctest selects it by, a timeout that
@@ -266,7 +271,8 @@ if(BUILD_TESTING)
     # Non-installed real node TU with test-only worker barriers.
     add_library(fastlio_mapping_test_component SHARED
       src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
-      src/frontend_parameters_ros.cpp src/frontend_measurement.cpp)
+      src/frontend_parameters_ros.cpp src/frontend_measurement.cpp src/frontend_export_witness.cpp)
+    target_include_directories(fastlio_mapping_test_component BEFORE PRIVATE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
     target_compile_definitions(fastlio_mapping_test_component PRIVATE
       FASTLIO_AS_COMPONENT FASTLIO_TEST_HOOKS USE_IVOX)
     target_include_directories(fastlio_mapping_test_component PRIVATE
@@ -311,6 +317,19 @@ if(BUILD_TESTING)
     # Map worker: the blocking Add, reset join, delayed batches and old-epoch interleavings run
     # under test barriers on the real worker functions.
     ament_add_gtest(test_async_map_reset test/test_async_map_reset.cpp TIMEOUT 30)
+    ament_add_gtest(test_spatial_keyframe_witness test/test_spatial_keyframe_witness.cpp TIMEOUT 120)
+    target_include_directories(test_spatial_keyframe_witness BEFORE PRIVATE
+      fast_lio_interfaces/include include src ${PCL_INCLUDE_DIRS})
+    target_compile_definitions(test_spatial_keyframe_witness PRIVATE USE_IVOX)
+    target_link_libraries(test_spatial_keyframe_witness fastlio_mapping_test_component ${PCL_LIBRARIES} Eigen3::Eigen)
+    ament_target_dependencies(test_spatial_keyframe_witness ${dependencies})
+    if(cpp_typesupport_target)
+      target_link_libraries(test_spatial_keyframe_witness ${cpp_typesupport_target})
+    else()
+      rosidl_target_interfaces(test_spatial_keyframe_witness ${PROJECT_NAME} "rosidl_typesupport_cpp")
+    endif()
+    fastlio_test_sanitize(test_spatial_keyframe_witness)
+    fastlio_test_sanitizer_select(test_spatial_keyframe_witness test_spatial_keyframe_witness)
     fastlio_test_sanitize(test_async_map_reset)
     fastlio_test_sanitizer_select(test_async_map_reset test_async_map_reset)
     target_include_directories(test_async_map_reset PRIVATE

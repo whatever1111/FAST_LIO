@@ -115,6 +115,7 @@
 #include "correspondence_gate.hpp"
 #include "covariance_reset.hpp"
 #include "engulf_release.hpp"
+#include "frontend_export_witness.hpp"
 #include "frontend_measurement.hpp"
 #include "frontend_observation.hpp"
 #include "frontend_parameters_ros.hpp"
@@ -3173,14 +3174,6 @@ DownsampledScanRanges measureDownsampledScan(double far_range)
   return {std::sqrt(max_range_sq), feats_down_size > 0 ? std::sqrt(sum_range_sq / feats_down_size) : 0.0};
 }
 
-// The write poses the map retired since the last scan, taken after the join. The export will consume them; until it
-// exists they are dropped here, so the list stays short (the map keeps the cumulative count).
-void dropRetiredWritePoses()
-{
-  std::vector<fast_lio::WritePoseKey> retired;
-  fast_lio::takeRetiredWritePoses(ikdtree, retired);
-}
-
 // nearest: each scan point's map neighbours from the measurement model's last search.
 MapInsertionQueue::Batch prepareMapInsertion(const std::vector<PointVector> & nearest,
                                              const Eigen::Quaterniond & insert_rot,
@@ -3898,8 +3891,7 @@ public:
 
     _featsArray.reset(new PointCloudXYZI());
 
-    downSizeFilterSurf.setLeaf(params_.values().filter_size_surf_min);
-    downSizeFilterMap.setLeafSize(filter_size_map_min, filter_size_map_min, filter_size_map_min);
+    configureMapSampling();
 
     V3D Lidar_T_wrt_IMU(Zero3d);
     M3D Lidar_R_wrt_IMU(Eye3d);
@@ -5047,6 +5039,8 @@ private:
 #endif
     const bool kept_prior =
       rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_);
+    exportWitness_.onMapReset(fast_lio::mapGeneration(ikdtree).value_or(0), false);
+    recordSeedWitness(seed_scan_seq, prior_map_installed_);
     map_reach_.noteWritten();                           // the rebuilt map is seeded from this scan
     fast_lio::resetParkedMapWrite(&parked_map_write_);  // nothing proves rest on the rebuilt map yet
     const auto prior =
@@ -5694,6 +5688,62 @@ private:
     }
   }
 
+  void configureMapSampling()
+  {
+    downSizeFilterSurf.setLeaf(params_.values().filter_size_surf_min);
+    downSizeFilterMap.setLeafSize(filter_size_map_min, filter_size_map_min, filter_size_map_min);
+    exportWitness_.configure(filter_size_map_min);
+  }
+
+  void recordSeedWitness(std::uint64_t seq, bool priorInstalled)
+  {
+    if (fast_lio::mapPointIdentityStatus(ikdtree) == fast_lio::MapIdentityStatus::kOk &&
+        fast_lio::mapBackendHoldsPoints(ikdtree))
+      exportWitness_.onSeedCommitted(
+        seq, *fast_lio::mapGeneration(ikdtree), lidar_end_time, state_point.pos, mapInsertionRotation(priorInstalled));
+  }
+
+  void writeInitialSeed(bool add, bool priorInstalled)
+  {
+    if (add)
+      fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq);
+    else
+      fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq);
+    recordSeedWitness(lifecycle_scan_seq, priorInstalled);
+  }
+
+  void consumeRetiredWritePoses()
+  {
+    std::vector<fast_lio::WritePoseKey> retired;
+    fast_lio::takeRetiredWritePoses(ikdtree, retired);
+    exportWitness_.onRetired(retired);
+  }
+
+  void afterPublishedWitness(bool mapWrite, bool reanchorDegraded, const FinalFrontendSnapshot & final)
+  {
+    fast_lio::PublishedWitnessScan scan;
+    scan.scanSeq = lifecycle_scan_seq;
+    scan.anchor.scanTimeSec = lidar_end_time;
+    scan.anchor.positionOdom = state_point.pos;
+    scan.anchor.rotationOdom = mapInsertionRotation(prior_map_installed_);
+    scan.anchor.parked = parked_map_write_.rest_proven;
+    scan.anchor.currentMapGeneration = fast_lio::mapGeneration(ikdtree).value_or(0);
+    scan.dtSec = lidar_end_time - Measures.lidar_beg_time;
+    scan.meanResidualM = res_mean_last;
+    scan.mapWrite = mapWrite;
+    scan.reanchorDegraded = reanchorDegraded;
+    scan.odomFlags = final.reference.legacyFlags;
+    exportWitness_.afterPublished(measurement_, scan, degeneracy_debug);
+  }
+
+  void markPublishedRecord()
+  {
+    if (anchor_scan_record_open) {
+      anchor_scan_record.published = true;
+      anchor_scan_record.outcome = fast_lio::AnchorScanOutcome::kPublished;
+    }
+  }
+
   void timer_callback()
   {
     if (custodyInput_ && custodyInput_->failed())
@@ -5848,7 +5898,7 @@ private:
       if (async_map_en)
         joinMapAdd(observer);
       t_join = omp_get_wtime();
-      dropRetiredWritePoses();
+      consumeRetiredWritePoses();
       installPriorMap();
 #ifdef USE_IVOX
       // Capacity is a silent failure mode: once the grid is full every new voxel costs the
@@ -6000,7 +6050,7 @@ private:
                   observer,
                   fast_lio::AdmissionMapKind::kInitialBuild,
                   [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
-                  [] { return fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq); });
+                  [this] { writeInitialSeed(false, true); });
                 anchorTraceMapUpdated();
                 fast_lio::noteMapWritten(&parked_map_write_,
                                          parkedMapWriteInput(mapInsertionRotation(true), scan_ranges.rms_range));
@@ -6032,7 +6082,7 @@ private:
                 observer,
                 fast_lio::AdmissionMapKind::kPriorAdd,
                 [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
-                [] { return fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq); });
+                [this] { writeInitialSeed(true, true); });
               RCLCPP_INFO(this->get_logger(),
                           "map built from prior map (PINNED, %zu voxels) + current scan (%zu + %d = %zu points)",
                           ikdtree.pinnedVoxels(),
@@ -6078,7 +6128,7 @@ private:
                 observer,
                 fast_lio::AdmissionMapKind::kInitialBuild,
                 [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
-                [] { return fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq); });
+                [this] { writeInitialSeed(false, prior_map_installed_); });
               anchorTraceMapUpdated();
             }
             prior_map_pcd_.clear();  // Prevent re-execution
@@ -6096,7 +6146,7 @@ private:
               observer,
               fast_lio::AdmissionMapKind::kInitialBuild,
               [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
-              [] { return fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq); });
+              [this] { writeInitialSeed(false, prior_map_installed_); });
             // The first local reference: this build returned with the map backend holding points. Not a supported
             // scan, and nothing else of the recovery state moves; a build that took no point records nothing.
             if (fast_lio::mapBackendHoldsPoints(ikdtree))
@@ -7109,11 +7159,9 @@ private:
       reference_pending = reference_health_en;
       const auto & final = anchor_final_snapshot;
       publish_odometry(pubOdomAftMapped_, tf_broadcaster_, final);
+      afterPublishedWitness(map_write, reanchor.degraded, final);
       accounting.finish(fast_lio::AdmissionExit::kPublished);
-      if (anchor_scan_record_open) {
-        anchor_scan_record.published = true;
-        anchor_scan_record.outcome = fast_lio::AnchorScanOutcome::kPublished;
-      }
+      markPublishedRecord();
       if (frontend_observation_en)
         publishFrontendObservation(true);
 
@@ -7448,6 +7496,7 @@ private:
   // Only the default mutually-exclusive FE callback group writes this POD. The map worker never receives it.
   fast_lio::TimeAdmissionAccounting admission_{};
   fast_lio::FrontendMeasurement measurement_{params_.values()};  // the filter's measurement model; kf holds its address
+  fast_lio::FrontendExportCompanionHost exportWitness_;
   // The farthest range a written scan has reached in this run, which sets the map's reach radius (map_reach.hpp).
   // Scan thread only; a map rebuild does not reset it.
   fast_lio::MapReach map_reach_;

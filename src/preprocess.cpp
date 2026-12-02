@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <omp.h>
 
 #define RETURN0 0x00
 #define RETURN0AND1 0x10

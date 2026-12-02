@@ -6,6 +6,7 @@
 
 #include <Eigen/Core>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +19,22 @@
 #include "ikfom_types.hpp"
 #include "map_backend_reference.hpp"
 
+namespace lio_slam_core::fe_export_v2
+{
+class SpatialKeyframeManager;
+}
 namespace fast_lio
 {
+struct FrameAnchorBlocks;
+struct CommittedWitnessRow
+{
+  Eigen::Vector3d body;
+  double residual = 0.0;
+  Eigen::Vector3d normal;
+  PlaneFitEigen fit;
+  std::array<Eigen::Vector3d, NUM_MATCH_POINTS> points;
+  std::array<MapPointIdentity, NUM_MATCH_POINTS> ids;
+};
 /// The filter's prior covariance, as esekf::get_P() returns it.
 using PriorCovariance = Eigen::Matrix<double, state_ikfom::DOF, state_ikfom::DOF>;
 
@@ -90,6 +105,11 @@ struct MeasurementTelemetry
 /// measurement model reads it.
 struct MeasurementScratch
 {
+  std::vector<std::uint32_t> selected_raw_indices;
+  std::vector<CommittedWitnessRow> committedRows;
+  Eigen::Vector3d linearPos, linearExtrinsicPos;
+  Eigen::Matrix3d linearRot, linearExtrinsicRot;
+  bool witnessBoundsValid = false;
   // Per point of the downsampled scan, sized before the parallel loops, which only index them.
   std::vector<float> res_last;
   std::vector<std::uint8_t> point_selected_surf;
@@ -160,6 +180,8 @@ public:
   /// kOk: the distinct write poses (WritePoseKey) among the neighbours of the last evaluation's effective points;
   /// 0 otherwise. For the [SCAN] trace, on the scan thread after the scan's update.
   std::size_t effectiveWritePoses() const;
+  void collectCompanionLidarWitness(const lio_slam_core::fe_export_v2::SpatialKeyframeManager & manager,
+                                    FrameAnchorBlocks & out) const;
 
 private:
   const FrontendParams & params_;

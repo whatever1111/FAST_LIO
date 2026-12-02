@@ -28,6 +28,7 @@
 #include "degeneracy_policy.hpp"
 #include "map_point_identity.hpp"
 #include "rp_consider.hpp"
+#include "spatial_keyframe_witness.hpp"
 
 #ifdef FASTLIO_TEST_HOOKS
 #include "laser_mapping_test_hooks.hpp"
@@ -298,6 +299,7 @@ void compactRows(fast_lio::MeasurementScratch & scratch,
                  const fast_lio::MeasurementOutputs & outputs)
 {
   outputs.effective_rows = 0;
+  bool firstSelected = true;
   if (inputs.degeneracy_debug) {
     std::fill(std::begin(telemetry.res_bin_n), std::end(telemetry.res_bin_n), 0);
     std::fill(std::begin(telemetry.res_bin_ss), std::end(telemetry.res_bin_ss), 0.0);
@@ -312,6 +314,13 @@ void compactRows(fast_lio::MeasurementScratch & scratch,
     scratch.laserCloudOri,
     scratch.corr_normvect,
     [&](std::size_t i) {
+      if (scratch.identity_status == fast_lio::MapIdentityStatus::kOk) {
+        if (firstSelected) {
+          scratch.selected_raw_indices.clear();
+          firstSelected = false;
+        }
+        scratch.selected_raw_indices.push_back(static_cast<std::uint32_t>(i));
+      }
       scratch.total_residual += scratch.res_last[i];
       if (inputs.degeneracy_debug) {
         const PointType & pb = inputs.body.points[i];
@@ -537,8 +546,192 @@ void writeDump(const fast_lio::MeasurementScratch & scratch,
 }
 }  // namespace
 
+namespace fast_lio
+{
+namespace
+{
+// Later invalid iEKF iterations can replace the live neighbour cache. Keep only the five fitted
+// supports of each selected row, with the pose that generated that row.
+void saveCommittedWitness(MeasurementScratch & scratch, const MeasurementInputs & inputs, const state_ikfom & state)
+{
+  scratch.linearPos = state.pos;
+  scratch.linearRot = state.rot.toRotationMatrix();
+  scratch.linearExtrinsicPos = state.offset_T_L_I;
+  scratch.linearExtrinsicRot = state.offset_R_L_I.toRotationMatrix();
+  scratch.committedRows.resize(scratch.selected_raw_indices.size());
+  scratch.witnessBoundsValid = true;
+  for (std::size_t r = 0; r < scratch.committedRows.size(); ++r) {
+    const auto i = scratch.selected_raw_indices[r];
+    auto & row = scratch.committedRows[r];
+    if (scratch.Nearest_Points[i].size() < row.points.size() || scratch.Nearest_Identities[i].size() < row.ids.size()) {
+      scratch.witnessBoundsValid = false;
+      return;
+    }
+    row.body = inputs.body.points[i].getVector3fMap().cast<double>();
+    row.normal = scratch.plane_cache[i].coefficients().head<3>().cast<double>().normalized();
+    row.residual = scratch.res_last[i];
+    row.fit = *scratch.plane_cache[i].eigen();
+    for (std::size_t j = 0; j < row.points.size(); ++j) {
+      row.points[j] = scratch.Nearest_Points[i][j].getVector3fMap().cast<double>();
+      row.ids[j] = scratch.Nearest_Identities[i][j];
+    }
+  }
+}
+
+struct WitnessPartition
+{
+  std::vector<int> index;
+  std::vector<AnchorHitBlock> hits;
+  robin_hood::unordered_flat_set<WritePoseKey, WritePoseKeyHash> poses;
+  std::uint64_t prior = 0;
+  std::uint64_t unmapped = 0;
+  bool singular = false;
+
+  AnchorHitBlock & block(const fe::SpatialAnchorRecord & anchor)
+  {
+    int & local = index[anchor.slot];
+    if (local < 0) {
+      local = static_cast<int>(hits.size());
+      hits.emplace_back();
+      hits.back().slot = anchor.slot;
+      hits.back().anchorSeq = anchor.anchorSeq;
+    }
+    return hits[local];
+  }
+};
+
+void reduceWitnessRow(const MeasurementScratch & scratch,
+                      const CommittedWitnessRow & row,
+                      const fe::SpatialKeyframeManager & manager,
+                      WitnessPartition & part)
+{
+  const Eigen::Vector3d arm = scratch.linearExtrinsicRot * row.body + scratch.linearExtrinsicPos;
+  const Eigen::Vector3d query = scratch.linearRot * arm + scratch.linearPos;
+  fe::Vector6d h;
+  h << row.normal, arm.cross(scratch.linearRot.transpose() * row.normal);
+  TlsSupport5 gradients;
+  const bool valid = computeTls5SupportGradients(row.points, query, row.normal, row.fit, gradients);
+  part.singular |= !valid;
+  std::array<int, NUM_MATCH_POINTS> indices{};
+  std::array<fe::Vector6d, NUM_MATCH_POINTS> support;
+  std::size_t groups = 0;
+  const Eigen::Matrix3d outer = row.normal * row.normal.transpose();
+  for (std::size_t j = 0; j < row.ids.size(); ++j) {
+    if (row.ids[j].origin == MapPointOrigin::kPrior) {
+      ++part.prior;
+      continue;
+    }
+    const auto key = writePoseOf(row.ids[j]);
+    if (key)
+      part.poses.insert(*key);
+    const auto * batch =
+      key ? manager.lookupWriteBatchShortCov({key->frame_seq, key->generation, static_cast<std::uint8_t>(key->origin)})
+          : nullptr;
+    const auto * anchor = batch ? manager.anchorRecord(batch->anchorSlot) : nullptr;
+    if (!anchor) {
+      ++part.unmapped;
+      continue;
+    }
+    auto & block = part.block(*anchor);
+    ++block.directRefs;
+    block.sumAbsResidualM += row.residual;
+    block.sumNormalOuter += outer;
+    if (valid) {
+      const int idx = part.index[anchor->slot];
+      std::size_t k = 0;
+      while (k < groups && indices[k] != idx)
+        ++k;
+      if (k == groups) {
+        indices[groups++] = idx;
+        support[k].setZero();
+      }
+      support[k].head<3>() += gradients[j];
+      support[k].tail<3>() += (row.points[j] - anchor->positionOdom).cross(gradients[j]);
+    }
+  }
+  for (std::size_t k = 0; k < groups; ++k)
+    part.hits[indices[k]].crossNormal.noalias() += h * support[k].transpose();
+}
+
+void mergeWitnessPartitions(std::vector<WitnessPartition> & parts, FrameAnchorBlocks & out)
+{
+  auto & poses = parts.front().poses;
+  bool singular = false;
+  for (auto & part : parts) {
+    if (&part != &parts.front())
+      poses.insert(part.poses.begin(), part.poses.end());
+    out.priorRefs += part.prior;
+    out.unmappedRefs += part.unmapped;
+    singular |= part.singular;
+  }
+  out.distinctWritePoses = poses.size();
+  for (std::size_t slot = 0; slot < parts.front().index.size(); ++slot) {
+    for (const auto & part : parts) {
+      const int idx = part.index[slot];
+      if (idx < 0)
+        continue;
+      const auto & block = part.hits[idx];
+      if (out.hit.empty() || out.hit.back().slot != slot) {
+        out.hit.push_back(block);
+      } else {
+        auto & merged = out.hit.back();
+        merged.directRefs += block.directRefs;
+        merged.sumAbsResidualM += block.sumAbsResidualM;
+        merged.sumNormalOuter += block.sumNormalOuter;
+        merged.crossNormal += block.crossNormal;
+      }
+    }
+  }
+  out.status = out.unmappedRefs ? WitnessCollectStatus::kUnmappedSupportReference
+               : singular       ? WitnessCollectStatus::kDegeneratePlaneEigenGap
+                                : WitnessCollectStatus::kOk;
+}
+}  // namespace
+
+void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframeManager & manager,
+                                                       FrameAnchorBlocks & out) const
+{
+  out.hit.clear();
+  out.totalRefs = out.priorRefs = out.unmappedRefs = out.distinctWritePoses = 0;
+  out.effectiveRows = scratch_.committedRows.size();
+  if (scratch_.identity_status != MapIdentityStatus::kOk) {
+    out.status = scratch_.identity_status == MapIdentityStatus::kDisabled ? WitnessCollectStatus::kIdentityDisabled
+                                                                          : WitnessCollectStatus::kUnsupportedBackend;
+    return;
+  }
+  if (out.effectiveRows == 0 || !scratch_.witnessBoundsValid) {
+    out.status =
+      out.effectiveRows == 0 ? WitnessCollectStatus::kNoCommittedEvaluation : WitnessCollectStatus::kInvalidRowBounds;
+    return;
+  }
+  out.totalRefs = NUM_MATCH_POINTS * out.effectiveRows;
+  int threads = 1;
+#ifdef MP_EN
+  if (out.effectiveRows >= 1024)
+    threads = omp_get_max_threads();
+#endif
+  std::vector<WitnessPartition> parts(threads);
+  for (auto & part : parts)
+    part.index.assign(manager.totalSlotCapacity(), -1);
+#ifdef MP_EN
+#pragma omp parallel for num_threads(threads) if (threads > 1) schedule(static)
+#endif
+  for (std::size_t i = 0; i < out.effectiveRows; ++i) {
+    int thread = 0;
+#ifdef MP_EN
+    thread = omp_get_thread_num();
+#endif
+    reduceWitnessRow(scratch_, scratch_.committedRows[i], manager, parts[thread]);
+  }
+  mergeWitnessPartitions(parts, out);
+}
+}  // namespace fast_lio
+
 void fast_lio::FrontendMeasurement::beginScan()
 {
+  scratch_.selected_raw_indices.clear();
+  scratch_.committedRows.clear();
+  scratch_.witnessBoundsValid = false;
   telemetry_.match_time = 0;
   telemetry_.match_search_time = 0;
   telemetry_.match_nosearch_time = 0;
@@ -575,6 +768,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   Eigen::Matrix<double, 6, 6> gate_P6 = Eigen::Matrix<double, 6, 6>::Zero();
   const bool gate_on = gatePrior(telemetry_, params_, inputs, gate_P6);
   prepareIdentities(scratch_, inputs);
+  if (scratch_.identity_status == MapIdentityStatus::kOk)
+    scratch_.selected_raw_indices.reserve(static_cast<std::size_t>(inputs.point_count));
   matchPoints(scratch_, params_, inputs, state, searching, gate_on, gate_P6);
   applyGate(scratch_, telemetry_, params_, inputs, gate_on);
   compactRows(scratch_, telemetry_, inputs, outputs);
@@ -611,6 +806,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   }
 
   outputs.mean_residual = scratch_.total_residual / outputs.effective_rows;
+  if (data.valid && scratch_.identity_status == MapIdentityStatus::kOk)
+    saveCommittedWitness(scratch_, inputs, state);
   const double match_dt = omp_get_wtime() - match_start;
   telemetry_.match_time += match_dt;
   (searching ? telemetry_.match_search_time : telemetry_.match_nosearch_time) += match_dt;

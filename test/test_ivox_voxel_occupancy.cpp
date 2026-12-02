@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "ivox/ivox.hpp"
@@ -619,13 +620,13 @@ TEST(IvoxReach, AnEvictedVoxelsEntryIsDroppedAndItsReturnIsDeletedOnce)
   Ivox v = fineGrid(3);
   Cloud first = row(3);  // x = 0.5, 1.5, 2.5: the ring's first entries
   ASSERT_EQ(v.Add_Points(first, true), 3);
-  Cloud fourth = row(1, 3.5f);  // at capacity: x = 0.5 is evicted and its entry stays behind
+  Cloud fourth = row(1, 3.5f);  // at capacity: x = 0.5 is evicted
   ASSERT_EQ(v.Add_Points(fourth, true), 1);
-  Cloud back = row(1);  // x = 0.5 comes back (x = 1.5 is evicted): a second entry for the same key
+  Cloud back = row(1);  // x = 0.5 comes back and x = 1.5 is evicted
   ASSERT_EQ(v.Add_Points(back, true), 1);
   ASSERT_EQ(v.evictedVoxels(), 2u);
   ASSERT_EQ(v.liveVoxels(), 3u);
-  // All out of reach: each live voxel goes once, the stale entries without a deletion.
+  // All out of reach: each live voxel goes once.
   EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(100.5, 0.5, 0.5), 1.0, kWholeRing), 3u);
   EXPECT_EQ(v.reachRemovedVoxels(), 3u);
   EXPECT_EQ(v.liveVoxels(), 0u);
@@ -635,6 +636,96 @@ TEST(IvoxReach, AnEvictedVoxelsEntryIsDroppedAndItsReturnIsDeletedOnce)
   EXPECT_EQ(v.removeBeyond(Eigen::Vector3d(100.5, 0.5, 0.5), 1.0, kWholeRing), 0u);
   Cloud refill = row(3);
   EXPECT_EQ(v.Add_Points(refill, true), 3);
+}
+
+TEST(IvoxReach, InRangeRecreationNeedsOnlyOneLookAtCapacityOne)
+{
+  Ivox v = fineGrid(1);
+  Cloud a = row(1), b = row(1, 1.5f);
+  const Eigen::Vector3d centre(1.0, 0.5, 0.5);
+  for (int pair = 0; pair < 32; ++pair) {
+    ASSERT_EQ(v.Add_Points(a, true), 1);
+    ASSERT_EQ(v.Add_Points(b, true), 1);
+    ASSERT_EQ(v.liveVoxels(), v.numVoxels());
+    ASSERT_EQ(v.removeBeyond(centre, 2.0, kWholeRing), 0u);
+  }
+  ASSERT_EQ(v.liveVoxels(), 1u);
+  ASSERT_TRUE(holds(v, 1.5f));
+  EXPECT_EQ(v.removeBeyond(Eigen::Vector3d::Zero(), 0.1, v.liveVoxels()), 1u);
+  EXPECT_TRUE(v.empty());
+}
+
+TEST(IvoxReach, NewWritesCannotOvertakeVoxelsWaitingForTheNextCheck)
+{
+  Ivox v = fineGrid();
+  Cloud first = row(2);
+  ASSERT_EQ(v.Add_Points(first, true), 2);
+  const Eigen::Vector3d centre(1.5, 0.5, 0.5);
+  ASSERT_EQ(v.removeBeyond(centre, 10.0, 1), 0u);  // checked x = 0.5
+  Cloud third = row(1, 2.5f);
+  ASSERT_EQ(v.Add_Points(third, true), 1);
+  ASSERT_EQ(v.removeBeyond(centre, 0.1, 1), 0u);  // x = 1.5 stays
+  Cloud fourth = row(1, 3.5f);
+  ASSERT_EQ(v.Add_Points(fourth, true), 1);
+  EXPECT_EQ(v.removeBeyond(centre, 0.1, 1), 1u);
+  EXPECT_FALSE(holds(v, 0.5f));
+  EXPECT_TRUE(holds(v, 2.5f));
+  EXPECT_EQ(v.removeBeyond(centre, 0.1, v.liveVoxels()), 2u);  // the new voxels get their turns too
+  EXPECT_TRUE(holds(v, 1.5f));
+}
+
+TEST(MapWritePoses, EvictionBetweenTheTwoListsKeepsTheCurrentPoseLive)
+{
+  Ivox v = fineGrid(1);
+  ASSERT_TRUE(v.enablePointIdentity());
+  auto provenance = fast_lio::beginScanProvenance(true, 7, 2);
+  provenance.noteDownsampled(0);
+  provenance.noteDirect(1);
+  v.stagePointProvenance(std::move(provenance));
+  Cloud downsampled = row(1), direct = row(1, 1.5f);
+  ASSERT_EQ(v.addStagedPoints(downsampled, direct), 1);
+  ASSERT_TRUE(holds(v, 1.5f));
+  EXPECT_EQ(v.evictedVoxels(), 1u);
+  EXPECT_EQ(v.liveWritePoses(), 1u);
+  std::vector<fast_lio::WritePoseKey> retired;
+  v.takeRetiredWritePoses(retired);
+  EXPECT_TRUE(retired.empty());
+  EXPECT_EQ(v.retiredWritePoses(), 0u);
+
+  ASSERT_EQ(v.removeBeyond(Eigen::Vector3d::Zero(), 0.1, v.liveVoxels()), 1u);
+  v.takeRetiredWritePoses(retired);
+  const fast_lio::WritePoseKey pose{7, v.mapGeneration(), fast_lio::MapPointOrigin::kScanIncremental};
+  EXPECT_EQ(retired, (std::vector<fast_lio::WritePoseKey>{pose}));
+  EXPECT_EQ(v.retiredWritePoses(), 1u);
+  EXPECT_EQ(v.liveWritePoses(), 0u);
+}
+
+TEST(MapWritePoses, EvictionWithinASeedAndTheNextWritesReachRetireEachPoseOnce)
+{
+  Ivox v = fineGrid(1);
+  ASSERT_TRUE(v.enablePointIdentity());
+  Cloud seed = row(2);
+  v.Build(seed, fast_lio::seedLabel(4));
+  ASSERT_TRUE(holds(v, 1.5f));
+  ASSERT_EQ(v.retiredWritePoses(), 0u);
+
+  auto provenance = fast_lio::beginScanProvenance(true, 5, 2);
+  provenance.noteDownsampled(0);
+  provenance.noteDirect(1);
+  v.stagePointProvenance(std::move(provenance));
+  v.stageReach(Eigen::Vector3d::Zero(), 0.1);
+  Cloud downsampled = row(1, 2.5f), direct = row(1, 3.5f);
+  ASSERT_EQ(v.addStagedPoints(downsampled, direct), 1);
+  EXPECT_TRUE(v.empty());
+  EXPECT_EQ(v.reachRemovedVoxels(), 1u);
+  std::vector<fast_lio::WritePoseKey> retired;
+  v.takeRetiredWritePoses(retired);
+  const auto generation = v.mapGeneration();
+  const std::vector<fast_lio::WritePoseKey> expected{{4, generation, fast_lio::MapPointOrigin::kScanSeed},
+                                                     {5, generation, fast_lio::MapPointOrigin::kScanIncremental}};
+  EXPECT_EQ(retired, expected);
+  EXPECT_EQ(v.retiredWritePoses(), 2u);
+  EXPECT_EQ(v.liveWritePoses(), 0u);
 }
 
 TEST(IvoxReach, AnUnusableRequestOrAnEmptyMapDeletesNothing)

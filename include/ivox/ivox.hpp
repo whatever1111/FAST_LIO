@@ -111,16 +111,13 @@ public:
   void Build(PointVector & points, const fast_lio::MapInsertLabel & label)
   {
     clear();
-    std::size_t written = 0;
-    addPoints(points, true, false, label, &written);
-    retireUnwritten(label, written);
+    Add_Points(points, true, label);
     view_n_.clear();
   }
   int Add_Points(PointVector & points, bool downsample_on, const fast_lio::MapInsertLabel & label)
   {
-    std::size_t written = 0;
-    const int added = addPoints(points, downsample_on, false, label, &written);
-    retireUnwritten(label, written);
+    const int added = addPoints(points, downsample_on, false, label);
+    retireIfAbsent(label);
     return added;
   }
   // The caller stages only while the worker is idle, then publishes through its existing
@@ -136,10 +133,9 @@ public:
     auto provenance = std::move(staged_);
     staged_ = {};
     const auto downsampled_label = fast_lio::incrementalLabel(provenance, true);
-    std::size_t written = 0;
-    const int added = addPoints(downsampled, true, false, downsampled_label, &written);
-    addPoints(direct, false, false, fast_lio::incrementalLabel(provenance, false), &written);
-    retireUnwritten(downsampled_label, written);
+    const int added = addPoints(downsampled, true, false, downsampled_label);
+    addPoints(direct, false, false, fast_lio::incrementalLabel(provenance, false));
+    retireIfAbsent(downsampled_label);
     applyStagedReach();
     return added;
   }
@@ -199,15 +195,11 @@ public:
   // one does. Every function here except the counters mutates the map: like Add_Points it must
   // not overlap a search.
   //
-  // The sweep ring lists the live voxels' keys in the order they were created. A request looks
-  // at up to `quota` entries from the cursor on: an entry whose voxel centre is within the radius
-  // keeps its place, one beyond it leaves the ring with its voxel if that is still live (only
-  // then is the voxel looked up, and a voxel evicted, deleted or pinned meanwhile is found out
-  // there). The entries keep their order and the cursor goes round the whole ring before it
-  // looks at an entry again, so a sweep cycle of travel looks at every entry, wherever the
-  // cursor stood when the travel began.
+  // Each live voxel owns one sweep entry. New voxels and checked survivors go to the back of
+  // the queue, so even continuous writes cannot overtake a voxel waiting for its next check.
+  // Eviction, reach deletion and promotion to the pinned tier unlink the entry immediately.
 
-  // Looks at up to `quota` entries of the sweep ring from the cursor on, each at most once, and
+  // Looks at up to `quota` entries from the front of the sweep queue, each at most once, and
   // deletes the live voxels of the entries whose voxel centre is farther than `radius` from
   // `centre`. Returns the voxels it deleted. A non-finite or non-positive radius, or a
   // non-finite centre, deletes nothing.
@@ -217,20 +209,12 @@ public:
       return 0;
     const double radius_sq = radius * radius;
     std::size_t removed = 0;
-    for (std::size_t looks = std::min(quota, sweepEntries()); looks > 0; --looks) {
-      if (sweep_cursor_ == sweep_ring_.size()) {  // the lap ends: close the gap the leavers left
-        sweep_ring_.resize(sweep_kept_);
-        sweep_cursor_ = 0;
-        sweep_kept_ = 0;
-      }
-      const Key k = sweep_ring_[sweep_cursor_++];
+    for (std::size_t looks = std::min(quota, liveVoxels()); looks > 0; --looks) {
+      const Key & k = sweep_queue_.front();
       if ((voxelCentre(k) - centre).squaredNorm() <= radius_sq) {
-        sweep_ring_[sweep_kept_++] = k;
-        continue;
-      }
-      auto it = map_.find(k);
-      if (it != map_.end() && !it->second.pinned) {
-        removeVoxel(it);
+        sweep_queue_.splice(sweep_queue_.end(), sweep_queue_, sweep_queue_.begin());
+      } else {
+        removeVoxel(map_.find(k));
         ++removed;
       }
     }
@@ -248,7 +232,7 @@ public:
   {
     const double moved = has_reach_centre_ ? (centre - reach_centre_).norm() : std::numeric_limits<double>::infinity();
     staged_reach_ = ReachRequest{
-      centre, radius, fast_lio::mapReachSweepQuota(sweepEntries(), moved, fast_lio::mapReachSweepCycle(voxelEdge()))};
+      centre, radius, fast_lio::mapReachSweepQuota(liveVoxels(), moved, fast_lio::mapReachSweepCycle(voxelEdge()))};
     reach_centre_ = centre;
     has_reach_centre_ = true;
   }
@@ -261,7 +245,7 @@ public:
     return removeBeyond(request.centre, request.radius, request.quota);
   }
   double voxelEdge() const { return static_cast<double>(res_); }
-  std::size_t liveVoxels() const { return map_.size() - pinned_voxels_; }  // voxels not pinned
+  std::size_t liveVoxels() const { return sweep_queue_.size(); }  // one entry per unpinned voxel
   // Deletions write these, on the worker too: read and take them as the map itself is read,
   // after joining the worker.
   std::size_t reachRemovedVoxels() const { return reach_removed_voxels_; }  // cumulative
@@ -337,12 +321,7 @@ public:
   std::size_t entryViewFrames() const { return view_frames_; }
 
 private:
-  // written, when given, counts the added points that carry a write pose.
-  int addPoints(PointVector & points,
-                bool downsample_on,
-                bool pinned,
-                const fast_lio::MapInsertLabel & label,
-                std::size_t * written = nullptr)
+  int addPoints(PointVector & points, bool downsample_on, bool pinned, const fast_lio::MapInsertLabel & label)
   {
     if (label.prior_prefix > 0)
       ++prior_batch_seq_;
@@ -377,7 +356,7 @@ private:
         if (map_.size() >= max_voxels_) {
           if (lru_.empty())
             continue;  // no evictable live voxel: do not count or claim this point
-          evictOldest();
+          evictOldest({label.frame_seq, generation_, label.origin});
         }
         Voxel v;
         v.pts.reserve(pts_reserve_);
@@ -388,7 +367,7 @@ private:
         } else {
           lru_.push_front(k);
           v.lru = lru_.begin();
-          sweep_ring_.push_back(k);
+          v.sweep = sweep_queue_.insert(sweep_queue_.end(), k);
         }
         map_.emplace(k, std::move(v));
         was_added = true;
@@ -400,6 +379,7 @@ private:
         Voxel & v = it->second;
         if (pinned && !v.pinned) {  // a live voxel the prior map also covers becomes pinned
           lru_.erase(v.lru);
+          sweep_queue_.erase(v.sweep);
           v.pinned = true;
           ++pinned_voxels_;
           view_pinned_ = view_pinned_ || view_active_;
@@ -415,7 +395,7 @@ private:
       }
       if (was_added) {
         if (identity_enabled_)
-          recordIdentity(k, label, &p - points.data(), points.size(), written);
+          recordIdentity(k, label, &p - points.data(), points.size());
         ++num_points_;
         ++added;
         if (downsample_on)
@@ -574,7 +554,8 @@ private:
   {
     PointVector pts;
     typename std::list<Key>::iterator lru;  // dependent type in a class template → typename
-    bool pinned = false;                    // prior-map voxel: never evicted, survives clearLive()
+    typename std::list<Key>::iterator sweep;
+    bool pinned = false;  // prior-map voxel: never evicted, survives clearLive()
   };
   using VoxelMap = robin_hood::unordered_flat_map<Key, Voxel, KeyHash>;
 
@@ -678,7 +659,7 @@ private:
     }
   }
 
-  void evictOldest()
+  void evictOldest(const fast_lio::WritePoseKey & writing)
   {
     ++evicted_voxels_;
     auto it = map_.find(lru_.back());
@@ -686,49 +667,44 @@ private:
       lru_.pop_back();
       return;
     }
-    removeVoxel(it);
+    removeVoxel(it, writing);
   }
 
   // Deletes one voxel whole: its fine boxes, its points, their identities and its LRU entry or
-  // pinned count. Eviction, the reach deletion, clearLive() and clearPinned() all delete here;
-  // its sweep-ring entry is dropped when the sweep reaches it. Returns the next voxel.
-  typename VoxelMap::iterator removeVoxel(typename VoxelMap::iterator it)
+  // pinned count. Live voxels also leave the sweep queue. Returns the next voxel.
+  typename VoxelMap::iterator removeVoxel(typename VoxelMap::iterator it, const fast_lio::WritePoseKey & writing = {})
   {
     for (const auto & q : it->second.pts)
       eraseOwnedFine(q, it->first);  // free its fine boxes
     num_points_ -= it->second.pts.size();
     if (it->second.pinned)
       --pinned_voxels_;
-    else
+    else {
       lru_.erase(it->second.lru);
+      sweep_queue_.erase(it->second.sweep);
+    }
     const auto ids = ids_.find(it->first);
     if (ids != ids_.end()) {
       for (const auto & id : ids->second)
-        releaseWritePose(id);
+        releaseWritePose(id, writing);
       ids_.erase(ids);
     }
     return map_.erase(it);
   }
 
-  void recordIdentity(const Key & k,
-                      const fast_lio::MapInsertLabel & label,
-                      std::ptrdiff_t position,
-                      std::size_t batch_size,
-                      std::size_t * written)
+  void
+  recordIdentity(const Key & k, const fast_lio::MapInsertLabel & label, std::ptrdiff_t position, std::size_t batch_size)
   {
     const auto id =
       fast_lio::identityOf(label, static_cast<std::size_t>(position), batch_size, generation_, prior_batch_seq_);
     if (id.origin == fast_lio::MapPointOrigin::kUnlabelled)
       ++unlabelled_points_;
     ids_[k].push_back(id);
-    if (const auto pose = fast_lio::writePoseOf(id)) {
+    if (const auto pose = fast_lio::writePoseOf(id))
       ++write_pose_live_[*pose];
-      if (written != nullptr)
-        ++*written;
-    }
   }
 
-  void releaseWritePose(const fast_lio::MapPointIdentity & id)
+  void releaseWritePose(const fast_lio::MapPointIdentity & id, const fast_lio::WritePoseKey & writing)
   {
     const auto pose = fast_lio::writePoseOf(id);
     if (!pose)
@@ -738,17 +714,20 @@ private:
       return;  // unreachable: every scan point admitted while identity is on was counted
     if (--live->second == 0) {
       write_pose_live_.erase(live);
-      retire(*pose);
+      // More points of the current write can still enter, including in its direct list.
+      if (!(*pose == writing))
+        retire(*pose);
     }
   }
 
-  // A committed write none of whose points entered the map retires its write pose at once.
-  void retireUnwritten(const fast_lio::MapInsertLabel & label, std::size_t written)
+  // After all additions, retire an absent pose. A surviving pose retires on its last deletion,
+  // which can already happen in the reach sweep staged with this write.
+  void retireIfAbsent(const fast_lio::MapInsertLabel & label)
   {
-    if (!identity_enabled_ || written > 0)
+    if (!identity_enabled_)
       return;
     const fast_lio::MapPointIdentity id{label.frame_seq, 0, generation_, label.origin, {}};
-    if (const auto pose = fast_lio::writePoseOf(id))
+    if (const auto pose = fast_lio::writePoseOf(id); pose && write_pose_live_.find(*pose) == write_pose_live_.end())
       retire(*pose);
   }
 
@@ -766,14 +745,9 @@ private:
             (static_cast<double>(k.z) + 0.5) * edge};
   }
 
-  // The ring's entries: those the current lap has not looked at yet, and those it kept.
-  std::size_t sweepEntries() const { return sweep_ring_.size() - sweep_cursor_ + sweep_kept_; }
-
   void resetSweep()
   {
-    sweep_ring_.clear();
-    sweep_cursor_ = 0;
-    sweep_kept_ = 0;
+    sweep_queue_.clear();
     has_reach_centre_ = false;
     staged_reach_.reset();
   }
@@ -824,19 +798,15 @@ private:
   std::size_t unlabelled_points_ = 0;
   robin_hood::unordered_flat_map<Key, std::vector<fast_lio::MapPointIdentity>, KeyHash> ids_;
   fast_lio::MapInsertProvenance staged_;
-  // Reach deletion (see removeBeyond()): the sweep ring, the last staged centre, the request
-  // staged with the next write, and the voxels it removed. In the current lap the ring holds
-  // [0, kept) the entries the lap kept, [kept, cursor) the gap the leavers left, and
-  // [cursor, size) the entries it has not looked at yet, new ones at the end.
+  // Reach deletion (see removeBeyond()): the sweep queue, the last staged centre, the request
+  // staged with the next write, and the voxels it removed.
   struct ReachRequest
   {
     Eigen::Vector3d centre;
     double radius;
     std::size_t quota;
   };
-  std::vector<Key> sweep_ring_;
-  std::size_t sweep_cursor_ = 0;
-  std::size_t sweep_kept_ = 0;
+  std::list<Key> sweep_queue_;
   Eigen::Vector3d reach_centre_ = Eigen::Vector3d::Zero();
   bool has_reach_centre_ = false;
   std::optional<ReachRequest> staged_reach_;

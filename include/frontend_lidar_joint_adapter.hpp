@@ -261,9 +261,13 @@ struct CompressedFrame
   Eigen::Index dofPerpendicular = 0;
 };
 
-// Fixed-support first-order TLS weights. Failure leaves the output unchanged.
+// Coplanar scalar affine hat weights (lambda0 <= rankThreshold). Failure leaves the output unchanged.
 FrameStatus
 hatWeights(const Row & row, const Eigen::Vector3d & worldPoint, std::array<double, kSupportCount> & weights);
+// General 3D fixed-support first-order TLS loads B_a = -dr/dp_a. Failure leaves the output unchanged.
+FrameStatus tlsSupportLoads(const Row & row,
+                            const Eigen::Vector3d & worldPoint,
+                            std::array<Eigen::Vector3d, kSupportCount> & loads);
 FrameStatus geometricRow(const Row & row,
                          const State & state,
                          bool extrinsicEstimated,

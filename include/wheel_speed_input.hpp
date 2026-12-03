@@ -250,8 +250,10 @@ public:
       out.reason = "phi_unavailable";
       return out;
     }
-    out.measurement =
-      wheelMeasurement(*ring.fit, out.phi, R_world_imu, velocity_world, gyro_bias, angular, R_robot_to_imu, params);
+    WheelModelParams effective_params = params;
+    effective_params.variances_from_topic = variances_from_topic_;
+    out.measurement = wheelMeasurement(
+      *ring.fit, out.phi, R_world_imu, velocity_world, gyro_bias, angular, R_robot_to_imu, effective_params);
     if (!out.measurement) {
       ++counts_.invalid;
       out.outcome = WheelOutcome::kInvalid;

@@ -469,6 +469,8 @@ struct ConsiderSourceFilter::Impl
 
   Status audit(const Eigen::MatrixXd & active, const Eigen::MatrixXd & cross, const Eigen::MatrixXd & sources) const
   {
+    if (!cross.allFinite() || (&sources != &c && !sources.allFinite()))
+      return Status::kNonFinite;
     if (const auto status = detail::auditCovariance(active); status != Status::kOk)
       return status;
     const auto n = active.rows();
@@ -1704,6 +1706,8 @@ Status ConsiderSourceFilter::sensitivity(const std::string & key, Eigen::MatrixX
     if (!reservation.acquire(impl_->account, impl_->workspace(productBytes(8, matrixBytes(model->initial)))))
       return Status::kModelCapacityExceeded;
     const Eigen::MatrixXd complete = sensitivityJoint(impl_->metadata, *model);
+    if (!complete.allFinite())
+      return Status::kNonFinite;
     out = complete.topRows(impl_->p.rows());
     return Status::kOk;
   } catch (const std::bad_alloc &) {
@@ -1728,6 +1732,8 @@ Status ConsiderSourceFilter::sourceSensitivity(const std::string & source,
     if (!reservation.acquire(impl_->account, impl_->workspace(productBytes(8, matrixBytes(model->initial)))))
       return Status::kModelCapacityExceeded;
     const Eigen::MatrixXd complete = sensitivityJoint(impl_->metadata, *model);
+    if (!complete.allFinite())
+      return Status::kNonFinite;
     const auto d =
       static_cast<Eigen::Index>(impl_->metadata.sources[static_cast<std::size_t>(block)].coordinates.components.size());
     out = complete.middleRows(impl_->p.rows() + offset(impl_->metadata, block), d);

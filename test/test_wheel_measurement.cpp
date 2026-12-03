@@ -806,7 +806,8 @@ TEST(WheelMeasurementModel, NoiseHasTheFloorTheLeverTermAndTheLateralMarker)
   EXPECT_DOUBLE_EQ(below.var_vx, 0.075 * 0.075 + lever2);  // the per-frame floor of design C.1
   EXPECT_FALSE(below.lateral);                             // cov[7] at the bridge's marker
   EXPECT_EQ(below.var_vy, 0.0);
-  EXPECT_DOUBLE_EQ(below.var_vz, 0.10 * 0.10);
+  EXPECT_DOUBLE_EQ(below.var_vz, 0.10 * 0.10 + lever2);
+  EXPECT_DOUBLE_EQ(sampleNoise(0.002, kUnobserved, 0.0, params).var_vz, 0.10 * 0.10);
   const WheelNoise above = sampleNoise(0.01, 4e-4, 0.5, params);
   EXPECT_DOUBLE_EQ(above.var_vx, 0.01 + lever2);
   EXPECT_TRUE(above.lateral);
@@ -1457,4 +1458,106 @@ TEST(WheelSpeedInput, NisUsesTheNativeActiveRowsAndTheWheelPrior)
   ASSERT_EQ(with_prior.outcome, WheelOutcome::kUpdate);
   EXPECT_NEAR(with_prior.nis, 0.175 * 0.175 / (0.125625 + 0.01), 1e-12);
   EXPECT_EQ(with_prior.measurement->noise.R, zero.measurement->noise.R);
+}
+
+TEST(WheelSpeedInput, VarianceTopicScalesForwardInputNoiseBySpeedScaleAndSlipGainSquared)
+{
+  // W419-1: message forward variances scale by a^2 = (speed_scale / (1 + k * phi))^2 while floor, lever, and gyro
+  // terms stay in output units.
+  WheelSpeedInput input;
+  input.configure(true, 0.075, 0.05);
+  addTwistAt(input, kEpochNs + 100000000, 1.0);
+  addVariancesAt(input, kEpochNs + 100000000, 0.01, kUnobserved);
+
+  WheelModelParams scaled;
+  scaled.speed_scale = 1.09;
+  scaled.sigma_vx_floor = 0.075;
+  scaled.sigma_vz = 0.20;
+  Eigen::Matrix<double, 23, 23> prior = Eigen::Matrix<double, 23, 23>::Zero();
+  prior(fast_lio::kWheelVelIndex, fast_lio::kWheelVelIndex) = 0.01;
+  const auto step_scaled = input.step(input.read(kScanEnd, kScanEnd),
+                                      kScanEnd,
+                                      endpointAt(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()),
+                                      Eigen::Matrix3d::Identity(),
+                                      Eigen::Vector3d::Zero(),
+                                      Eigen::Vector3d::Zero(),
+                                      Eigen::Matrix3d::Identity(),
+                                      scaled,
+                                      prior);
+  ASSERT_EQ(step_scaled.outcome, WheelOutcome::kUpdate);
+  ASSERT_TRUE(step_scaled.measurement.has_value());
+  EXPECT_DOUBLE_EQ(step_scaled.measurement->z(0), 1.09);
+  EXPECT_NEAR(step_scaled.measurement->noise.R(0, 0), 1.09 * 1.09 * 0.01, 1e-15);
+  const double expected_gain = 0.01 / (0.01 + 1.09 * 1.09 * 0.01);
+  EXPECT_NEAR(expected_gain, 0.4570175037703943, 1e-15);
+  const double expected_posterior = (1.0 - expected_gain) * 0.01;
+  EXPECT_NEAR(expected_posterior, 0.005429824962296056, 1e-15);
+
+  // Bounded non-zero k * phi scales message variance and endpoint excess by a^2 without scaling gyro/lever terms.
+  WheelSpeedInput multi;
+  multi.configure(true, 0.075, 0.05);
+  addTwistAt(multi, kEpochNs + 20000000, 0.8);
+  addVariancesAt(multi, kEpochNs + 20000000, 0.01, kUnobserved);
+  addTwistAt(multi, kEpochNs + 60000000, 1.0);
+  addVariancesAt(multi, kEpochNs + 60000000, 0.01, kUnobserved);
+  multi.recordImu(kScanEnd, 0.2 * fast_lio::kSlipGravity);
+  WheelModelParams with_slip = scaled;
+  with_slip.slip_k = 0.5;
+  with_slip.lever_arm = Eigen::Vector3d(0.3238, 0.0, 0.2793);
+  with_slip.sigma_lever = 0.04;
+  const auto ep = endpointAt(Eigen::Vector3d(0.0, 1.0, 0.0), Eigen::Vector3d::Constant(1e-4));
+  const auto step_slip = multi.step(multi.read(kScanBegin, kScanEnd),
+                                    kScanEnd,
+                                    ep,
+                                    Eigen::Matrix3d::Identity(),
+                                    Eigen::Vector3d::Zero(),
+                                    Eigen::Vector3d::Zero(),
+                                    Eigen::Matrix3d::Identity(),
+                                    with_slip,
+                                    prior);
+  ASSERT_EQ(step_slip.outcome, WheelOutcome::kUpdate);
+  ASSERT_TRUE(step_slip.measurement.has_value());
+  const double a = 1.09 / (1.0 + 0.5 * 0.2);
+  const auto & fit = *step_slip.ring.fit;
+  const double expected_fit_vx =
+    std::max(a * a * fit.sample_max_vx, 0.075 * 0.075) + a * a * (fit.endpoint_bound_vx - fit.sample_max_vx);
+  EXPECT_NEAR(step_slip.measurement->noise.fit_vx, expected_fit_vx, 1e-15);
+  EXPECT_NEAR(step_slip.measurement->noise.R(0, 0),
+              expected_fit_vx + 0.04 * 0.04 + step_slip.measurement->noise.gyro(0, 0),
+              1e-15);
+}
+
+TEST(WheelMeasurementModel, LeverUncertaintyCoversActiveVerticalRowUnderPitchAndRoll)
+{
+  // W419-2: +/-delta_r lever error under pitch rate omega=(0,1,0) produces +/-0.04 m/s vertical velocity error
+  // (second moment 0.0016 (m/s)^2), which active R_zz must cover regardless of lateral marker or wheel-to-IMU rotation.
+  WheelModelParams params;
+  params.lever_arm = Eigen::Vector3d(0.3238, 0.0, 0.2793);
+  params.sigma_lever = 0.04;
+  params.sigma_vz = 0.20;
+  const WheelFit unobserved = singleFit(0.8, 0.01, kUnobserved);
+  const WheelFit observed = singleFit(0.8, 0.01, 0.0025);
+  for (const double angle : {0.0, 0.35}) {
+    const Eigen::Matrix3d R_robot_to_imu =
+      Eigen::AngleAxisd(angle, Eigen::Vector3d(1.0, 2.0, -1.0).normalized()).toRotationMatrix();
+    for (const Eigen::Vector3d & omega_wheel : {Eigen::Vector3d(0.0, 1.0, 0.0), Eigen::Vector3d(1.5, -0.5, 0.25)}) {
+      const Eigen::Vector3d omega_imu = R_robot_to_imu * omega_wheel;
+      const Eigen::Matrix3d C_lever_exact = params.sigma_lever * params.sigma_lever * R_robot_to_imu.transpose() *
+                                            skew(omega_imu) * skew(omega_imu).transpose() * R_robot_to_imu;
+      for (const WheelFit * fit : {&unobserved, &observed}) {
+        const auto m = wheelMeasurement(*fit,
+                                        std::nullopt,
+                                        Eigen::Matrix3d::Identity(),
+                                        Eigen::Vector3d(0.8, 0.0, 0.0),
+                                        Eigen::Vector3d::Zero(),
+                                        endpointAt(omega_imu, Eigen::Vector3d::Zero()),
+                                        R_robot_to_imu,
+                                        params);
+        ASSERT_TRUE(m.has_value());
+        const double z_budget = m->noise.R(2, 2) - params.sigma_vz * params.sigma_vz;
+        EXPECT_NEAR(z_budget, omega_imu.squaredNorm() * params.sigma_lever * params.sigma_lever, 1e-15);
+        EXPECT_GE(z_budget + 1e-15, C_lever_exact(2, 2));
+      }
+    }
+  }
 }

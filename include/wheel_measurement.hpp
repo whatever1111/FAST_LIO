@@ -29,8 +29,6 @@
 
 #pragma once
 
-#include "frontend_gravity.hpp"
-
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
 #include <Eigen/Geometry>  // cross()
@@ -44,6 +42,8 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+
+#include "frontend_gravity.hpp"
 
 namespace fast_lio
 {
@@ -216,9 +216,9 @@ struct WheelSample
 /// A scan's speed: the weighted line through the window's paired samples at t_end.
 struct WheelFit
 {
-  double v = 0.0;             ///< m/s at t_end
-  int samples = 0;            ///< paired samples used
-  double residual_rms = 0.0;  ///< m/s about the line (0 for a single sample); logging only
+  double v = 0.0;                   ///< m/s at t_end
+  int samples = 0;                  ///< paired samples used
+  double residual_rms = 0.0;        ///< m/s about the line (0 for a single sample); logging only
   double sample_max_vx = 0.0;       ///< (m/s)^2, largest forward input variance
   double sample_max_lat = 0.0;      ///< (m/s)^2, largest lateral input variance
   double endpoint_bound_vx = 0.0;   ///< (m/s)^2, max(sample_max_vx, U_x)
@@ -551,6 +551,9 @@ struct WheelModelParams
   double sigma_vx_floor = 0.075;  ///< m/s, per-frame sigma of the 5 s averaging horizon
   double sigma_vz = 0.10;         ///< m/s, vertical non-holonomic pseudo-measurement
   double sigma_lever = 0.0;       ///< m, geometric uncertainty of the lever arm
+  /// true when sample_max_vx and endpoint_bound_vx carry raw bridge speed variances (scaled by forward_gain^2);
+  /// false when parameter sigmas were attached directly in output units without a variance topic.
+  bool variances_from_topic = true;
   /// m, IMU frame: the IMU point minus the legs' reference point (as
   /// gravity_align_leg_lever_arm).
   Eigen::Vector3d lever_arm = Eigen::Vector3d::Zero();
@@ -572,17 +575,23 @@ struct WheelNoise
 
 /// Add the effective common noise budget once, then the lever's geometric uncertainty.
 /// Lateral validity comes from the input marker, independently of the propagated bound.
-inline WheelNoise composeR(const WheelFit & fit, double omega_norm, const WheelModelParams & params)
+inline WheelNoise composeR(const WheelFit & fit,
+                           double omega_norm,
+                           const WheelModelParams & params,
+                           std::optional<double> forward_gain = std::nullopt)
 {
   const double lever = omega_norm * params.sigma_lever;
+  const double gain = forward_gain.value_or(params.speed_scale);
+  const double gain_sq = params.variances_from_topic ? (gain * gain) : 1.0;
+  const double scaled_sample_max_vx = gain_sq * fit.sample_max_vx;
+  const double scaled_excess_vx = gain_sq * std::max(fit.endpoint_bound_vx - fit.sample_max_vx, 0.0);
   WheelNoise noise;
-  noise.fit_vx = std::max(fit.sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor) +
-                 (fit.endpoint_bound_vx - fit.sample_max_vx);
+  noise.fit_vx = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor) + scaled_excess_vx;
   noise.fit_vy = fit.endpoint_bound_lat;
   noise.var_vx = noise.fit_vx + lever * lever;
   noise.lateral = fit.lateral_observed;
   noise.var_vy = noise.lateral ? fit.endpoint_bound_lat + lever * lever : 0.0;
-  noise.var_vz = params.sigma_vz * params.sigma_vz;
+  noise.var_vz = params.sigma_vz * params.sigma_vz + lever * lever;
   noise.R.diagonal() << noise.var_vx, noise.var_vy, noise.var_vz;
   return noise;
 }
@@ -682,8 +691,9 @@ inline std::optional<WheelMeasurement> wheelMeasurement(const WheelFit & fit,
   if (endpoint.status != WheelAngularStatus::kValid || !endpoint.raw.allFinite() || !endpoint.covariance.allFinite()) {
     return std::nullopt;
   }
+  const std::optional<double> forward_gain = slipCorrect(params.speed_scale, phi, params.slip_k);
   const std::optional<double> forward = slipCorrect(fit.v * params.speed_scale, phi, params.slip_k);
-  if (!forward) {
+  if (!forward || !forward_gain) {
     return std::nullopt;
   }
   const Eigen::Matrix3d R_wheel_imu = R_robot_to_imu.transpose();
@@ -696,7 +706,7 @@ inline std::optional<WheelMeasurement> wheelMeasurement(const WheelFit & fit,
   m.H.block<3, 3>(0, kWheelRotIndex) = R_wheel_imu * wheel_detail::skew(v_imu);
   m.H.block<3, 3>(0, kWheelVelIndex) = R_wheel_imu * R_world_imu.transpose();
   m.H.block<3, 3>(0, kWheelGyroBiasIndex) = -R_wheel_imu * wheel_detail::skew(params.lever_arm);
-  m.noise = composeR(fit, omega.norm(), params);
+  m.noise = composeR(fit, omega.norm(), params, *forward_gain);
   const Eigen::Matrix3d A = R_wheel_imu * wheel_detail::skew(params.lever_arm);
   m.noise.gyro = A * endpoint.covariance * A.transpose();
   m.noise.R += m.noise.gyro;

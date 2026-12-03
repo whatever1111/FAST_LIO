@@ -867,10 +867,14 @@ TEST(FrontendLidarJointAdapter, ManufacturerRangeAmplitudeUsesBeamProjectionAndP
     for (Eigen::Index a = 0; a < kAnalyticSupportCount; ++a) {
       const auto & point = row.support[static_cast<std::size_t>(a)];
       const Eigen::Vector3d local = Eigen::Vector3d(point.x, point.y, point.z) - center;
-      const double weight =
-        0.2 + (world - center).dot(row.plane->axis1) * local.dot(row.plane->axis1) / row.plane->eigenvalues[1] +
-        (world - center).dot(row.plane->axis2) * local.dot(row.plane->axis2) / row.plane->eigenvalues[2];
-      b.block<1, 3>(i, kAnalyticLoadsPerRow * i + 3 * a) = weight * row.plane->normal.transpose();
+      const double gap1 = row.plane->eigenvalues[1] - row.plane->eigenvalues[0];
+      const double gap2 = row.plane->eigenvalues[2] - row.plane->eigenvalues[0];
+      const double c1 = (world - center).dot(row.plane->axis1) / gap1;
+      const double c2 = (world - center).dot(row.plane->axis2) / gap2;
+      const Eigen::Vector3d load =
+        (0.2 + c1 * local.dot(row.plane->axis1) + c2 * local.dot(row.plane->axis2)) * row.plane->normal +
+        local.dot(row.plane->normal) * (c1 * row.plane->axis1 + c2 * row.plane->axis2);
+      b.block<1, 3>(i, kAnalyticLoadsPerRow * i + 3 * a) = load.transpose();
     }
     const Eigen::Vector3d beam = state.rotation * (state.extrinsicRotation * row.beamDirection->normalized());
     d[i] = kWebsiteSigma * kWebsiteSigma * std::pow(row.plane->normal.dot(beam), 2);
@@ -1132,6 +1136,63 @@ TEST(FrontendLidarJointAdapter, DISABLED_ConnectedSupportGraphResourceDistributi
             << result.rejectReason;
       }
     }
+}
+
+TEST(FrontendLidarJointAdapter, O2bNonCoplanarTlsSupportLoadsMatchRationalOracleAnd3dFiniteDifference)
+{
+  // R440-1 rational counterexample: exact binary32 scatter a = 1/16, S = diag(2, 2, 1/64), gap = 127/64.
+  constexpr float kScatter = 1.0F / 16.0F;
+  Row row;
+  row.support = {{{-1.0F, 0.0F, 1.0F + kScatter, 0.0F},
+                  {1.0F, 0.0F, 1.0F + kScatter, 0.0F},
+                  {0.0F, -1.0F, 1.0F - kScatter, 0.0F},
+                  {0.0F, 1.0F, 1.0F - kScatter, 0.0F},
+                  {0.0F, 0.0F, 1.0F, 0.0F}}};
+  fast_lio::PlaneFitEigen spectrum;
+  const Eigen::Vector4d baseline = fitted(row.support, &spectrum);
+  row.plane = Plane{baseline.head<3>(),
+                    baseline[3],
+                    Eigen::Vector3d(spectrum.lambda0, spectrum.lambda1, spectrum.lambda2),
+                    spectrum.e1,
+                    spectrum.e2,
+                    kSupportCount};
+  const Eigen::Vector3d query(kHalf, kQuarter, 1.0);
+
+  std::array<double, kSupportCount> scalarWeights{};
+  EXPECT_EQ(hatWeights(row, query, scalarWeights), FrameStatus::kUnsupportedRowKind);
+
+  std::array<Eigen::Vector3d, kSupportCount> loads{};
+  ASSERT_EQ(tlsSupportLoads(row, query, loads), FrameStatus::kOkFrameConditional);
+  const double sign = baseline.head<3>().z() < 0.0 ? 1.0 : -1.0;
+  EXPECT_PRED_FORMAT3(recordedNear, sign * loads[1].x(), -2.0 / 127.0, kOracleTolerance);
+  EXPECT_PRED_FORMAT3(recordedNear, sign * loads[1].y(), -1.0 / 127.0, kOracleTolerance);
+  EXPECT_PRED_FORMAT3(recordedNear, sign * loads[1].z(), -287.0 / 635.0, kOracleTolerance);
+
+  constexpr double kStep = 1.0 / 4096.0;
+  constexpr double kDifferenceBound = 8.0 * kStep * kStep + 256.0 * std::numeric_limits<double>::epsilon() / kStep;
+  for (std::size_t a = 0; a < kSupportCount; ++a) {
+    for (int axis = 0; axis < 3; ++axis) {
+      auto positive = row.support, negative = row.support;
+      float * posCoord = axis == 0 ? &positive[a].x : (axis == 1 ? &positive[a].y : &positive[a].z);
+      float * negCoord = axis == 0 ? &negative[a].x : (axis == 1 ? &negative[a].y : &negative[a].z);
+      *posCoord += static_cast<float>(kStep);
+      *negCoord -= static_cast<float>(kStep);
+      auto high = fitted(positive), low = fitted(negative);
+      if (high.head<3>().dot(baseline.head<3>()) < 0.0)
+        high = -high;
+      if (low.head<3>().dot(baseline.head<3>()) < 0.0)
+        low = -low;
+      const double minusResidualDerivative =
+        -((high.head<3>().dot(query) + high[3]) - (low.head<3>().dot(query) + low[3])) / (2.0 * kStep);
+      EXPECT_PRED_FORMAT3(recordedNear, loads[a][axis], minusResidualDerivative, kDifferenceBound);
+    }
+  }
+
+  Row degenerate = row;
+  degenerate.plane->eigenvalues[1] = degenerate.plane->eigenvalues[0];
+  std::array<Eigen::Vector3d, kSupportCount> untouched = loads;
+  EXPECT_EQ(tlsSupportLoads(degenerate, query, untouched), FrameStatus::kRowLeverageUnbounded);
+  EXPECT_EQ(untouched[1], loads[1]);
 }
 
 TEST(FrontendLidarJointAdapter, ReviewStatusFallbackHasItsOwnName)

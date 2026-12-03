@@ -780,8 +780,8 @@ FrameStatus buildModel(const FrameSnapshot & snapshot,
     model.calibration.block<1, 3>(i, 0) = row.point.cross(extrinsic.transpose() * normalBody).transpose();
     model.calibration.block<1, 3>(i, kRotation) = normalBody.transpose();
     const Eigen::Vector3d worldPoint = rotation * (extrinsic * row.point + state.extrinsicTranslation) + state.position;
-    std::array<double, kSupportCount> weights{};
-    if (const auto status = hatWeights(row, worldPoint, weights); status != FrameStatus::kOkFrameConditional)
+    std::array<Eigen::Vector3d, kSupportCount> loads{};
+    if (const auto status = tlsSupportLoads(row, worldPoint, loads); status != FrameStatus::kOkFrameConditional)
       return status;
     std::set<Eigen::Index> planePoints;
     for (std::size_t a = 0; a < kSupportCount; ++a) {
@@ -789,8 +789,8 @@ FrameStatus buildModel(const FrameSnapshot & snapshot,
       const auto index = points.emplace(pointKey(row.support[a]), next).first->second;
       planePoints.insert(index);
       for (Eigen::Index axis = 0; axis < 3; ++axis)
-        if (weights[a] * plane.normal[axis] != 0.0)
-          triplets.emplace_back(i, 3 * index + axis, weights[a] * plane.normal[axis]);
+        if (loads[a][axis] != 0.0)
+          triplets.emplace_back(i, 3 * index + axis, loads[a][axis]);
     }
     if (planePoints.size() == kSupportCount &&
         std::none_of(
@@ -1307,22 +1307,66 @@ FrameStatus hatWeights(const Row & row, const Eigen::Vector3d & worldPoint, std:
   if (!finiteRow(row) || !worldPoint.allFinite())
     return FrameStatus::kNonfiniteInput;
   const auto & plane = *row.plane;
+  if (plane.eigenvalues[0] < 0.0)
+    return FrameStatus::kNumericalFailure;
   const double rankThreshold =
     std::numeric_limits<double>::epsilon() * static_cast<double>(kSupportCount) * plane.eigenvalues[2];
-  if (!(plane.eigenvalues[2] > 0.0) || !(plane.eigenvalues[1] > rankThreshold))
+  if (plane.eigenvalues[0] > rankThreshold)
+    return FrameStatus::kUnsupportedRowKind;
+  const double gap1 = plane.eigenvalues[1] - plane.eigenvalues[0];
+  const double gap2 = plane.eigenvalues[2] - plane.eigenvalues[0];
+  if (!(plane.eigenvalues[2] > 0.0) || !(gap1 > rankThreshold) || !(gap2 > rankThreshold))
     return FrameStatus::kRowLeverageUnbounded;
   const Eigen::Vector3d origin = center(row), displacement = worldPoint - origin;
+  const double coplanarLimit = std::sqrt(rankThreshold * plane.eigenvalues[2]);
   constexpr double kLeverageLimit = 1.0 / (static_cast<double>(kSupportCount) * std::numeric_limits<float>::epsilon());
   std::array<double, kSupportCount> candidate{};
   for (std::size_t a = 0; a < kSupportCount; ++a) {
     const Eigen::Vector3d local = pointVector(row.support[a]) - origin;
+    if (std::abs(plane.normal.dot(local)) > coplanarLimit)
+      return FrameStatus::kUnsupportedRowKind;
     candidate[a] = 1.0 / static_cast<double>(kSupportCount) +
-                   displacement.dot(plane.axis1) * local.dot(plane.axis1) / plane.eigenvalues[1] +
-                   displacement.dot(plane.axis2) * local.dot(plane.axis2) / plane.eigenvalues[2];
+                   displacement.dot(plane.axis1) * local.dot(plane.axis1) / gap1 +
+                   displacement.dot(plane.axis2) * local.dot(plane.axis2) / gap2;
     if (!std::isfinite(candidate[a]) || std::abs(candidate[a]) > kLeverageLimit)
       return FrameStatus::kRowLeverageUnbounded;
   }
   weights = candidate;
+  return FrameStatus::kOkFrameConditional;
+}
+
+FrameStatus
+tlsSupportLoads(const Row & row, const Eigen::Vector3d & worldPoint, std::array<Eigen::Vector3d, kSupportCount> & loads)
+{
+  if (!row.plane || row.plane->count != kSupportCount)
+    return FrameStatus::kUnsupportedRowKind;
+  if (!finiteRow(row) || !worldPoint.allFinite())
+    return FrameStatus::kNonfiniteInput;
+  const auto & plane = *row.plane;
+  if (plane.eigenvalues[0] < 0.0)
+    return FrameStatus::kNumericalFailure;
+  const double rankThreshold =
+    std::numeric_limits<double>::epsilon() * static_cast<double>(kSupportCount) * plane.eigenvalues[2];
+  const double gap1 = plane.eigenvalues[1] - plane.eigenvalues[0];
+  const double gap2 = plane.eigenvalues[2] - plane.eigenvalues[0];
+  if (!(plane.eigenvalues[2] > 0.0) || !(gap1 > rankThreshold) || !(gap2 > rankThreshold))
+    return FrameStatus::kRowLeverageUnbounded;
+  const Eigen::Vector3d origin = center(row), displacement = worldPoint - origin;
+  const double c1 = displacement.dot(plane.axis1) / gap1;
+  const double c2 = displacement.dot(plane.axis2) / gap2;
+  constexpr double kLeverageLimit = 1.0 / (static_cast<double>(kSupportCount) * std::numeric_limits<float>::epsilon());
+  std::array<Eigen::Vector3d, kSupportCount> candidate{};
+  for (std::size_t a = 0; a < kSupportCount; ++a) {
+    const Eigen::Vector3d local = pointVector(row.support[a]) - origin;
+    const double normalOffset = plane.normal.dot(local);
+    candidate[a] =
+      (1.0 / static_cast<double>(kSupportCount) + c1 * local.dot(plane.axis1) + c2 * local.dot(plane.axis2)) *
+        plane.normal +
+      normalOffset * (c1 * plane.axis1 + c2 * plane.axis2);
+    if (!candidate[a].allFinite() || candidate[a].lpNorm<Eigen::Infinity>() > kLeverageLimit)
+      return FrameStatus::kRowLeverageUnbounded;
+  }
+  loads = candidate;
   return FrameStatus::kOkFrameConditional;
 }
 

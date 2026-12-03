@@ -878,12 +878,12 @@ struct Slot
   // samples up to 6 ms past the previous scan's end went out with that scan.
   double hole_from = 0.0;
   double hole_to = 0.0;
-  bool bad_imu = false;     // the IMU samples in the last 4 ms before the scan end carry a non-finite yaw rate
-  bool clock_back = false;  // an IMU sample stamped 1.5 s before the newest one precedes the scan: an epoch fault
-  int repeat = 0;           // > 0: the cloud of the scan this many slots back is sent once more instead of a new one
-  bool refused = false;     // the node refuses this slot's cloud where it arrives: it leaves no record
+  bool bad_imu = false;       // the IMU samples in the last 4 ms before the scan end carry a non-finite yaw rate
+  bool clock_back = false;    // an IMU sample stamped 1.5 s before the newest one precedes the scan: an epoch fault
+  int repeat = 0;             // > 0: the cloud of the scan this many slots back is sent once more instead of a new one
+  bool refused = false;       // the node refuses this slot's cloud where it arrives: it leaves no record
   bool lead_refused = false;  // lead drops keep the existing rejection counter unchanged; wait for its callback
-  bool outliers = false;    // a room cloud with about one point in 20 moved off its wall
+  bool outliers = false;      // a room cloud with about one point in 20 moved off its wall
 };
 
 struct Scenario
@@ -892,7 +892,7 @@ struct Scenario
   bool async_map = false;
   bool map_point_identity = false;
   bool pre_reference_reset = false;
-  bool typed = false;  // the typed outputs on, with the fixed activation identity and repeat clock
+  bool typed = false;             // the typed outputs on, with the fixed activation identity and repeat clock
   Cloud warm_up = Cloud::kDense;  // the cloud the warm-up scans carry: the scene the map starts from
   bool dump = false;  // the correspondence dump goes to the scenario's result directory; h_dump.v1 records its files
   // kalman_channels.csv goes to the scenario's result directory; lidar_p_vel.v1 records the velocity block of the
@@ -3235,7 +3235,7 @@ TEST(WheelInput, NodeUsesTimestampedAngularEndpoint)
     const double geometry = omega * omega * 0.04 * 0.04;
     EXPECT_NEAR(step.measurement->noise.R(0, 0), 0.125625 + geometry + 1e-4 * 0.07800849, 1e-12);
     EXPECT_NEAR(step.measurement->noise.R(1, 1), 0.103684 + geometry + 1e-4 * 0.18285493, 1e-12);
-    EXPECT_NEAR(step.measurement->noise.R(2, 2), 0.04 + 1e-4 * 0.10484644, 1e-12);
+    EXPECT_NEAR(step.measurement->noise.R(2, 2), 0.04 + geometry + 1e-4 * 0.10484644, 1e-12);
     EXPECT_NEAR(step.measurement->noise.R(0, 2), -1e-4 * 0.09043734, 1e-12);
     EXPECT_EQ(step.nis_dof, 3);
     EXPECT_NEAR(step.nis, 0.0, 1e-12);

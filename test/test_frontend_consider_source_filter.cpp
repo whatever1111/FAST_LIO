@@ -1133,6 +1133,64 @@ TEST(ConsiderSourceFilter, AllSourcesReferencedKeepsUpdateWorkspaceLinear)
   expectMatrix(cross, Eigen::MatrixXd::Constant(1, kBlockDof, -gain));
 }
 
+TEST(ConsiderSourceFilter, MiddleCrossColumnOverflowOutsideSampledWindowsIsRejectedAtomically)
+{
+  // R440-2a: 65 scalar sources place source 32 outside both sampled 32-DOF windows (0..31 and 33..64).
+  constexpr Eigen::Index kSources = 65, kMiddle = 32;
+  auto limits = budget();
+  limits.sourceDof = kSources;
+  limits.liveSources = kSources;
+  auto initial = prior(2);
+  initial.covariance = Eigen::Matrix2d::Ones();
+  ConsiderSourceFilter filter;
+  ASSERT_EQ(filter.initialize(initial, limits), Status::kOk);
+  for (Eigen::Index i = 0; i < kSources; ++i) {
+    Eigen::Matrix<double, 1, 2> selector;
+    selector << (i == kMiddle ? std::ldexp(1.0, 511) : 1.0), 0.0;
+    ASSERT_EQ(filter.augment(source("s" + std::to_string(i), "raw" + std::to_string(i)), selector), Status::kOk);
+  }
+  const auto revBefore = filter.revision();
+  const auto ledgerBefore = filter.ledgerIdentity();
+  const Eigen::Matrix2d pBefore = *filter.activeCovariance();
+  Eigen::MatrixXd midBefore;
+  ASSERT_EQ(filter.cross("s32", midBefore), Status::kOk);
+  ASSERT_TRUE(midBefore.allFinite());
+
+  Eigen::Matrix2d resetTransform;
+  resetTransform << std::ldexp(1.0, 514), -std::ldexp(1.0, 514), 0.0, 1.0;
+  EXPECT_EQ(filter.reset(resetTransform), Status::kNonFinite);
+  EXPECT_EQ(filter.revision(), revBefore);
+  EXPECT_EQ(filter.ledgerIdentity(), ledgerBefore);
+  EXPECT_EQ(*filter.activeCovariance(), pBefore);
+  Eigen::MatrixXd midAfter;
+  ASSERT_EQ(filter.cross("s32", midAfter), Status::kOk);
+  EXPECT_TRUE(midAfter.allFinite());
+  EXPECT_EQ(midAfter, midBefore);
+
+  EXPECT_EQ(filter.propagate(resetTransform, noise(2 + kSources, 2)), Status::kNonFinite);
+  EXPECT_EQ(filter.revision(), revBefore);
+  EXPECT_EQ(filter.ledgerIdentity(), ledgerBefore);
+}
+
+TEST(ConsiderSourceFilter, DeferredSensitivityReplayOverflowRejectsAndPreservesCallerOutput)
+{
+  // R440-2b: P=0 allows reset(2) while replaying initial sensitivity 2^1023 overflows binary64.
+  auto initial = prior(1);
+  initial.covariance.setZero();
+  ConsiderSourceFilter filter;
+  ASSERT_EQ(filter.initialize(initial, budget()), Status::kOk);
+  const auto cal = source("cal", "cal/raw");
+  ASSERT_EQ(filter.registerSensitivity(cal, Eigen::MatrixXd::Constant(1, 1, std::ldexp(1.0, 1023))), Status::kOk);
+  ASSERT_EQ(filter.reset(Eigen::MatrixXd::Constant(1, 1, 2.0)), Status::kOk);
+  ASSERT_EQ(filter.augment(source("cloned", "cloned/raw"), Eigen::MatrixXd::Ones(1, 1)), Status::kOk);
+
+  Eigen::MatrixXd sentinel = Eigen::MatrixXd::Constant(1, 1, -7.5);
+  EXPECT_EQ(filter.sensitivity("cal", sentinel), Status::kNonFinite);
+  EXPECT_EQ(sentinel, Eigen::MatrixXd::Constant(1, 1, -7.5));
+  EXPECT_EQ(filter.sourceSensitivity("cloned", "cal", sentinel), Status::kNonFinite);
+  EXPECT_EQ(sentinel, Eigen::MatrixXd::Constant(1, 1, -7.5));
+}
+
 template<class Function>
 void measure(const std::string & entry, Function && operation, const ConsiderSourceFilter & filter)
 {

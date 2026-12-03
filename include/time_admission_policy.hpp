@@ -1301,7 +1301,8 @@ private:
     n_.in_flight = false;
     increment(n_.diagnostics.settled_batches, 1);
     if (ack.disposition != ImuDisposition::kUncommitted)
-      while (w_.imu_drop_ < s_.imu_count_ && s_.storage_.imu[w_.imu_drop_].absolute_s <= ack.token.end)
+      while (w_.imu_drop_ < ack.token.imu_count && w_.imu_drop_ < s_.imu_count_ &&
+             s_.storage_.imu[w_.imu_drop_].absolute_s <= ack.token.end)
         ++w_.imu_drop_;
   }
   std::size_t imuCount() const noexcept { return s_.imu_count_ - w_.imu_drop_ + w_.append_imu_; }
@@ -1363,8 +1364,12 @@ private:
       std::size_t prefix = 0;
       while (prefix < imus && imuAt(prefix).absolute_s < *end)
         ++prefix;
-      if (prefix < imus)
+      if (prefix < imus && imuAt(prefix).absolute_s == *end) {
+        while (prefix < imus && imuAt(prefix).absolute_s == *end)
+          ++prefix;
+      } else if (prefix < imus) {
         ++prefix;
+      }
       n_.token = {s_.epoch_,
                   ++n_.batch_sequence,
                   s_.revision_ + 1,

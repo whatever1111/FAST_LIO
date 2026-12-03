@@ -1306,4 +1306,58 @@ TEST(TimeAdmission, ImuDeadlineArithmeticOverflowAndOversizedSampleHaveExplicitT
   EXPECT_EQ(oversized.state.scalar().diagnostics.imu_capacity_samples, 1U);
   EXPECT_FALSE(oversized.state.scalar().frontier.Fc);
 }
+
+TEST(TimeAdmission, EqualStampImuSamplesCertifyPreReservedSetAndRetainInFlightArrival)
+{
+  // Pre-reservation equal-stamp samples (0.125 = 1/8 exact) are all certified in the token and dropped together,
+  // while a straddling sample strictly after end remains in the FIFO.
+  Harness pre;
+  pre.imu_content = {1, 0, 0, 1};
+  pre.imu(0.125, 11, 0);
+  pre.imu_content = {2, 0, 0, 2};
+  pre.imu(0.125, 12, 0);
+  pre.imu_content = {3, 0, 0, 3};
+  pre.imu(0.25, 13, 0);
+  Message first(1, {0.125}, 0.125);
+  first.facts.original_duration_s = 0.0;
+  pre.lidar(first, 0);
+  pre.control(ta::EventKind::kTick, 100000000);
+  ASSERT_TRUE(pre.state.scalar().in_flight);
+  ASSERT_EQ(pre.state.scalar().token.imu_count, 2U);
+  EXPECT_EQ(pre.state.tokenImu()[0].sequence, 11U);
+  EXPECT_EQ(pre.state.tokenImu()[1].sequence, 12U);
+  pre.settle(pre.ack(0.125), 100000000);
+  ASSERT_EQ(pre.state.imu().size, 1U);
+  EXPECT_EQ(pre.state.imu()[0].sequence, 13U);
+
+  // An equal-stamp IMU arriving after reservation (while in-flight) is never dropped by the earlier ACK and is
+  // delivered once to the next advancing batch.
+  Harness inflight;
+  inflight.imu_content = {1, 0, 0, 1};
+  inflight.imu(0.125, 11, 0);
+  inflight.lidar(first, 0);
+  inflight.control(ta::EventKind::kTick, 100000000);
+  ASSERT_TRUE(inflight.state.scalar().in_flight);
+  ASSERT_EQ(inflight.state.scalar().token.imu_count, 1U);
+  EXPECT_EQ(inflight.state.tokenImu()[0].sequence, 11U);
+  inflight.imu_content = {2, 0, 0, 2};
+  inflight.imu(0.125, 12, 100000000);
+  inflight.settle(inflight.ack(0.125), 100000000);
+  ASSERT_EQ(inflight.state.imu().size, 1U);
+  EXPECT_EQ(inflight.state.imu()[0].sequence, 12U);
+  EXPECT_EQ(inflight.buffers.imu_bytes[inflight.state.imu()[0].offset], 2U);
+
+  Message second(2, {0.25}, 0.25);
+  second.facts.original_duration_s = 0.0;
+  inflight.lidar(second, 100000000);
+  inflight.imu_content = {3, 0, 0, 3};
+  inflight.imu(0.25, 13, 100000000);
+  inflight.control(ta::EventKind::kTick, 200000000);
+  ASSERT_TRUE(inflight.state.scalar().in_flight);
+  ASSERT_EQ(inflight.state.scalar().token.imu_count, 2U);
+  EXPECT_EQ(inflight.state.tokenImu()[0].sequence, 12U);
+  EXPECT_EQ(inflight.state.tokenImu()[1].sequence, 13U);
+  inflight.settle(inflight.ack(0.25), 200000000);
+  EXPECT_EQ(inflight.state.imu().size, 0U);
+}
 }  // namespace

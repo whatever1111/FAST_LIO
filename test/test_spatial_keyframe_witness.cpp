@@ -1,6 +1,7 @@
 #include <Eigen/Cholesky>
 
 #include <cstring>
+#include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <gtest/gtest.h>
 #include <sstream>
 
@@ -668,5 +669,40 @@ TEST(SpatialKeyframeWitness, RecoveryOverRetainedPriorSkipsZeroAdmittedSeedAndSt
   EXPECT_TRUE(admittedNew);
   EXPECT_EQ(host.manager().activeAnchorCount(), 1U);
   EXPECT_NE(host.manager().lookupWriteBatchShortCov({static_cast<std::uint32_t>(6), genNew, 1}), nullptr);
+}
+
+TEST(ExportProducerSetup, AFixedExtrinsicIsExportedAgainstTheLedgerItIsHeldAt)
+{
+  const fe::B2CappedConfig keyframes = fe::B2CappedConfig::schemeBeta();
+  ExportProducerSetup setup;
+  setup.clockDomain = "m20_fe_sensor";
+
+  // Without a ledger the export names no parameter. The companion is not handed the filter's measurement
+  // updates, and its configuration says so.
+  const fe::CompanionConfig bare = exportCompanionConfig(setup, keyframes);
+  EXPECT_EQ(bare.clockDomain, setup.clockDomain);
+  EXPECT_EQ(bare.thetaCols, 0U);
+  EXPECT_TRUE(bare.thetaLayout.empty());
+  EXPECT_FALSE(bare.liveSourcesWitnessed);
+  EXPECT_EQ(bare.mapInsertionMode, fe::MapInsertionPoseMode::kMainFilterPose);
+  // The pose Jacobian the scan thread hands over turns the filter's body-frame attitude error with the
+  // scan's own rotation.
+  EXPECT_TRUE(bare.bodyFrameAttitudeError);
+
+  constexpr std::size_t kDigestHexDigits = 64;
+  setup.fixedExtrinsicLedgerDigest = std::string(kDigestHexDigits, 'a');
+  fe::Hash256 digest{};
+  ASSERT_TRUE(fe::parseHash256Hex(setup.fixedExtrinsicLedgerDigest, digest));
+  const fe::CompanionConfig fixed = exportCompanionConfig(setup, keyframes);
+  ASSERT_EQ(fixed.thetaLayout.size(), 1U);
+  EXPECT_EQ(fixed.thetaCols, fe::kPoseTangentDim);
+  const fe::ThetaColumnGroup & group = fixed.thetaLayout.front();
+  EXPECT_EQ(group.kind, fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
+  EXPECT_EQ(group.colOffset, 0U);
+  EXPECT_EQ(group.colDim, fe::kPoseTangentDim);
+  EXPECT_EQ(group.calibrationRef, fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic, digest));
+
+  setup.fixedExtrinsicLedgerDigest = "not a digest";
+  EXPECT_THROW(exportCompanionConfig(setup, keyframes), std::invalid_argument);
 }
 }  // namespace

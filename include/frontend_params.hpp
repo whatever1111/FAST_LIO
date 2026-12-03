@@ -239,5 +239,18 @@ struct FrontendParams
   bool nn_refresh_gate_en = false;
   double nn_refresh_min_shift = 0.0;
   double nn_refresh_ref_range = 20.0;
+
+  // The profile's calibration ledger as the launch passes it (fe_calibration_ledger.*). The front end uses the
+  // digest: while the lidar extrinsic is held fixed, the Export Contract v2 producer names that calibration as
+  // the one its export is sensitive to. The scales are the consumer's to weigh that sensitivity with.
+  struct CalibrationLedger
+  {
+    bool present = false;
+    std::string ref_tag;  // sha256 of the ledger file and the nominal extrinsics, 64 hex digits
+    double trans_m = 0.0;
+    double rot_deg = 0.0;
+    double tau_s = 0.0;
+  };
+  CalibrationLedger fe_calibration_ledger;
 };
 }  // namespace fast_lio

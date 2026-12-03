@@ -4640,6 +4640,12 @@ private:
     record.value("publish.frontend_observation", frontend_observation_en);
     record.value("publish.reference_health", reference_health_en);
     record.value("publish.frontend_clock_domain", frontend_clock_domain);
+    const fast_lio::FrontendParams::CalibrationLedger & ledger = params_.values().fe_calibration_ledger;
+    record.value("fe_calibration_ledger.present", ledger.present);
+    record.value("fe_calibration_ledger.ref_tag", ledger.ref_tag);
+    record.value("fe_calibration_ledger.trans_m", ledger.trans_m);
+    record.value("fe_calibration_ledger.rot_deg", ledger.rot_deg);
+    record.value("fe_calibration_ledger.tau_s", ledger.tau_s);
   }
   void effectiveMeasurementForTest(fast_lio_test::EffectiveRecorder & record)
   {
@@ -5754,6 +5760,23 @@ private:
     downSizeFilterSurf.setLeaf(params_.values().filter_size_surf_min);
     downSizeFilterMap.setLeafSize(filter_size_map_min, filter_size_map_min, filter_size_map_min);
     exportWitness_.configure(filter_size_map_min);
+    startExportProducer();
+  }
+
+  // The Export Contract v2 producer stamps in the front end's clock domain; a profile that names none exports
+  // nothing. A fixed lidar extrinsic is the calibration ledger's, and the export says so.
+  void startExportProducer()
+  {
+    if (frontend_clock_domain.empty())
+      return;
+    const fast_lio::FrontendParams & p = params_.values();
+    fast_lio::ExportProducerSetup setup;
+    setup.clockDomain = frontend_clock_domain;
+    setup.offlineStep = fast_lio::offlineStepRequested();
+    if (p.fe_calibration_ledger.present && !p.extrinsic_est_en)
+      setup.fixedExtrinsicLedgerDigest = p.fe_calibration_ledger.ref_tag;
+    exportWitness_.startProducer(*this, setup);
+    p_imu->export_theta_cols = exportWitness_.producerThetaCols();
   }
 
   void recordSeedWitness(std::uint64_t seq, bool priorInstalled, bool admitted = true)
@@ -5814,6 +5837,15 @@ private:
     scan.mapWrite = mapWrite;
     scan.reanchorDegraded = reanchorDegraded;
     scan.odomFlags = final.reference.legacyFlags;
+    scan.filter.imuSteps = &p_imu->exportSubsteps();
+    scan.filter.covariance = &kf.get_P();
+    scan.filter.rotationOdom = state_point.rot;
+    scan.filter.velocityOdom = state_point.vel;
+    scan.filter.angularVelocityBody = p_imu->lastDeskewAngularVelocity();
+    scan.filter.lost = final.health.lost;
+    scan.filter.degraded = final.health.effective_degraded;
+    scan.filter.priorMapActive = prior_map_installed_;
+    scan.filter.gapInflated = p_imu->gap_summary.gaps > 0;
     exportWitness_.afterPublished(measurement_, scan, degeneracy_debug);
   }
 

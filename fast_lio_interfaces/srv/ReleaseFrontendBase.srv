@@ -1,0 +1,12 @@
+# Release a pinned base endpoint (/_lio_fe_export/release_base).
+uint64 consumer_id
+uint64 base_handle_id
+# The producer that granted the handle; 0 for whichever answers. Another producer releases nothing.
+uint64 producer_boot_id
+---
+bool ok
+uint64 export_epoch
+# The handle holds no slot of the answering producer any more. False only when the request never reached
+# the producer's companion: the slot may still be held, and the caller repeats the request.
+bool settled
+uint64 producer_boot_id

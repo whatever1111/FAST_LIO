@@ -65,7 +65,14 @@ enum class ConsumerRole : std::uint8_t
   kGraphBackend = 2,
   kLoopAudit = 3,
   kDiagnostics = 4,
+  kGnssAlignment = 5,
 };
+
+/// A role one consumer process holds at a time: a new consumer of it takes over the old one's bases.
+constexpr bool isSingleInstanceRole(ConsumerRole role) noexcept
+{
+  return role == ConsumerRole::kYawTracker || role == ConsumerRole::kGnssAlignment;
+}
 
 enum class Availability : std::uint8_t
 {
@@ -149,6 +156,7 @@ enum class PinError : std::uint8_t
   kTrackerSlotQuotaExceeded = 8,   // ConsumerRole::kYawTracker already holds 4 physical slots
   kCompanionResourceOverflow = 9,  // Spatial keyframe M_max overflow latched in current epoch
   kThetaColCapacityExceeded = 10,  // Companion latched due to d_Theta > kMaxThetaCols
+  kConsumerSuperseded = 11,        // A newer session holds this consumer's single-instance role
 };
 
 enum class ReleaseStatus : std::uint8_t
@@ -337,6 +345,25 @@ Hash256 makeAdpCalibrationRef(const std::string & adpLedgerId,
                               const double * nominalMean,
                               std::size_t nominalCount,
                               const Hash256 & provenanceArtifactHash) noexcept;
+
+// 64 lowercase hex digits as a hash, the form a calibration ledger's digest is configured in; false, and
+// `out` unchanged, for anything else.
+bool parseHash256Hex(const std::string & hex, Hash256 & out) noexcept;
+
+// The calibration ledger's items (ADP numbers) a parameter group of this kind is the calibration of;
+// nullptr for a kind the ledger has no entry for.
+const char * ledgerItemsOf(ThetaGroupKind kind) noexcept;
+
+// The reference a parameter group carries when it was linearized at the calibration ledger with this
+// digest. Producer and consumer both make it here, so a group is weighed by a ledger exactly when both run
+// with that ledger. The zero hash for a kind the ledger has no entry for.
+Hash256 makeLedgerCalibrationRef(ThetaGroupKind kind, const Hash256 & ledgerDigest) noexcept;
+
+// The parameter groups of a lidar extrinsic that is held fixed at the ledger's calibration: the primary
+// lidar's and, on a rig with a second head, that head's. `relationship` is what the producer can say of
+// their part in the covariance it exports.
+std::vector<ThetaColumnGroup>
+makeFixedExtrinsicThetaLayout(const Hash256 & ledgerDigest, bool secondHead, SourceRelationship relationship);
 
 // Consumer-side orthogonal admissibility gate and worst-case second-moment synthesizer.
 SynthesizedRelativeCovariance

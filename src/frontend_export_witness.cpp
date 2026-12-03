@@ -1,11 +1,125 @@
 #include "frontend_export_witness.hpp"
 
+#include <chrono>
+#include <cstdlib>
+#include <fast_lio_interfaces/fe_export_ros_server.hpp>
+#include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
 #include <iostream>
+#include <random>
+#include <stdexcept>
 
 #include "frontend_measurement.hpp"
 
 namespace fast_lio
 {
+namespace
+{
+// A stepped replay reproduces its export bit for bit, the boot id included.
+constexpr std::uint64_t kOfflineProducerBootId = 1;
+
+// Nonzero, and different for every process that is not a stepped replay.
+std::uint64_t onlineProducerBootId()
+{
+  constexpr unsigned kHalfWidth = 32;
+  const auto sinceEpoch = std::chrono::system_clock::now().time_since_epoch();
+  const auto bootNs =
+    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(sinceEpoch).count());
+  const std::uint64_t id = (static_cast<std::uint64_t>(std::random_device{}()) << kHalfWidth) ^ bootNs;
+  return id > kOfflineProducerBootId ? id : kOfflineProducerBootId + 1;
+}
+}  // namespace
+
+bool offlineStepRequested()
+{
+  const char * value = std::getenv("FLIO_OFFLINE_STEP");
+  return value != nullptr && std::string(value) != "0";
+}
+
+fe::CompanionConfig exportCompanionConfig(const ExportProducerSetup & setup, const fe::B2CappedConfig & keyframes)
+{
+  fe::CompanionConfig config;
+  config.mapInsertionMode = fe::MapInsertionPoseMode::kMainFilterPose;
+  config.keyframeConfig = keyframes;
+  config.clockDomain = setup.clockDomain;
+  config.liveSourcesWitnessed = false;
+  config.bodyFrameAttitudeError = true;  // as exportPoseJacobian() reads the filter's attitude error
+  if (!setup.fixedExtrinsicLedgerDigest.empty()) {
+    fe::Hash256 digest{};
+    if (!fe::parseHash256Hex(setup.fixedExtrinsicLedgerDigest, digest))
+      throw std::invalid_argument("fe_calibration_ledger.ref_tag must be 64 hex digits");
+    config.thetaLayout = fe::makeFixedExtrinsicThetaLayout(digest, false, fe::SourceRelationship::kUnknown);
+    config.thetaCols = static_cast<std::uint16_t>(config.thetaLayout.size() * fe::kPoseTangentDim);
+  }
+  return config;
+}
+
+FrontendExportCompanionHost::FrontendExportCompanionHost() = default;
+FrontendExportCompanionHost::~FrontendExportCompanionHost() = default;
+
+void FrontendExportCompanionHost::startProducer(rclcpp::Node & node, const ExportProducerSetup & setup)
+{
+  const fe::CompanionConfig config = exportCompanionConfig(setup, kfMgr_.config());
+  clockDomain_ = setup.clockDomain;
+  worker_ = std::make_unique<CompanionAsyncWorker>();
+  server_ = std::make_unique<fast_lio_interfaces::FeExportRosServer>(
+    node, *worker_, config, setup.offlineStep ? kOfflineProducerBootId : onlineProducerBootId());
+  if (!setup.offlineStep)
+    worker_->start();
+}
+
+int FrontendExportCompanionHost::producerThetaCols() const
+{
+  return worker_ ? worker_->config().thetaCols : 0;
+}
+
+void FrontendExportCompanionHost::announceToProducer(CompanionFeedKind kind, bool incrementCoordinateEpoch)
+{
+  if (!worker_)
+    return;
+  auto feed = worker_->acquireFeed(kind);
+  feed->incrementCoordinateEpoch = incrementCoordinateEpoch;
+  worker_->submit(std::move(feed));
+}
+
+// The scan as the companion follows it: the filter's steps to the endpoint, the endpoint, and the map write.
+// The companion keeps its own anchors; a write the map cannot name is no anchor of its.
+void FrontendExportCompanionHost::feedProducer(const PublishedWitnessScan & scan, bool identifiedWrite)
+{
+  const PublishedFilterState & filter = scan.filter;
+  if (!worker_ || filter.imuSteps == nullptr || filter.covariance == nullptr)
+    return;
+  auto feed = worker_->acquireFeed(CompanionFeedKind::kScan);
+  std::swap(feed->imu, *filter.imuSteps);
+  feed->endpoint.stamp.clockDomain = clockDomain_;
+  feed->endpoint.stamp.clockEpoch = worker_->config().clockEpoch;
+  feed->endpoint.stamp.ns = exportStampNs(scan.anchor.scanTimeSec);
+  feed->endpoint.pOdomBase = scan.anchor.positionOdom;
+  feed->endpoint.qOdomBase = filter.rotationOdom;
+  feed->endpoint.timeJacobianOdom << filter.velocityOdom, filter.rotationOdom * filter.angularVelocityBody;
+  feed->endpoint.construction = fe::EndpointConstruction::kCommittedFeScan;
+  feed->fBase = exportPoseJacobian(filter.rotationOdom);
+  feed->livePLl = exportLiveBlock(*filter.covariance);
+  feed->lost = filter.lost;
+  feed->degraded = filter.degraded;
+  feed->priorMapActive = filter.priorMapActive;
+  feed->forceRestart = filter.gapInflated;
+  feed->dtSec = scan.dtSec;
+  feed->mapWrite = scan.mapWrite && identifiedWrite;
+  fe::MapWriteWitness & write = feed->write;
+  write.writeKey = {
+    scan.scanSeq, scan.anchor.currentMapGeneration, static_cast<std::uint8_t>(MapPointOrigin::kScanIncremental)};
+  write.scanTimeSec = scan.anchor.scanTimeSec;
+  write.positionOdom = scan.anchor.positionOdom;
+  write.rotationOdom = filter.rotationOdom;
+  write.parked = scan.anchor.parked;
+  write.parkedDurationSec = scan.anchor.parkedDurationSec;
+  write.onlinePointSigma3mM = scan.anchor.onlinePointSigma3mM;
+  write.fWriteClone = feed->fBase;
+  write.lWriteTheta.setZero(fe::kPoseTangentDim, worker_->config().thetaCols);
+  write.useCompanionRelCovForRevisit = false;
+  worker_->submit(std::move(feed));
+}
+
 void FrontendExportCompanionHost::configure(double filterSizeMapM)
 {
   auto cfg = fe::B2CappedConfig::schemeBeta();
@@ -38,14 +152,17 @@ void FrontendExportCompanionHost::onMapReset(std::uint32_t newMapGen, bool incre
     ++coordinateEpoch_;
   kfMgr_.clear();
   resetSlots();
+  announceToProducer(CompanionFeedKind::kMapReset, incrementCoordEpoch);
 }
 
 void FrontendExportCompanionHost::onSameMapRecoveryCommitted(std::uint64_t newCoordinateEpoch)
 {
   const std::uint64_t oldEpoch = exportEpoch_++;
+  const bool newCoordinates = newCoordinateEpoch != coordinateEpoch_;
   coordinateEpoch_ = newCoordinateEpoch;
   kfMgr_.breakFirstPassChain();
   kfMgr_.retagActiveAnchorsOnGeneration(mapGeneration_, oldEpoch, exportEpoch_);
+  announceToProducer(CompanionFeedKind::kRecoveryCommitted, newCoordinates);
 }
 
 // The first generation seen is adopted, from a seed or from a published scan: a seed the map admitted no
@@ -104,6 +221,11 @@ void FrontendExportCompanionHost::onRetired(const std::vector<WritePoseKey> & re
     retiredCoreKeys_.push_back({key.frame_seq, key.generation, static_cast<std::uint8_t>(key.origin)});
   kfMgr_.onWritePoseBatchesRetired(retiredCoreKeys_, retiredSlots_);
   freeSlots_.insert(freeSlots_.end(), retiredSlots_.begin(), retiredSlots_.end());
+  if (worker_ && !retiredCoreKeys_.empty()) {
+    auto feed = worker_->acquireFeed(CompanionFeedKind::kRetired);
+    feed->retired = retiredCoreKeys_;
+    worker_->submit(std::move(feed));
+  }
 }
 
 void FrontendExportCompanionHost::registerWrite(fe::AnchorDecision & decision, const PublishedWitnessScan & scan)
@@ -175,6 +297,7 @@ void FrontendExportCompanionHost::afterPublished(const FrontendMeasurement & mea
     }
     registerWrite(decision, scan);
   }
+  feedProducer(scan, enabled && mapFrameSeq(scan.scanSeq).has_value());
   if (debug)
     logWitness(scan, decision, candidate, gate.candidateGeometry);
 }

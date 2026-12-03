@@ -144,6 +144,7 @@ private:
   void declareHoleToLostRecovery(rclcpp::Node & node);
   void declareRunawayToPreprocess(rclcpp::Node & node);
   void declareImuGapToWheel(rclcpp::Node & node);
+  void declareCalibrationLedger(rclcpp::Node & node);
 
   FrontendParams values_;
 #ifdef FASTLIO_TEST_HOOKS

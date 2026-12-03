@@ -15,8 +15,12 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ImuSample.msg"
   "msg/TwistSample.msg"
   "msg/TwistCovarianceSample.msg"
+  "msg/FrontendExportStatus.msg"
   "srv/BindLidarCustody.srv"
   "srv/LidarCustodyStatus.srv"
+  "srv/PinFrontendBase.srv"
+  "srv/ReleaseFrontendBase.srv"
+  "srv/QueryFrontendRelative.srv"
   DEPENDENCIES geometry_msgs sensor_msgs)
 # Header-only ROS helpers shared with LIO-SLAM: LiDAR custody, complete-sequence streams and their
 # QoS classes. sequence_ledger.hpp and stream_contract.hpp are pure standard C++.

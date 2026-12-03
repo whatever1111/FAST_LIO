@@ -26,5 +26,11 @@ struct OutputParameterSpecs
   const DeclaredValueSpec<bool> publish_reference_health{"publish.reference_health", false, true};
   const DeclaredValueSpec<std::string> publish_frontend_clock_domain{"publish.frontend_clock_domain", "", false};
   const DeclaredValueSpec<double> publish_frontend_idle_period_sec{"publish.frontend_idle_period_sec", 0.5, false};
+  // The profile's calibration ledger, which the launch passes; no configuration file sets it.
+  const DeclaredValueSpec<bool> fe_calibration_ledger_present{"fe_calibration_ledger.present", false, true};
+  const DeclaredValueSpec<std::string> fe_calibration_ledger_ref_tag{"fe_calibration_ledger.ref_tag", "", true};
+  const DeclaredValueSpec<double> fe_calibration_ledger_trans_m{"fe_calibration_ledger.trans_m", 0.0, true};
+  const DeclaredValueSpec<double> fe_calibration_ledger_rot_deg{"fe_calibration_ledger.rot_deg", 0.0, true};
+  const DeclaredValueSpec<double> fe_calibration_ledger_tau_s{"fe_calibration_ledger.tau_s", 0.0, true};
 };
 }  // namespace fast_lio

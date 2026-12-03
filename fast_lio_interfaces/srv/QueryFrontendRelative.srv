@@ -1,0 +1,55 @@
+# Relative pose evidence between a pinned base and another endpoint (/_lio_fe_export/query_relative).
+uint8 QUERY_BETWEEN_PINS=0
+uint8 QUERY_TO_STAMP=1
+uint8 QUERY_TO_CURRENT=2
+uint8 query_kind
+uint64 base_handle_a
+uint64 base_handle_b
+int64 target_stamp_ns
+string<=48 clock_domain
+# The producer that granted the handles; 0 for whichever answers. Another producer answers REASON_EPOCH_MISMATCH.
+uint64 producer_boot_id
+---
+uint8 AVAIL_AVAILABLE=0
+uint8 AVAIL_NOT_AVAILABLE=1
+uint8 availability
+uint8 REASON_NONE=0
+uint8 REASON_NOT_INITIALIZED=1
+uint8 REASON_FRONTEND_LOST=2
+uint8 REASON_EPOCH_MISMATCH=3
+uint8 REASON_UNKNOWN_BASE_HANDLE=4
+uint8 REASON_EVICTED_FROM_WINDOW=5
+uint8 REASON_CLOCK_DOMAIN_MISMATCH=6
+uint8 REASON_INVALID_QUERY=7
+uint8 REASON_RESOURCE_OVERFLOW=8
+uint8 REASON_SELF_CHECK_FAILED=9
+uint8 REASON_PRIOR_MAP_SOURCE_UNKNOWN=10
+uint8 REASON_THETA_CAPACITY_EXCEEDED=11
+uint8 REASON_DEADLINE_EXCEEDED=12
+uint8 unavailable_reason
+# As FrontendExportStatus.health; 3 when the producer made no statement.
+uint8 health
+uint8 BOUND_NONE=0
+uint8 BOUND_EXACT_SPATIAL_KEYFRAME=2
+uint8 bound_method
+uint64 export_epoch
+int64 stamp_a_ns
+int64 stamp_b_ns
+float64[9] r_odom_a_row_major
+float64[9] r_ba_bb_row_major
+float64[3] p_ba_bb_m
+uint8 stochastic_relationship
+float64[36] sigma_stoch_row_major
+uint8 theta_cols
+# 6 * theta_cols values (theta_cols <= 32)
+float64[<=192] j_theta_row_major
+uint8[<=8] group_id
+uint8[<=8] group_col_offset
+uint8[<=8] group_dim
+uint8[<=8] group_relationship
+bool[<=8] group_cross_independent
+string<=64[<=8] group_calibration_ref
+uint8[<=8] group_bound_kind
+# By column, the larger magnitude of a finite bound's two ends.
+float64[<=32] theta_half_widths
+uint64 producer_boot_id

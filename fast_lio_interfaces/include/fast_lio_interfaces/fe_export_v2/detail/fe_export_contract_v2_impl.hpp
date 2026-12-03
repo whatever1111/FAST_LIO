@@ -433,6 +433,79 @@ inline Hash256 makeAdpCalibrationRef(const std::string & adpLedgerId,
   return hasher.finalize();
 }
 
+inline bool parseHash256Hex(const std::string & hex, Hash256 & out) noexcept
+{
+  constexpr int kHexBase = 16;
+  constexpr int kTen = 10;
+  const auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    return c >= 'a' && c <= 'f' ? c - 'a' + kTen : -1;
+  };
+  Hash256 parsed{};
+  if (hex.size() != 2 * parsed.size()) {
+    return false;
+  }
+  for (std::size_t index = 0; index < parsed.size(); ++index) {
+    const int high = nibble(hex[2 * index]);
+    const int low = nibble(hex[2 * index + 1]);
+    if (high < 0 || low < 0) {
+      return false;
+    }
+    parsed[index] = static_cast<std::uint8_t>(high * kHexBase + low);
+  }
+  out = parsed;
+  return true;
+}
+
+inline const char * ledgerItemsOf(ThetaGroupKind kind) noexcept
+{
+  switch (kind) {
+    case ThetaGroupKind::kPrimaryLidarImuExtrinsic:
+      return "ADP-014+ADP-002";
+    case ThetaGroupKind::kSecondaryHeadExtrinsic:
+      return "ADP-047+ADP-048";
+    case ThetaGroupKind::kHeadTimeOffset:
+      return "ADP-001+ADP-015";
+    case ThetaGroupKind::kTiltStaticAccelBias:
+    case ThetaGroupKind::kUnspecified:
+      break;
+  }
+  return nullptr;
+}
+
+inline Hash256 makeLedgerCalibrationRef(ThetaGroupKind kind, const Hash256 & ledgerDigest) noexcept
+{
+  const char * const items = ledgerItemsOf(kind);
+  if (items == nullptr) {
+    return Hash256{};
+  }
+  return makeAdpCalibrationRef(std::string(items) + "@lidar_estimate_params.yaml", "", "", nullptr, 0, ledgerDigest);
+}
+
+inline std::vector<ThetaColumnGroup>
+makeFixedExtrinsicThetaLayout(const Hash256 & ledgerDigest, bool secondHead, SourceRelationship relationship)
+{
+  std::vector<ThetaColumnGroup> layout;
+  const auto add = [&](ThetaGroupKind kind, std::uint8_t headIndex) {
+    ThetaColumnGroup group;
+    group.kind = kind;
+    group.headIndex = headIndex;
+    group.colOffset = static_cast<std::uint16_t>(layout.size() * kPoseTangentDim);
+    group.colDim = kPoseTangentDim;
+    group.calibrationRef = makeLedgerCalibrationRef(kind, ledgerDigest);
+    group.relationship = relationship;
+    layout.push_back(group);
+  };
+  add(ThetaGroupKind::kPrimaryLidarImuExtrinsic, 0);
+  if (secondHead) {
+    constexpr std::uint8_t kSecondHeadIndex = 2;
+    add(ThetaGroupKind::kSecondaryHeadExtrinsic, kSecondHeadIndex);
+  }
+  return layout;
+}
+
 inline SynthesizedRelativeCovariance
 synthesizeRelativeCovariance(const RelativeEvidenceV2 & ev,
                              const Eigen::Ref<const Eigen::MatrixXd> & sigmaThetaPrior) noexcept

@@ -1,0 +1,820 @@
+// A base pinned after the fact, at a stamp the live state has already left, must end with the blocks it
+// would hold had it been pinned on time. Two companions take the same scans; one pins on time, the other
+// afterwards, and every relative they then export is compared element by element.
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
+#include <gtest/gtest.h>
+#include <map>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace
+{
+
+using namespace lio_slam_core::fe_export_v2;
+
+constexpr std::int64_t kStartNs = 1000000000LL;
+constexpr std::int64_t kSubstepNs = 5000000LL;
+constexpr int kSubstepsPerScan = 20;
+constexpr std::int64_t kScanNs = kSubstepNs * kSubstepsPerScan;
+constexpr double kNsToSec = 1e-9;
+constexpr double kExactTolerance = 1e-13;
+constexpr std::uint64_t kSeed = 20261203ULL;
+// Each stream of the scenario draws from its own generator, seeded by the scan index.
+constexpr std::uint64_t kImuSeedStride = 7919U;
+constexpr std::uint64_t kScanSeedStride = 104729U;
+constexpr std::uint64_t kSensitivitySeedStride = 31U;
+constexpr double kInitialCorrelationScale = 1e-3;
+constexpr double kSpeedMps = 10.0;
+constexpr double kYawRateRadps = 0.2;
+constexpr double kAnchorSpacingM = 1.5;
+constexpr double kInitialVariance = 1e-3;
+constexpr double kTransitionScale = 5e-4;
+constexpr double kProcessNoiseScale = 3e-4;
+constexpr double kSensitivityScale = 1e-3;
+constexpr double kUpdateContraction = 0.9;
+constexpr double kUpdateScale = 0.02;
+constexpr double kGainScale = 0.05;
+constexpr double kHoldVelocitySigma = 0.01;
+constexpr int kTiltClosePeriod = 5;
+constexpr int kMaxHitsPerScan = 3;
+
+// The scans at which the scenario pins, releases, retires and holds.
+constexpr int kEarlyPinScan = 2;
+constexpr int kReleasedPinScan = 3;
+constexpr int kPinScan = 6;
+constexpr int kSecondPinScan = kPinScan + 3;
+constexpr int kReleaseScan = kPinScan + 2;
+constexpr int kInternalAnchorScan = kPinScan + 4;
+constexpr int kStaticHoldScan = kPinScan + 6;
+constexpr int kRetireScan = kPinScan + 8;
+constexpr int kLatePinScan = kPinScan + 20;
+constexpr int kFinalScan = kLatePinScan + 4;
+// Offsets of the reconstructed bases inside the scan after kPinScan: inside a sub-step and on a boundary.
+constexpr std::int64_t kInsideSubstepOffsetNs = 37500000LL;
+constexpr std::int64_t kOnBoundaryOffsetNs = 60000000LL;
+
+Eigen::MatrixXd randomMatrix(std::mt19937_64 & rng, int rows, int cols, double scale)
+{
+  std::normal_distribution<double> dist(0.0, scale);
+  Eigen::MatrixXd m(rows, cols);
+  for (int c = 0; c < cols; ++c) {
+    for (int r = 0; r < rows; ++r) {
+      m(r, c) = dist(rng);
+    }
+  }
+  return m;
+}
+
+Eigen::MatrixXd randomPsd(std::mt19937_64 & rng, int dim, double scale)
+{
+  const Eigen::MatrixXd root = randomMatrix(rng, dim, dim, scale);
+  return root * root.transpose();
+}
+
+Id128 makeId(std::uint8_t tag, std::uint64_t seq)
+{
+  Id128 id{};
+  id[0] = tag;
+  for (std::size_t i = 0; i < sizeof(seq); ++i) {
+    id[sizeof(seq) + i] = static_cast<std::uint8_t>((seq >> (i * 8U)) & 0xffU);
+  }
+  return id;
+}
+
+std::vector<ThetaColumnGroup> thetaLayout(std::uint16_t cols)
+{
+  constexpr std::uint16_t kExtrinsicCols = 6;
+  std::vector<ThetaColumnGroup> groups;
+  std::uint16_t offset = 0;
+  std::uint8_t head = 0;
+  while (offset < cols) {
+    ThetaColumnGroup g;
+    g.kind = head == 0 ? ThetaGroupKind::kPrimaryLidarImuExtrinsic : ThetaGroupKind::kSecondaryHeadExtrinsic;
+    g.headIndex = head;
+    g.colOffset = offset;
+    g.colDim = std::min<std::uint16_t>(kExtrinsicCols, static_cast<std::uint16_t>(cols - offset));
+    g.calibrationRef.fill(static_cast<std::uint8_t>(head + 1));
+    g.relationship = SourceRelationship::kKnown;
+    g.bound.kind = BoundKind::kUnknown;
+    groups.push_back(g);
+    offset = static_cast<std::uint16_t>(offset + g.colDim);
+    head = 2;
+  }
+  return groups;
+}
+
+ClockStamp stampAt(std::int64_t ns)
+{
+  return ClockStamp{"steady", 1, ns};
+}
+
+/// The pose of the scenario's trajectory: a constant speed and a constant yaw rate.
+EndpointSummary endpointAt(std::int64_t ns)
+{
+  const double t = static_cast<double>(ns - kStartNs) * kNsToSec;
+  EndpointSummary ep;
+  ep.stamp = stampAt(ns);
+  ep.pOdomBase = Eigen::Vector3d(kSpeedMps * t, 0.0, 0.0);
+  ep.qOdomBase = Eigen::Quaterniond(Eigen::AngleAxisd(kYawRateRadps * t, Eigen::Vector3d::UnitZ()));
+  ep.timeJacobianOdom << kSpeedMps, 0.0, 0.0, 0.0, 0.0, kYawRateRadps;
+  ep.construction = EndpointConstruction::kCommittedFeScan;
+  return ep;
+}
+
+/// Makes a scan's IMU known to the ring before the scan, as a consumer that pins ahead of it needs.
+void recordAhead(FixedMapSkfCompanion & companion, const ScanImuCompound & scan)
+{
+  CausalImuSegment seg;
+  seg.tStartNs = scan.tStartNs;
+  for (const ImuSubstepRecord & sub : scan.substeps) {
+    seg.tEndNs = seg.tStartNs + sub.dtNs;
+    seg.fStep = sub.phiStep;
+    seg.qStep = sub.qStep;
+    seg.bThetaStep = sub.bThetaStep;
+    seg.pEndOdom = sub.pEndOdom;
+    seg.qEndOdom = sub.qEndOdom;
+    seg.timeJacobianEndOdom = sub.timeJacobianEndOdom;
+    ASSERT_TRUE(companion.recordCausalImuSegment(seg));
+    seg.tStartNs = seg.tEndNs;
+  }
+}
+
+/// One companion fed a scenario that depends only on the scan index, so two of them take the same scans
+/// whatever is pinned in between.
+class Drive
+{
+public:
+  explicit Drive(MapInsertionPoseMode mode, bool liveSourcesWitnessed = true)
+      : dX_(mode == MapInsertionPoseMode::kImuTiltLevelled ? kLiveDimStage1Levelled : kLiveDimStage2MainPose)
+  {
+    constexpr std::uint16_t kThetaCols = 12;
+    CompanionConfig cfg;
+    cfg.mapInsertionMode = mode;
+    cfg.keyframeConfig.deltaPosThreshM = kAnchorSpacingM;
+    cfg.thetaCols = kThetaCols;
+    cfg.thetaLayout = thetaLayout(kThetaCols);
+    cfg.liveSourcesWitnessed = liveSourcesWitnessed;
+    dTheta_ = kThetaCols;
+    fBase_ = Eigen::MatrixXd::Zero(kPoseTangentDim, dX_);
+    fBase_.leftCols<kPoseTangentDim>().setIdentity();
+    std::mt19937_64 rng(kSeed);
+    const Eigen::MatrixXd initP =
+      kInitialVariance * Eigen::MatrixXd::Identity(dX_, dX_) + randomPsd(rng, dX_, kInitialCorrelationScale);
+    const Eigen::MatrixXd initJ = randomMatrix(rng, dX_, dTheta_, kSensitivityScale);
+    initialized_ = companion.initialize(cfg, initP, initJ, endpoint(kStartNs), fBase_, lBase(0));
+  }
+
+  static std::int64_t scanStampNs(int scan) { return kStartNs + static_cast<std::int64_t>(scan) * kScanNs; }
+  static ClockStamp stamp(std::int64_t ns) { return stampAt(ns); }
+
+  /// The prediction steps of the scan that ends at scanStampNs(scan).
+  ScanImuCompound compound(int scan) const
+  {
+    std::mt19937_64 rng(kSeed + static_cast<std::uint64_t>(scan) * kImuSeedStride);
+    ScanImuCompound out;
+    out.tStartNs = scanStampNs(scan - 1);
+    out.substeps.resize(kSubstepsPerScan);
+    std::int64_t endNs = out.tStartNs;
+    for (ImuSubstepRecord & sub : out.substeps) {
+      endNs += kSubstepNs;
+      sub.dtNs = kSubstepNs;
+      sub.phiStep = Eigen::MatrixXd::Identity(dX_, dX_) + randomMatrix(rng, dX_, dX_, kTransitionScale);
+      sub.qStep = randomPsd(rng, dX_, kProcessNoiseScale);
+      sub.bThetaStep = randomMatrix(rng, dX_, dTheta_, kSensitivityScale);
+      const EndpointSummary end = endpoint(endNs);
+      sub.pEndOdom = end.pOdomBase;
+      sub.qEndOdom = end.qOdomBase;
+      sub.timeJacobianEndOdom = end.timeJacobianOdom;
+    }
+    return out;
+  }
+
+  /// Makes the IMU of the next scan known to the ring, as a consumer that pins ahead of the scan needs.
+  void prerecordNextScan() { recordAhead(companion, compound(scan_ + 1)); }
+
+  /// One scan: prediction, the tilt window, the lidar update on earlier anchors, the commit and the map write.
+  void advance()
+  {
+    ++scan_;
+    std::mt19937_64 rng(kSeed + static_cast<std::uint64_t>(scan_) * kScanSeedStride);
+    ASSERT_TRUE(companion.predictImu(compound(scan_)));
+    if (dX_ == kLiveDimStage1Levelled && scan_ % kTiltClosePeriod == 0) {
+      TiltWindowCloseWitness tilt;
+      tilt.closed = true;
+      tilt.psiClose = Eigen::MatrixXd::Identity(dX_, dX_) + randomMatrix(rng, dX_, dX_, kTransitionScale);
+      tilt.qEdge = randomPsd(rng, dX_, kProcessNoiseScale);
+      tilt.bThetaClose = randomMatrix(rng, dX_, dTheta_, kSensitivityScale);
+      ASSERT_TRUE(companion.onTiltWindowClose(tilt));
+    }
+    if (scan_ == kStaticHoldScan) {
+      ASSERT_TRUE(companion.applyStaticHold(internalAnchor_, kHoldVelocitySigma));
+    }
+    applyLidarUpdate(rng);
+    ASSERT_TRUE(companion.onScanCommitted(endpoint(scanStampNs(scan_)), fBase_, lBase(scan_)));
+    writeMap();
+    if (scan_ == kInternalAnchorScan) {
+      const Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic> noTheta =
+        Eigen::MatrixXd::Zero(kPoseTangentDim, dTheta_);
+      const SlotAllocResult alloc = companion.allocateInternalAnchor(fBase_, noTheta);
+      ASSERT_EQ(alloc.status, SlotAllocStatus::kOk);
+      internalAnchor_ = static_cast<std::uint16_t>(alloc.slot);
+    }
+    if (scan_ == kRetireScan) {
+      retiredAnchorSlot_ = anchors_.front();
+      ASSERT_EQ(companion.onWritePosesRetired(firstAnchorWrites_), 1U);
+      anchors_.erase(anchors_.begin());
+    }
+  }
+
+  void advanceTo(int scan)
+  {
+    while (scan_ < scan && !::testing::Test::HasFatalFailure()) {
+      advance();
+    }
+  }
+
+  std::uint64_t pin(const std::string & name, std::int64_t stampNs, ConsumerRole role = ConsumerRole::kGraphBackend)
+  {
+    const PinOutcome out = companion.pinBase(consumer, role, stamp(stampNs), makeId(2, nextObservation_++));
+    EXPECT_EQ(out.error, PinError::kNone) << name;
+    handles[name] = out.receipt.pinHandleId;
+    stamps[name] = stampNs;
+    slots[name] = out.receipt.storageSlot;
+    return out.receipt.pinHandleId;
+  }
+
+  int scan() const { return scan_; }
+  bool initialized() const { return initialized_; }
+  std::size_t anchorsCreated() const { return anchorsCreated_; }
+  /// The storage slot of the anchor retired at kRetireScan.
+  std::uint16_t retiredAnchorSlot() const { return retiredAnchorSlot_; }
+
+  FixedMapSkfCompanion companion;
+  ConsumerId consumer = makeId(1, 1);
+  std::map<std::string, std::uint64_t> handles;
+  std::map<std::string, std::int64_t> stamps;
+  std::map<std::string, std::uint16_t> slots;
+
+private:
+  static EndpointSummary endpoint(std::int64_t ns) { return endpointAt(ns); }
+
+  Eigen::MatrixXd lBase(int scan) const
+  {
+    std::mt19937_64 rng(kSeed + static_cast<std::uint64_t>(scan) * kSensitivitySeedStride);
+    return randomMatrix(rng, kPoseTangentDim, dTheta_, kSensitivityScale);
+  }
+
+  // Hits the oldest anchors still alive: the same anchors in both companions, whatever slots they hold.
+  void applyLidarUpdate(std::mt19937_64 & rng)
+  {
+    LidarUpdateWitness update;
+    update.aTop18 = kUpdateContraction * SkfPackedUpperStorage::Matrix18d::Identity() +
+                    randomMatrix(rng, kLiveUpdateDim, kLiveUpdateDim, kUpdateScale);
+    const auto hits = std::min<std::size_t>(anchors_.size(), kMaxHitsPerScan);
+    update.hitSlots.assign(anchors_.begin(), anchors_.begin() + static_cast<std::ptrdiff_t>(hits));
+    update.wTop18 = randomMatrix(rng, kLiveUpdateDim, static_cast<int>(hits) * kPoseTangentDim, kGainScale);
+    update.cThetaTop18 = randomMatrix(rng, kLiveUpdateDim, dTheta_, kSensitivityScale);
+    update.qKTop18 = randomPsd(rng, kLiveUpdateDim, kProcessNoiseScale);
+    ASSERT_TRUE(companion.onLidarClusterUpdate(update));
+  }
+
+  void writeMap()
+  {
+    const EndpointSummary ep = endpoint(scanStampNs(scan_));
+    MapWriteWitness write;
+    write.writeKey = WritePoseKey{static_cast<std::uint64_t>(scan_), 1, 0};
+    write.scanTimeSec = static_cast<double>(scanStampNs(scan_)) * kNsToSec;
+    write.positionOdom = ep.pOdomBase;
+    write.rotationOdom = ep.qOdomBase;
+    write.fWriteClone = fBase_;
+    write.lWriteTheta = lBase(scan_);
+    const MapWriteResult result = companion.onMapWriteCommitted(write);
+    ASSERT_NE(result.decision.action, AnchorAction::kCapacityExceeded);
+    const auto slot = static_cast<std::uint16_t>(result.decision.anchorSlot);
+    if (result.decision.action == AnchorAction::kCreateNewAnchor) {
+      anchors_.push_back(slot);
+      ++anchorsCreated_;
+    }
+    if (anchorsCreated_ == 1) {
+      firstAnchorWrites_.push_back(write.writeKey);
+    }
+  }
+
+  int dX_;
+  int dTheta_ = 0;
+  bool initialized_ = false;
+  int scan_ = 0;
+  std::uint64_t nextObservation_ = 1;
+  Eigen::MatrixXd fBase_;
+  std::vector<std::uint16_t> anchors_;
+  std::vector<WritePoseKey> firstAnchorWrites_;
+  std::size_t anchorsCreated_ = 0;
+  std::uint16_t internalAnchor_ = 0;
+  std::uint16_t retiredAnchorSlot_ = 0;
+};
+
+void expectSameEvidence(const RelativeEvidenceV2 & onTime, const RelativeEvidenceV2 & late, const std::string & what)
+{
+  ASSERT_EQ(onTime.availability, Availability::kAvailable) << what;
+  ASSERT_EQ(late.availability, Availability::kAvailable)
+    << what << " reason " << static_cast<int>(late.unavailableReason);
+  EXPECT_LT((onTime.sigmaStoch - late.sigmaStoch).cwiseAbs().maxCoeff(), kExactTolerance) << what;
+  ASSERT_EQ(onTime.jTheta.cols(), late.jTheta.cols()) << what;
+  EXPECT_LT((onTime.jTheta - late.jTheta).cwiseAbs().maxCoeff(), kExactTolerance) << what;
+  EXPECT_LT((onTime.dRelBa - late.dRelBa).cwiseAbs().maxCoeff(), kExactTolerance) << what;
+  EXPECT_LT(onTime.qRelBaBb.angularDistance(late.qRelBaBb), kExactTolerance) << what;
+  EXPECT_EQ(onTime.stochasticRelationship, late.stochasticRelationship) << what;
+  EXPECT_GT(onTime.sigmaStoch.cwiseAbs().maxCoeff(), 0.0) << what;
+}
+
+/// Every relative both companions can export: each ordered pair of bases, and each base to stamps in the
+/// scan it was pinned in, in later scans and at the live state.
+void expectSameExports(const Drive & onTime, const Drive & late, const std::vector<std::int64_t> & targets)
+{
+  for (const auto & [nameA, stampA] : onTime.stamps) {
+    for (const auto & [nameB, stampB] : onTime.stamps) {
+      if (stampA > stampB || nameA == nameB) {
+        continue;
+      }
+      expectSameEvidence(onTime.companion.queryRelativeBetweenPins(onTime.handles.at(nameA), onTime.handles.at(nameB)),
+                         late.companion.queryRelativeBetweenPins(late.handles.at(nameA), late.handles.at(nameB)),
+                         nameA + " -> " + nameB);
+    }
+    for (const std::int64_t target : targets) {
+      if (target <= stampA) {
+        continue;
+      }
+      expectSameEvidence(onTime.companion.queryRelativeToStamp(onTime.handles.at(nameA), Drive::stamp(target)),
+                         late.companion.queryRelativeToStamp(late.handles.at(nameA), Drive::stamp(target)),
+                         nameA + " -> stamp " + std::to_string(target));
+    }
+  }
+}
+
+class PastPinTest : public ::testing::TestWithParam<MapInsertionPoseMode>
+{};
+
+TEST_P(PastPinTest, BasePinnedAfterwardsEqualsBasePinnedOnTime)
+{
+  Drive onTime(GetParam());
+  Drive late(GetParam());
+  ASSERT_TRUE(onTime.initialized());
+  ASSERT_TRUE(late.initialized());
+  const std::int64_t pinScanNs = Drive::scanStampNs(kPinScan);
+
+  for (Drive * drive : {&onTime, &late}) {
+    drive->advanceTo(kEarlyPinScan);
+    drive->pin("early", Drive::scanStampNs(kEarlyPinScan), ConsumerRole::kYawTracker);
+    drive->advanceTo(kReleasedPinScan);
+    drive->pin("released", Drive::scanStampNs(kReleasedPinScan));
+    drive->advanceTo(kPinScan);
+  }
+  ASSERT_FALSE(HasFatalFailure());
+
+  // On time: at the scan itself, and ahead of the next scan over its recorded IMU.
+  onTime.pin("at scan", pinScanNs);
+  onTime.prerecordNextScan();
+  onTime.pin("inside sub-step", pinScanNs + kInsideSubstepOffsetNs, ConsumerRole::kYawTracker);
+  onTime.pin("on boundary", pinScanNs + kOnBoundaryOffsetNs);
+
+  for (Drive * drive : {&onTime, &late}) {
+    drive->advanceTo(kReleaseScan);
+    // Frees a storage slot that later bases and anchors take.
+    ASSERT_EQ(drive->companion.releaseBase(drive->consumer, drive->handles.at("released")), ReleaseStatus::kOk);
+    drive->handles.erase("released");
+    drive->stamps.erase("released");
+    drive->advanceTo(kSecondPinScan);
+  }
+  onTime.pin("later scan", Drive::scanStampNs(kSecondPinScan));
+  onTime.advanceTo(kLatePinScan);
+  late.advanceTo(kLatePinScan);
+  ASSERT_FALSE(HasFatalFailure());
+
+  // Afterwards, twenty scans on and in another order.
+  late.pin("later scan", Drive::scanStampNs(kSecondPinScan));
+  late.pin("on boundary", pinScanNs + kOnBoundaryOffsetNs);
+  late.pin("at scan", pinScanNs);
+  late.pin("inside sub-step", pinScanNs + kInsideSubstepOffsetNs, ConsumerRole::kYawTracker);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_GE(onTime.anchorsCreated(), 8U);
+
+  const std::vector<std::int64_t> targets = {
+    pinScanNs + kOnBoundaryOffsetNs + kSubstepNs,  // the scan the reconstructed bases lie in
+    Drive::scanStampNs(kPinScan + 1),
+    Drive::scanStampNs(kPinScan + 1) + kInsideSubstepOffsetNs,
+    Drive::scanStampNs(kStaticHoldScan) + kOnBoundaryOffsetNs,
+    Drive::scanStampNs(kLatePinScan - 1) + kInsideSubstepOffsetNs,
+    Drive::scanStampNs(kLatePinScan),
+  };
+  expectSameExports(onTime, late, targets);
+
+  // What comes later sees the same bases too: more scans, a base at the live state, a base in the past.
+  for (Drive * drive : {&onTime, &late}) {
+    drive->advanceTo(kFinalScan);
+    drive->pin("final", Drive::scanStampNs(kFinalScan));
+    drive->pin("past of final", Drive::scanStampNs(kFinalScan - 2) + kInsideSubstepOffsetNs);
+  }
+  ASSERT_FALSE(HasFatalFailure());
+  std::vector<std::int64_t> laterTargets = targets;
+  laterTargets.push_back(Drive::scanStampNs(kFinalScan - 1) + kOnBoundaryOffsetNs);
+  laterTargets.push_back(Drive::scanStampNs(kFinalScan));
+  expectSameExports(onTime, late, laterTargets);
+
+  RecordProperty("replay_heap_bytes", static_cast<int>(late.companion.replayHeapBytes()));
+  RecordProperty("active_slots", static_cast<int>(late.companion.storage().activeSlotCount()));
+}
+
+INSTANTIATE_TEST_SUITE_P(BothMapInsertionModes,
+                         PastPinTest,
+                         ::testing::Values(MapInsertionPoseMode::kMainFilterPose,
+                                           MapInsertionPoseMode::kImuTiltLevelled));
+
+// A base pinned afterwards takes the storage slot a retired anchor has left. Where that base's stamp lies
+// the slot was still the anchor's, and the lidar updates up to its retirement hit it. A base pinned after
+// that one at an earlier stamp is repeated through those updates and through the static hold between them,
+// and must find the anchor in its slot.
+TEST(PastPinSlotTest, ABaseInARetiredAnchorsSlotLeavesTheAnchorsPastInPlace)
+{
+  constexpr int kLaterScans = 4;
+  Drive onTime(MapInsertionPoseMode::kMainFilterPose);
+  Drive late(MapInsertionPoseMode::kMainFilterPose);
+  ASSERT_TRUE(onTime.initialized());
+  ASSERT_TRUE(late.initialized());
+  const std::int64_t earlierNs = Drive::scanStampNs(kPinScan) + kInsideSubstepOffsetNs;
+  const std::int64_t laterNs = Drive::scanStampNs(kSecondPinScan);
+
+  onTime.advanceTo(kPinScan);
+  onTime.prerecordNextScan();
+  onTime.pin("earlier", earlierNs);
+  onTime.advanceTo(kSecondPinScan);
+  onTime.pin("later", laterNs);
+  onTime.advanceTo(kRetireScan);
+  late.advanceTo(kRetireScan);
+  ASSERT_FALSE(HasFailure());
+
+  // The anchor has just been retired and nothing has taken its slot yet: the next base does.
+  late.pin("later", laterNs);
+  ASSERT_EQ(late.slots.at("later"), late.retiredAnchorSlot());
+  late.pin("earlier", earlierNs);
+  ASSERT_FALSE(HasFailure());
+
+  const std::vector<std::int64_t> targets = {
+    Drive::scanStampNs(kSecondPinScan) + kInsideSubstepOffsetNs,
+    Drive::scanStampNs(kStaticHoldScan) + kOnBoundaryOffsetNs,
+    Drive::scanStampNs(kRetireScan),
+  };
+  expectSameExports(onTime, late, targets);
+  for (Drive * drive : {&onTime, &late}) {
+    drive->advanceTo(kRetireScan + kLaterScans);
+  }
+  ASSERT_FALSE(HasFatalFailure());
+  expectSameExports(onTime, late, {Drive::scanStampNs(kRetireScan + kLaterScans)});
+}
+
+// A scan of two prediction steps whose attitude blocks turn about different axes: the transitions do not
+// commute, and half of one applied twice is not the whole of it.
+constexpr int kTurningSteps = 2;
+constexpr double kTurnRad = 0.4;
+constexpr double kInsideStepFraction = 0.5;
+constexpr std::int64_t kInsideStepNs = kStartNs + kSubstepNs + kSubstepNs / 2;  // 7.5 ms on, inside the second step
+constexpr std::int64_t kStepsEndNs = kStartNs + kTurningSteps * kSubstepNs;     // 10 ms on, the scan's end
+constexpr int kStateDim = kLiveDimStage2MainPose;
+
+class SharedNoiseCase
+{
+public:
+  SharedNoiseCase()
+  {
+    CompanionConfig cfg;
+    cfg.mapInsertionMode = MapInsertionPoseMode::kMainFilterPose;
+    std::mt19937_64 rng(kSeed);
+    const Eigen::MatrixXd identity = Eigen::MatrixXd::Identity(kStateDim, kStateDim);
+    initP_ = kInitialVariance * identity + randomPsd(rng, kStateDim, kInitialCorrelationScale);
+    const std::array<Eigen::Vector3d, kTurningSteps> axes = {Eigen::Vector3d::UnitX(), Eigen::Vector3d::UnitY()};
+    for (std::size_t i = 0; i < axes.size(); ++i) {
+      transition_[i] = identity + randomMatrix(rng, kStateDim, kStateDim, kTransitionScale);
+      transition_[i].block<kRotationDim, kRotationDim>(kPositionDim, kPositionDim) =
+        Eigen::AngleAxisd(kTurnRad, axes[i]).toRotationMatrix();
+      noise_[i] = randomPsd(rng, kStateDim, kProcessNoiseScale);
+    }
+    fBase_ = Eigen::MatrixXd::Zero(kPoseTangentDim, kStateDim);
+    fBase_.leftCols<kPoseTangentDim>().setIdentity();
+    initialized_ =
+      companion.initialize(cfg, initP_, Eigen::MatrixXd::Zero(kStateDim, 0), endpointAt(kStartNs), fBase_, noTheta());
+  }
+
+  static Eigen::MatrixXd noTheta() { return Eigen::MatrixXd::Zero(kPoseTangentDim, 0); }
+  bool initialized() const { return initialized_; }
+  const Eigen::MatrixXd & fBase() const { return fBase_; }
+
+  ScanImuCompound scan() const
+  {
+    ScanImuCompound out;
+    out.tStartNs = kStartNs;
+    out.substeps.resize(kTurningSteps);
+    for (std::size_t i = 0; i < out.substeps.size(); ++i) {
+      const EndpointSummary end = endpointAt(kStartNs + static_cast<std::int64_t>(i + 1) * kSubstepNs);
+      ImuSubstepRecord & sub = out.substeps[i];
+      sub.dtNs = kSubstepNs;
+      sub.phiStep = transition_[i];
+      sub.qStep = noise_[i];
+      sub.bThetaStep.setZero(kStateDim, 0);
+      sub.pEndOdom = end.pOdomBase;
+      sub.qEndOdom = end.qOdomBase;
+      sub.timeJacobianEndOdom = end.timeJacobianOdom;
+    }
+    return out;
+  }
+
+  /// The covariance of the relative pose from the state inside the second step to the state at its end,
+  /// with the model written out. Its sources are independent: the initial state, the first step's noise,
+  /// and the second step's noise before and after the inside stamp. The state inside the step branches
+  /// off the step's start with that part of its transition and of its noise; the state at the step's end
+  /// takes the whole transition and both parts of the noise.
+  Matrix6d reference() const
+  {
+    constexpr int kSources = 4;
+    const Eigen::MatrixXd identity = Eigen::MatrixXd::Identity(kStateDim, kStateDim);
+    const Eigen::MatrixXd part = identity + kInsideStepFraction * (transition_[1] - identity);
+    Eigen::MatrixXd toInside(kStateDim, kSources * kStateDim);
+    Eigen::MatrixXd toEnd(kStateDim, kSources * kStateDim);
+    toInside << part * transition_[0], part, identity, Eigen::MatrixXd::Zero(kStateDim, kStateDim);
+    toEnd << transition_[1] * transition_[0], transition_[1], identity, identity;
+    Eigen::MatrixXd sources = Eigen::MatrixXd::Zero(kSources * kStateDim, kSources * kStateDim);
+    sources.block(0, 0, kStateDim, kStateDim) = initP_;
+    sources.block(kStateDim, kStateDim, kStateDim, kStateDim) = noise_[0];
+    sources.block(2 * kStateDim, 2 * kStateDim, kStateDim, kStateDim) = kInsideStepFraction * noise_[1];
+    sources.block(3 * kStateDim, 3 * kStateDim, kStateDim, kStateDim) = (1.0 - kInsideStepFraction) * noise_[1];
+    Eigen::MatrixXd bothEnds(2 * kPoseTangentDim, kSources * kStateDim);
+    bothEnds << fBase_ * toInside, fBase_ * toEnd;
+    const EndpointSummary inside = endpointAt(kInsideStepNs);
+    const Matrix6x12d jacobian = makeRelativePoseJacobian(
+      inside.qOdomBase.toRotationMatrix(), inside.pOdomBase, endpointAt(kStepsEndNs).pOdomBase);
+    return jacobian * bothEnds * sources * bothEnds.transpose() * jacobian.transpose();
+  }
+
+  FixedMapSkfCompanion companion;
+
+private:
+  bool initialized_ = false;
+  Eigen::MatrixXd initP_;
+  std::array<Eigen::MatrixXd, kTurningSteps> transition_;
+  std::array<Eigen::MatrixXd, kTurningSteps> noise_;
+  Eigen::MatrixXd fBase_;
+};
+
+void expectReference(const RelativeEvidenceV2 & evidence, const Matrix6d & reference, const std::string & what)
+{
+  ASSERT_EQ(evidence.availability, Availability::kAvailable)
+    << what << " reason " << static_cast<int>(evidence.unavailableReason);
+  EXPECT_LT((evidence.sigmaStoch - reference).cwiseAbs().maxCoeff(), kExactTolerance) << what;
+}
+
+// What a state inside a prediction step shares with the state at the step's end is the same whichever way
+// the two are brought together: by a question to a stamp, as two bases pinned ahead of the scan, or as a
+// base and the live state once the scan has taken the step.
+TEST(SharedNoiseTest, AStateInsideAStepSharesItsNoiseAlikeOnEveryPath)
+{
+  SharedNoiseCase steps;
+  ASSERT_TRUE(steps.initialized());
+  const Matrix6d reference = steps.reference();
+  const ConsumerId consumer = makeId(1, 1);
+  recordAhead(steps.companion, steps.scan());
+  ASSERT_FALSE(HasFatalFailure());
+  const PinOutcome inside =
+    steps.companion.pinBase(consumer, ConsumerRole::kGraphBackend, stampAt(kInsideStepNs), makeId(2, 1));
+  ASSERT_EQ(inside.error, PinError::kNone);
+  const std::uint64_t insideHandle = inside.receipt.pinHandleId;
+
+  expectReference(steps.companion.queryRelativeToStamp(insideHandle, stampAt(kStepsEndNs)), reference, "to a stamp");
+  const PinOutcome end =
+    steps.companion.pinBase(consumer, ConsumerRole::kGraphBackend, stampAt(kStepsEndNs), makeId(2, 2));
+  ASSERT_EQ(end.error, PinError::kNone);
+  const std::uint64_t endHandle = end.receipt.pinHandleId;
+  expectReference(steps.companion.queryRelativeBetweenPins(insideHandle, endHandle), reference, "between two bases");
+
+  ASSERT_TRUE(steps.companion.predictImu(steps.scan()));
+  ASSERT_TRUE(steps.companion.onScanCommitted(endpointAt(kStepsEndNs), steps.fBase(), SharedNoiseCase::noTheta()));
+  expectReference(steps.companion.queryRelativeToCurrent(insideHandle), reference, "to the live state");
+  expectReference(
+    steps.companion.queryRelativeBetweenPins(insideHandle, endHandle), reference, "between two bases after the scan");
+  // The base at the scan's end and the live state are one state.
+  const RelativeEvidenceV2 same = steps.companion.queryRelativeToCurrent(endHandle);
+  ASSERT_EQ(same.availability, Availability::kAvailable);
+  EXPECT_LT(same.sigmaStoch.cwiseAbs().maxCoeff(), kExactTolerance);
+}
+
+// A body that stands still and rolls at a constant rate through one scan, in a filter whose attitude error
+// is the body's.
+constexpr double kRollRad = 0.1;
+constexpr double kHeadingRad = 0.3;
+constexpr double kPitchRad = 0.2;
+constexpr double kWorldYawSigmaRad = 0.1;
+constexpr double kCancelTolerance = 1e-14;
+// Read with a rotation half the roll off, the world yaw would leave about (0.05 rad * 0.1 rad)^2.
+constexpr double kStaleRotationFloor = 1e-6;
+
+Eigen::Vector3d standingPosition()
+{
+  return {1.0, 2.0, 0.5};
+}
+
+Eigen::Quaterniond rolledAttitude(int substeps)
+{
+  const double roll = kRollRad * static_cast<double>(substeps) / kSubstepsPerScan;
+  return Eigen::AngleAxisd(kHeadingRad, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(kPitchRad, Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX());
+}
+
+EndpointSummary rolledEndpoint(int substeps)
+{
+  EndpointSummary ep;
+  ep.stamp = stampAt(kStartNs + static_cast<std::int64_t>(substeps) * kSubstepNs);
+  ep.pOdomBase = standingPosition();
+  ep.qOdomBase = rolledAttitude(substeps);
+  ep.construction = EndpointConstruction::kCommittedFeScan;
+  return ep;
+}
+
+/// The scan's prediction steps: each carries the attitude error into the next body frame and adds nothing.
+ScanImuCompound rollingScan()
+{
+  ScanImuCompound scan;
+  scan.tStartNs = kStartNs;
+  scan.substeps.resize(kSubstepsPerScan);
+  for (int i = 1; i <= kSubstepsPerScan; ++i) {
+    const EndpointSummary end = rolledEndpoint(i);
+    ImuSubstepRecord & sub = scan.substeps[static_cast<std::size_t>(i - 1)];
+    sub.dtNs = kSubstepNs;
+    sub.phiStep = Eigen::MatrixXd::Identity(kStateDim, kStateDim);
+    sub.phiStep.block<kRotationDim, kRotationDim>(kPositionDim, kPositionDim) =
+      (rolledAttitude(i).conjugate() * rolledAttitude(i - 1)).toRotationMatrix();
+    sub.qStep = Eigen::MatrixXd::Zero(kStateDim, kStateDim);
+    sub.bThetaStep.setZero(kStateDim, 0);
+    sub.pEndOdom = end.pOdomBase;
+    sub.qEndOdom = end.qOdomBase;
+    sub.timeJacobianEndOdom = end.timeJacobianOdom;
+  }
+  return scan;
+}
+
+/// The largest covariance element among the relative poses between the scan's start, its middle and its
+/// end, when all the filter is unsure of is one turn of the world about its vertical axis. That turn moves
+/// every pose alike, so nothing of it is left in a relative pose.
+void worldYawLeftInRelatives(bool bodyFrameAttitudeError, double & largest)
+{
+  constexpr int kMidScan = kSubstepsPerScan / 2;
+  CompanionConfig cfg;
+  cfg.mapInsertionMode = MapInsertionPoseMode::kMainFilterPose;
+  cfg.bodyFrameAttitudeError = bodyFrameAttitudeError;
+  Eigen::VectorXd worldYaw = Eigen::VectorXd::Zero(kStateDim);
+  worldYaw.head<kPositionDim>() = Eigen::Vector3d::UnitZ().cross(standingPosition());
+  worldYaw.segment<kRotationDim>(kPositionDim) = rolledAttitude(0).conjugate() * Eigen::Vector3d::UnitZ();
+  const Eigen::MatrixXd initP = kWorldYawSigmaRad * kWorldYawSigmaRad * worldYaw * worldYaw.transpose();
+  Eigen::MatrixXd fBase = Eigen::MatrixXd::Zero(kPoseTangentDim, kStateDim);
+  fBase.block<kPositionDim, kPositionDim>(0, 0).setIdentity();
+  fBase.block<kRotationDim, kRotationDim>(kPositionDim, kPositionDim) = rolledAttitude(0).toRotationMatrix();
+
+  FixedMapSkfCompanion companion;
+  ASSERT_TRUE(companion.initialize(
+    cfg, initP, Eigen::MatrixXd::Zero(kStateDim, 0), rolledEndpoint(0), fBase, SharedNoiseCase::noTheta()));
+  const ConsumerId consumer = makeId(1, 1);
+  const ClockStamp middle = rolledEndpoint(kMidScan).stamp;
+  const ClockStamp end = rolledEndpoint(kSubstepsPerScan).stamp;
+  const PinOutcome atStart =
+    companion.pinBase(consumer, ConsumerRole::kGraphBackend, rolledEndpoint(0).stamp, makeId(2, 1));
+  ASSERT_EQ(atStart.error, PinError::kNone);
+  recordAhead(companion, rollingScan());
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  const PinOutcome atMiddle = companion.pinBase(consumer, ConsumerRole::kGraphBackend, middle, makeId(2, 2));
+  ASSERT_EQ(atMiddle.error, PinError::kNone);
+
+  const std::vector<RelativeEvidenceV2> relatives = {
+    companion.queryRelativeToStamp(atStart.receipt.pinHandleId, middle),
+    companion.queryRelativeToStamp(atStart.receipt.pinHandleId, end),
+    companion.queryRelativeBetweenPins(atStart.receipt.pinHandleId, atMiddle.receipt.pinHandleId),
+    companion.queryRelativeToStamp(atMiddle.receipt.pinHandleId, end),
+  };
+  largest = 0.0;
+  for (const RelativeEvidenceV2 & relative : relatives) {
+    ASSERT_EQ(relative.availability, Availability::kAvailable);
+    largest = std::max(largest, relative.sigmaStoch.cwiseAbs().maxCoeff());
+  }
+}
+
+// The filter's attitude error is in the body frame, and the body's rotation at a state turns it into the
+// odometry frame. A state reconstructed inside a scan takes the rotation reconstructed for it.
+TEST(BodyFrameAttitudeTest, AWorldYawCancelsBetweenTheStatesOfARollingBody)
+{
+  double left = 0.0;
+  worldYawLeftInRelatives(true, left);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_LT(left, kCancelTolerance);
+
+  // With the rotation of the scan before it instead, the same states would seem turned against each other.
+  double stale = 0.0;
+  worldYawLeftInRelatives(false, stale);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_GT(stale, kStaleRotationFloor);
+}
+
+TEST(PastPinHorizonTest, StampOutsideTheRingOrTheEpochIsRefused)
+{
+  Drive drive(MapInsertionPoseMode::kMainFilterPose);
+  ASSERT_TRUE(drive.initialized());
+  const int scans = static_cast<int>(kCheckpointRingCapacity) + 4;
+  drive.advanceTo(scans);
+  ASSERT_FALSE(HasFatalFailure());
+
+  const ObservationId observation = makeId(3, 1);
+  EXPECT_EQ(
+    drive.companion.pinBase(drive.consumer, ConsumerRole::kGraphBackend, Drive::stamp(kStartNs), observation).error,
+    PinError::kTargetBeforeCheckpointHorizon);
+  const std::int64_t floorNs = drive.companion.pinHorizonFloorNs();
+  EXPECT_GT(floorNs, kStartNs);
+  EXPECT_EQ(
+    drive.companion.pinBase(drive.consumer, ConsumerRole::kGraphBackend, Drive::stamp(floorNs), observation).error,
+    PinError::kNone);
+
+  // A recovery epoch drops the history: a stamp of the old epoch can no longer be pinned.
+  EpochTransition lost;
+  lost.kind = EpochTransitionKind::kEnterLost;
+  ASSERT_TRUE(drive.companion.onEpochTransition(lost));
+  EpochTransition recovered;
+  recovered.kind = EpochTransitionKind::kCommitRecoveryEpochOnCurrentMap;
+  ASSERT_TRUE(drive.companion.onEpochTransition(recovered));
+  EXPECT_EQ(
+    drive.companion
+      .pinBase(drive.consumer, ConsumerRole::kGraphBackend, Drive::stamp(Drive::scanStampNs(scans - 1)), makeId(3, 2))
+      .error,
+    PinError::kTargetBeforeCheckpointHorizon);
+  EXPECT_EQ(
+    drive.companion
+      .pinBase(drive.consumer, ConsumerRole::kGraphBackend, Drive::stamp(Drive::scanStampNs(scans)), makeId(3, 3))
+      .error,
+    PinError::kNone);
+}
+
+TEST(CompoundPredictTest, GapBeforeTheCompoundIsRefused)
+{
+  Drive drive(MapInsertionPoseMode::kMainFilterPose);
+  ASSERT_TRUE(drive.initialized());
+  ScanImuCompound gapped = drive.compound(1);
+  gapped.tStartNs += kSubstepNs;
+  const Eigen::MatrixXd before = drive.companion.storage().pLl();
+  EXPECT_FALSE(drive.companion.predictImu(gapped));
+  EXPECT_EQ(drive.companion.storage().pLl(), before);
+  EXPECT_TRUE(drive.companion.predictImu(drive.compound(1)));
+}
+
+TEST(SingleInstanceRoleTest, NewConsumerTakesOverTheOldOnesBases)
+{
+  Drive drive(MapInsertionPoseMode::kMainFilterPose);
+  ASSERT_TRUE(drive.initialized());
+  drive.advanceTo(3);
+  ASSERT_FALSE(HasFatalFailure());
+  const ConsumerId restarted = makeId(1, 2);
+  drive.pin("tracker a", Drive::scanStampNs(1), ConsumerRole::kYawTracker);
+  drive.pin("tracker b", Drive::scanStampNs(2), ConsumerRole::kYawTracker);
+  drive.pin("backend", Drive::scanStampNs(3), ConsumerRole::kGraphBackend);
+  ASSERT_EQ(drive.companion.pinRegistry().activeTrackerPhysicalSlotCount(), 2U);
+
+  EXPECT_EQ(drive.companion.reclaimSingleInstanceRoleSlots(ConsumerRole::kYawTracker, drive.consumer), 0U);
+  EXPECT_EQ(drive.companion.reclaimSingleInstanceRoleSlots(ConsumerRole::kGraphBackend, restarted), 0U);
+  EXPECT_EQ(drive.companion.reclaimSingleInstanceRoleSlots(ConsumerRole::kYawTracker, ConsumerId{}), 0U);
+  EXPECT_EQ(drive.companion.pinRegistry().activeHandleCount(), 3U);
+
+  EXPECT_EQ(drive.companion.reclaimSingleInstanceRoleSlots(ConsumerRole::kYawTracker, restarted), 2U);
+  EXPECT_EQ(drive.companion.pinRegistry().activeTrackerPhysicalSlotCount(), 0U);
+  EXPECT_EQ(drive.companion.pinRegistry().activeHandleCount(), 1U);
+  EXPECT_EQ(drive.companion.releaseBase(drive.consumer, drive.handles.at("tracker a")),
+            ReleaseStatus::kAlreadyReleased);
+  EXPECT_EQ(drive.companion.queryRelativeToCurrent(drive.handles.at("backend")).availability, Availability::kAvailable);
+}
+
+TEST(UnwitnessedSourcesTest, RelativeIsUnknownUnlessBothEndsAreOneClone)
+{
+  Drive drive(MapInsertionPoseMode::kMainFilterPose, false);
+  ASSERT_TRUE(drive.initialized());
+  drive.advanceTo(2);
+  ASSERT_FALSE(HasFatalFailure());
+  const std::uint64_t base = drive.pin("base", Drive::scanStampNs(2));
+  EXPECT_EQ(drive.companion.queryRelativeToCurrent(base).stochasticRelationship, SourceRelationship::kKnown);
+  drive.advanceTo(3);
+  const RelativeEvidenceV2 moved = drive.companion.queryRelativeToCurrent(base);
+  EXPECT_EQ(moved.availability, Availability::kAvailable);
+  EXPECT_EQ(moved.stochasticRelationship, SourceRelationship::kUnknown);
+  EXPECT_EQ(moved.stochasticBound.kind, BoundKind::kUnknown);
+}
+
+}  // namespace

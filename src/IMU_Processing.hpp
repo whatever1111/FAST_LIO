@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 
+#include "export_imu_substep.hpp"
 #include "imu_consumption_policy.hpp"
 #include "imu_coverage_policy.hpp"
 #include "imu_gap_prior.hpp"
@@ -95,6 +96,12 @@ public:
   void setFrameTailImu(sensor_msgs::msg::Imu::ConstSharedPtr sample) { imu_after_end_ = std::move(sample); }
   const V3D & lastDeskewAcceleration() const { return acc_s_last; }
   const V3D & lastDeskewAngularVelocity() const { return angvel_last; }
+  /// The prediction steps of the scan the last Process() propagated, in order and without a gap, for the export
+  /// companion (export_imu_substep.hpp); none when it propagated nothing. The producer swaps them out for a
+  /// buffer of its own, so nothing is copied.
+  const fast_lio::fe::ScanImuCompound & exportSubsteps() const { return export_substeps_; }
+  fast_lio::fe::ScanImuCompound & exportSubsteps() { return export_substeps_; }
+  int export_theta_cols = 0;  // columns of the companion's parameter layout
   fast_lio::ImuCoverageParams coverage_params;
   fast_lio::ImuCoverageResult coverage_result;
   // IMU-gap prior (imu_gap_prior.hpp): intervals longer than gap_params.min_gap_s inside the coverage limit are
@@ -239,6 +246,36 @@ private:
                           const CloseGap & close_gap,
                           double & gap_run,
                           double & gap_interval);
+  // What Process() reports of one scan starts empty, whichever way the scan ends.
+  void beginScanReport()
+  {
+    gap_summary = fast_lio::ImuGapSummary{};
+    export_substeps_.substeps.clear();
+    export_substeps_.tStartNs = export_cursor_ns_ = fast_lio::exportStampNs(last_lidar_end_time_);
+  }
+  // One prediction step of the filter, from `begin` to `end`. Every propagation of a scan goes through here, so
+  // the records for the export companion cover the scan.
+  void predictStep(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
+                   double begin,
+                   double end,
+                   double dt,
+                   const input_ikfom & in)
+  {
+    integration_ledger_.observe(begin, end);
+    kf_state.predict(dt, Q, in);
+    const state_ikfom & state = kf_state.get_x();
+    const Eigen::Matrix<double, fast_lio::kExportFilterDim, 12> gain = dt * kf_state.predict_noise_gain();
+    const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};
+    fast_lio::stageExportSubstep(export_substeps_,
+                                 export_cursor_ns_,
+                                 fast_lio::exportStampNs(end),
+                                 kf_state.predict_transition(),
+                                 gain * Q * gain.transpose(),
+                                 step_end,
+                                 export_theta_cols);
+  }
+  fast_lio::fe::ScanImuCompound export_substeps_;
+  std::int64_t export_cursor_ns_ = 0;  // the stamp export_substeps_ reaches
 
   PointCloudXYZI::Ptr cur_pcl_un_;
   // sensor_msgs::ImuConstPtr last_imu_;
@@ -466,8 +503,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
     Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
     if (frame_tail.gap) {
       in = gap_input(angvel_avr);
-      integration_ledger_.observe(frame_tail.begin, pcl_end_time);
-      kf_state.predict(dt, Q, in);
+      predictStep(kf_state, frame_tail.begin, pcl_end_time, dt, in);
       gap_run += dt;
       gap_interval = std::max(gap_interval, frame_tail.interval);
       close_gap();
@@ -477,8 +513,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
       close_gap();
       in.acc = acc_avr;
       in.gyro = angvel_avr;
-      integration_ledger_.observe(frame_tail.begin, pcl_end_time);
-      kf_state.predict(dt, Q, in);
+      predictStep(kf_state, frame_tail.begin, pcl_end_time, dt, in);
       imu_state = kf_state.get_x();
       acc_s_last = imu_state.rot * (acc_avr - imu_state.ba) + imu_state.grav.get_vect();
     }
@@ -500,8 +535,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
     const V3D gyro_last =
       fast_lio::rotationAboutGravityInput(V3D(in.gyro), s_end.bg, s_end.rot.toRotationMatrix(), s_end.grav.get_vect());
     in = gap_input(gyro_last);
-    integration_ledger_.observe(prop_time, pcl_end_time);
-    kf_state.predict(dt, Q, in);
+    predictStep(kf_state, prop_time, pcl_end_time, dt, in);
     gap_run += dt;
     gap_interval = std::max(gap_interval, pcl_end_time - imu_end_time);
     close_gap();
@@ -517,8 +551,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
   } else {
     // No usable sample after the scan end (or a sample on it, leaving no tail): the last pair's input is held to it.
     close_gap();
-    integration_ledger_.observe(prop_time, pcl_end_time);
-    kf_state.predict(dt, Q, in);
+    predictStep(kf_state, prop_time, pcl_end_time, dt, in);
     if (IMUpose.size() == 1) {
       // No new IMU knot: the actual tail prediction still defines one deskew segment.
       const state_ikfom tail_state = kf_state.get_x();
@@ -613,8 +646,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
         Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
         in = gap_input(gyro_avr);
         double dt_start = pcl_beg_time - prop_time;
-        integration_ledger_.observe(prop_time, pcl_beg_time);
-        kf_state.predict(dt_start, Q, in);
+        predictStep(kf_state, prop_time, pcl_beg_time, dt_start, in);
         gap_run += dt_start;
         gap_interval = std::max(gap_interval, first_stamp - before_stamp);
         prop_time = pcl_beg_time;
@@ -666,16 +698,14 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     if (gap) {
       // Gyro average as upstream; the bracketing accelerometer mean is NOT integrated over the gap.
       in = gap_input(angvel_avr);
-      integration_ledger_.observe(std::max(prop_time, head_stamp), tail_stamp);
-      kf_state.predict(dt, Q, in);
+      predictStep(kf_state, std::max(prop_time, head_stamp), tail_stamp, dt, in);
       gap_run += std::max(dt, 0.0);
       gap_interval = std::max(gap_interval, tail_stamp - head_stamp);
     } else {
       close_gap();
       in.acc = acc_avr;
       in.gyro = angvel_avr;
-      integration_ledger_.observe(std::max(prop_time, head_stamp), tail_stamp);
-      kf_state.predict(dt, Q, in);
+      predictStep(kf_state, std::max(prop_time, head_stamp), tail_stamp, dt, in);
     }
 
     prop_time = tail_stamp;
@@ -874,7 +904,7 @@ bool ImuProcess::Process(const MeasureGroup & meas,
       fast_lio::finishProcessAudit(*audit, last_outcome_, lastProcessedEnd());
     return output;
   };
-  gap_summary = fast_lio::ImuGapSummary{};
+  beginScanReport();
   // Always invalidate the caller's previous cloud before any early return.
   if (!cur_pcl_un_)
     return finish(fast_lio::ImuDisposition::kUncommitted, fast_lio::ImuProcessReason::kNoOutput);

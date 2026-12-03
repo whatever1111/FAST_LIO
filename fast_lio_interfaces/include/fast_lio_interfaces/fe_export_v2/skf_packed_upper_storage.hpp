@@ -550,6 +550,33 @@ public:
     return true;
   }
 
+  /// Replaces every block of an active slot whose endpoint is not a clone of the present live state: its own
+  /// covariance, its sensitivity, Cov(x_L, e_slot) and, for each other active slot B, Cov(e_B, e_slot) as
+  /// crossWithActive(B) returns it.
+  template<typename CrossWithActive>
+  bool overwriteSlotBlocks(std::uint16_t slot,
+                           const Matrix6d & pSelf,
+                           const Eigen::Ref<const Eigen::MatrixXd> & jSelf,
+                           const Eigen::Ref<const Eigen::MatrixXd> & pLSlot,
+                           CrossWithActive && crossWithActive) noexcept
+  {
+    if (!isSlotActive(slot) || jSelf.rows() != kPoseTangentDim || jSelf.cols() != dTheta_ || pLSlot.rows() != dX_ ||
+        pLSlot.cols() != kPoseTangentDim || !pSelf.allFinite() || !jSelf.allFinite() || !pLSlot.allFinite()) {
+      return false;
+    }
+    pLb_.middleCols<kPoseTangentDim>(poseOffset(slot)) = pLSlot;
+    for (const std::uint16_t sB : activeSlots_) {
+      if (sB != slot) {
+        setBbBlock(sB, slot, crossWithActive(sB));
+      }
+    }
+    setBbBlock(slot, slot, pSelf);
+    if (dTheta_ > 0) {
+      jB_.middleRows<kPoseTangentDim>(poseOffset(slot)) = jSelf;
+    }
+    return true;
+  }
+
   bool extractSingleSlotBlocks(std::uint16_t slot, Matrix6d & outPAA, JacobianThetaMatrix & outJA) const noexcept
   {
     if (!isSlotActive(slot)) {

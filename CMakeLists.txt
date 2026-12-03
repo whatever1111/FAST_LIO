@@ -661,6 +661,17 @@ ${sanitizer_tests}
   ament_add_gtest(test_predict_manifold_transport test/test_predict_manifold_transport.cpp)
   target_include_directories(test_predict_manifold_transport PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(test_predict_manifold_transport Eigen3::Eigen)
+  # Header only, no ROS: the export companion pins a base after the fact as it would have on time, and the
+  # thread that runs it beside the scan thread changes no answer.
+  ament_add_gtest(test_fe_export_past_pin test/test_fe_export_past_pin.cpp TIMEOUT 120)
+  ament_add_gtest(test_fe_export_companion_worker test/test_fe_export_companion_worker.cpp TIMEOUT 120)
+  foreach(export_test test_fe_export_past_pin test_fe_export_companion_worker)
+    target_include_directories(${export_test} BEFORE PRIVATE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
+    target_link_libraries(${export_test} Eigen3::Eigen)
+    fastlio_test_sanitize(${export_test})
+    fastlio_test_sanitizer_select(${export_test} ${export_test})
+  endforeach()
   ament_add_pytest_test(test_analyze_kalman_channels
     test/test_analyze_kalman_channels.py
   )

@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <fast_lio_interfaces/fe_export_v2/fe_export_contract_v2.hpp>
+#include <fast_lio_interfaces/fe_export_v2/imu_substep_record.hpp>
+#include <fast_lio_interfaces/fe_export_v2/passive_column_replay.hpp>
 #include <fast_lio_interfaces/fe_export_v2/skf_packed_upper_storage.hpp>
 #include <fast_lio_interfaces/fe_export_v2/spatial_keyframe_manager.hpp>
 #include <optional>
@@ -16,8 +18,8 @@
 namespace lio_slam_core::fe_export_v2
 {
 
-inline constexpr std::size_t kCheckpointRingCapacity = 32;  // 3.0 s @ 10 Hz causal checkpoint horizon
-inline constexpr std::size_t kMaxCausalImuSegments = 512;
+inline constexpr std::size_t kCheckpointRingCapacity = 32;             // 3.0 s @ 10 Hz causal checkpoint horizon
+inline constexpr std::size_t kMaxCausalImuSegments = 768;              // 32 scans of 200 Hz sub-steps
 inline constexpr std::int64_t kMaxCheckpointHistoryNs = 3000000000LL;  // 3.0 s
 inline constexpr std::size_t kReleasedHandleAuditCapacity = 64;
 
@@ -66,7 +68,6 @@ struct PinnedSlotEntry
   std::int64_t causalBaseStampNs = 0;
   Row6xLiveMatrix causalFBaseLive;
   LiveStateMatrix causalPhiFromBase;
-  LiveStateMatrix causalQAddedFromBase;
 };
 
 struct PinHandleEntry
@@ -121,6 +122,11 @@ public:
                                                  std::uint64_t currentExportEpoch) const noexcept;
 
   const PinHandleEntry * lookupActiveHandle(std::uint64_t handleId) const noexcept;
+
+  /// An active handle of this role that another consumer holds; null when there is none.
+  const PinHandleEntry * findForeignRoleHandle(ConsumerRole role, const ConsumerId & consumer) const noexcept;
+  /// The instance of the base that occupies a storage slot; 0 when none does.
+  std::uint64_t pinInstanceAtSlot(std::uint16_t storageSlot) const noexcept;
 
   PinnedSlotEntry * mutablePhysicalSlot(std::uint8_t physicalEntryIndex) noexcept
   {
@@ -190,6 +196,7 @@ struct ScanCheckpoint
   JacobianThetaMatrix lBaseTheta;
   LiveStateMatrix pLl;
   LiveThetaMatrix jL;
+  bool bodyFrameAttitudeError = false;  // CompanionConfig::bodyFrameAttitudeError when it was taken
   std::array<CheckpointPinnedCross, kMaxPinnedBases> pinnedCross{};
 
   const LiveBy6Matrix * findPinnedCross(std::uint16_t storageSlot, std::uint64_t pinInstanceSeq) const noexcept
@@ -255,11 +262,21 @@ public:
                             LiveStateMatrix & outPhi,
                             LiveStateMatrix & outQ,
                             LiveThetaMatrix & outDeltaBTheta) const noexcept;
+  /// Cov(n(tA), n(tB)) for tOrigin <= tA <= tB, where n(t) is the process noise the recorded segments
+  /// have added to the live state since tOrigin. A state inside a segment branches off the segment's
+  /// start: it takes the part I + alpha (F - I) of the transition and alpha of the noise, and two states
+  /// of one segment share the smaller part of that noise. False when the segments leave a gap.
+  bool integrateSharedNoise(
+    std::int64_t tOriginNs, std::int64_t tANs, std::int64_t tBNs, int dX, LiveStateMatrix & outCovAB) const noexcept;
 
   bool empty() const noexcept { return ckptCount_ == 0; }
   std::size_t size() const noexcept { return ckptCount_; }
   const ScanCheckpoint * latest() const noexcept { return (ckptCount_ == 0) ? nullptr : &ckptAt(ckptCount_ - 1); }
   ScanCheckpoint * latestMutable() noexcept { return (ckptCount_ == 0) ? nullptr : &ckptAt(ckptCount_ - 1); }
+  /// The checkpoint of this scan sequence and epoch; null once it left the ring.
+  ScanCheckpoint * findMutable(std::uint64_t exportEpoch, std::uint64_t scanSequence) noexcept;
+  /// A released base leaves every checkpoint, so its entries are free for a base pinned afterwards.
+  void dropPinnedCross(const RetiredPinIdentity & retired) noexcept;
   std::int64_t earliestStampNs() const noexcept;
   std::int64_t latestStampNs() const noexcept;
 
@@ -308,6 +325,13 @@ struct CompanionConfig
   BoundBlock provenTiltMotionBound;
   Hash256 clockCalibrationRef{};
   Hash256 pointCalibrationRef{};
+  // False while the producer feeds the prediction steps but not every measurement update of the main
+  // filter: the covariance then misses those updates, and every relative says so with kUnknown.
+  bool liveSourcesWitnessed = true;
+  // The live state's attitude error is in the body frame, and the endpoint Jacobian turns it into the
+  // odometry frame with the endpoint's own rotation: an endpoint reconstructed between two scans takes
+  // the rotation reconstructed for it, not its checkpoint's.
+  bool bodyFrameAttitudeError = false;
 };
 
 struct ImuStepWitness
@@ -415,6 +439,9 @@ public:
                   const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta);
 
   bool onImuStep(const ImuStepWitness & witness);
+  /// One scan's prediction: every sub-step enters the causal ring as it is, and the live state takes
+  /// their exact product in one step.
+  bool predictImu(const ScanImuCompound & compound);
   // Record an IMU segment after the latest committed scan for read-only causal reconstruction
   // without mutating live storage_ (used for virtual GNSS endpoint reconstruction).
   bool recordCausalImuSegment(const CausalImuSegment & segment);
@@ -434,13 +461,19 @@ public:
   bool retireInternalAnchor(std::uint16_t internalAnchorSlot) noexcept;
 
   bool onEpochTransition(const EpochTransition & transition);
+  /// The scan's own verdict on itself. LOST stays until a recovery epoch commits.
+  void reportScanDegraded(bool degraded) noexcept;
 
+  /// Why no base can be pinned at this stamp, whatever slots are free; kNone when one can.
+  PinError checkPinPreconditions(const ClockStamp & targetStamp) const noexcept;
   PinOutcome pinBase(const ConsumerId & consumer,
                      ConsumerRole role,
                      const ClockStamp & targetStamp,
                      const ObservationId & callerObsId);
 
   ReleaseStatus releaseBase(const ConsumerId & consumer, std::uint64_t handleId) noexcept;
+  /// Releases every base another consumer still holds under a single-instance role; the count released.
+  std::size_t reclaimSingleInstanceRoleSlots(ConsumerRole role, const ConsumerId & activeConsumer) noexcept;
 
   RelativeEvidenceV2 queryRelativeBetweenPins(std::uint64_t baseHandleId, std::uint64_t targetHandleId) const;
   RelativeEvidenceV2 queryRelativeToStamp(std::uint64_t baseHandleId, const ClockStamp & targetStamp) const;
@@ -458,16 +491,52 @@ public:
   std::uint64_t coordinateEpoch() const noexcept { return coordinateEpoch_; }
   std::uint32_t mapGeneration() const noexcept { return mapGeneration_; }
   bool isInitialized() const noexcept { return initialized_; }
+  bool isPriorMapActive() const noexcept { return priorMapActive_; }
   // Whether the live state currently carries an error source its covariance does not model.
   SourceRelationship stochasticRelationship() const noexcept { return stochasticRelationship_; }
+  /// The oldest stamp a base can still be pinned at.
+  std::int64_t pinHorizonFloorNs() const noexcept;
+  const ClockStamp & latestCommittedStamp() const noexcept { return latestEndpoint_.stamp; }
+  std::int64_t latestCommittedStampNs() const noexcept { return latestEndpoint_.stamp.ns; }
+  std::size_t replayHeapBytes() const noexcept { return replayLog_.heapBytes() + replay_.heapBytes(); }
 
 private:
+  struct PastPinPlan
+  {
+    const ScanCheckpoint * checkpoint = nullptr;
+    ReconstructedEndpoint recon;
+    Row6xLiveMatrix fClone;
+    JacobianThetaMatrix lClone;
+    Matrix6d qExtra = Matrix6d::Zero();
+    Matrix6d pSelf = Matrix6d::Zero();
+    JacobianThetaMatrix jSelf;
+    LiveBy6Matrix column;
+  };
+
+  bool preparePastPin(const ClockStamp & targetStamp, PastPinPlan & plan);
+  bool replayPastPin(const ClockStamp & targetStamp, PastPinPlan & plan);
+  PinOutcome commitPastPin(const ConsumerId & consumer,
+                           ConsumerRole role,
+                           const ClockStamp & targetStamp,
+                           const ObservationId & callerObsId,
+                           const PastPinPlan & plan);
+  bool sharedPinNoise(const PassivePredictOp & step,
+                      std::int64_t pinStampNs,
+                      const Row6xLiveMatrix & fBaseLive,
+                      LiveBy6Matrix & outDelta) const;
+  void foldSharedNoiseIntoVirtualPins(const PassivePredictOp & step);
+  bool prepareRevisitGate(const MapWriteWitness & witness,
+                          const AnchorScanContext & scanCtx,
+                          RevisitGateInput & outGate) const;
+  PinOutcome pinFromLiveState(const ConsumerId & consumer,
+                              ConsumerRole role,
+                              const ClockStamp & targetStamp,
+                              const ObservationId & callerObsId);
   bool validateTransitionResets(const EpochTransition & transition) const noexcept;
   void finishEpochTransition(const EpochTransition & transition);
   bool applyRecoveryEpochTransition(const EpochTransition & transition);
   bool applyResetFilterOnlyTransition(const EpochTransition & transition);
   bool applyResetMapAndFilterTransition(const EpochTransition & transition);
-  PinError checkPinPreconditions(const ClockStamp & targetStamp) const noexcept;
   bool preparePinCloneMatrices(const ClockStamp & targetStamp,
                                EndpointSummary & pinEndpoint,
                                Row6xLiveMatrix & fClone,
@@ -493,6 +562,10 @@ private:
   SpatialKeyframeManager kfMgr_;
   PinRegistry pins_;
   CausalCheckpointRing ckptRing_;
+  // What happened to the live state after each checkpoint of the ring, and the run of a base pinned
+  // afterwards through it.
+  PassiveReplayLog replayLog_;
+  PassiveColumnReplay replay_;
 
   bool initialized_ = false;
   bool thetaCapacityExceeded_ = false;

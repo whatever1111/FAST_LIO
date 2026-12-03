@@ -1829,3 +1829,66 @@ TEST(ImuProcessValidity, FrameTailBracketBeyondCoverageLimitSkipsWithoutPropagat
     EXPECT_FALSE(ok.output->empty());
   }
 }
+
+// The records Process() leaves for the export companion multiply to the step the filter took over the scan: they
+// carry the covariance of the states the companion keeps from the scan's start to the filter's own result.
+TEST(ImuProcessValidity, ExportSubstepsCarryTheCovarianceThroughTheScanAsTheFilterDid)
+{
+  constexpr double kComposedTolerance = 1e-13;
+  constexpr double kCorrelationScale = 1e-3;
+  GapFixture f(false);
+  // A correlated start, so that every block of the transition matters.
+  GapFixture::Filter::cov root;
+  for (int row = 0; row < root.rows(); ++row)
+    for (int column = 0; column < root.cols(); ++column)
+      root(row, column) = kCorrelationScale * std::sin(1.0 + 23.0 * row + column);
+  GapFixture::Filter::cov start = f.filter.get_P() + root * root.transpose();
+  f.filter.change_P(start);
+  auto turning = scan(10.1);
+  for (int i = 0; i < 20; ++i)
+    addImu(turning, 10.1 + i * 0.005, V3D(0.3, -0.2, 9.81), V3D(0.1, -0.05, 0.5));
+  ASSERT_TRUE(f.process.Process(turning, f.filter, f.output));
+
+  const fast_lio::fe::ScanImuCompound & steps = f.process.exportSubsteps();
+  ASSERT_FALSE(steps.substeps.empty());
+  EXPECT_EQ(steps.tStartNs, fast_lio::exportStampNs(10.1));
+  Eigen::MatrixXd covariance = fast_lio::exportLiveBlock(start);
+  std::int64_t reached = steps.tStartNs;
+  for (const auto & step : steps.substeps) {
+    EXPECT_GT(step.dtNs, 0);
+    reached += step.dtNs;
+    covariance = step.phiStep * covariance * step.phiStep.transpose() + step.qStep;
+  }
+  EXPECT_EQ(reached, fast_lio::exportStampNs(turning.lidar_end_time));
+  const Eigen::MatrixXd filtered = fast_lio::exportLiveBlock(f.filter.get_P());
+  EXPECT_LT((covariance - filtered).cwiseAbs().maxCoeff(), kComposedTolerance);
+  EXPECT_GT((filtered - fast_lio::exportLiveBlock(start)).cwiseAbs().maxCoeff(), kCorrelationScale * kCorrelationScale);
+  const auto x = f.filter.get_x();
+  EXPECT_EQ(steps.substeps.back().pEndOdom, Eigen::Vector3d(x.pos));
+  EXPECT_EQ(steps.substeps.back().qEndOdom.coeffs(), Eigen::Quaterniond(x.rot).coeffs());
+}
+
+TEST(ImuProcessValidity, AScanThatPropagatesNothingLeavesNoExportSubstep)
+{
+  GapFixture f(false);
+  auto first = scan(10.1);
+  for (int i = 0; i < 20; ++i)
+    addImu(first, 10.1 + i * 0.005);
+  ASSERT_TRUE(f.process.Process(first, f.filter, f.output));
+  ASSERT_FALSE(f.process.exportSubsteps().substeps.empty());
+
+  auto late = scan(13.2);
+  for (int i = 0; i < 20; ++i)
+    addImu(late, 13.2 + i * 0.005);  // beyond imu_coverage.max_gap_s: the state is held, nothing is propagated
+  EXPECT_FALSE(f.process.Process(late, f.filter, f.output));
+  ASSERT_EQ(f.process.lastStatus(), ImuProcess::ProcessStatus::kCoverageGap);
+  EXPECT_TRUE(f.process.exportSubsteps().substeps.empty());
+
+  // The scan after it starts where the input cursor was rebased to, not where the filter last propagated.
+  auto next = scan(13.3);
+  for (int i = 0; i < 20; ++i)
+    addImu(next, 13.3 + i * 0.005);
+  ASSERT_TRUE(f.process.Process(next, f.filter, f.output));
+  EXPECT_EQ(f.process.exportSubsteps().tStartNs, fast_lio::exportStampNs(late.lidar_end_time));
+  EXPECT_FALSE(f.process.exportSubsteps().substeps.empty());
+}

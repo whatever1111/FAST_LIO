@@ -1,0 +1,31 @@
+# Pin a base endpoint of the front end's trajectory (/_lio_fe_export/pin_base).
+uint64 consumer_id
+uint8 ROLE_BACKEND_KEYFRAME=0
+uint8 ROLE_YAW_TRACKER=1
+uint8 ROLE_GNSS_ALIGNMENT=2
+uint8 consumer_role
+uint8 MODE_AT_STAMP=1
+uint8 MODE_LATEST_COMMITTED=2
+uint8 pin_mode
+int64 target_stamp_ns
+string<=48 clock_domain
+# The producer the caller means, from its status; 0 for any. Another producer pins nothing.
+uint64 expected_producer_boot_id
+---
+bool ok
+uint8 ERR_NONE=0
+uint8 ERR_INVALID_STAMP=1
+uint8 ERR_CLOCK_DOMAIN_MISMATCH=2
+uint8 ERR_BEFORE_CHECKPOINT_HORIZON=3
+uint8 ERR_AFTER_LATEST_COMMITTED=4
+uint8 ERR_PIN_CAPACITY_EXCEEDED=5
+uint8 ERR_FRONTEND_LOST=6
+uint8 ERR_PRODUCER_BOOT_MISMATCH=7
+# A newer session of the same single-instance role has taken this consumer's place.
+uint8 ERR_CONSUMER_SUPERSEDED=8
+uint8 error_code
+uint64 base_handle_id
+uint64 export_epoch
+int64 pinned_stamp_ns
+# The producer that answered; base_handle_id is its handle and nobody else's.
+uint64 producer_boot_id

@@ -357,6 +357,27 @@ inline const PinHandleEntry * PinRegistry::lookupActiveHandle(std::uint64_t hand
   return nullptr;
 }
 
+inline const PinHandleEntry * PinRegistry::findForeignRoleHandle(ConsumerRole role,
+                                                                 const ConsumerId & consumer) const noexcept
+{
+  for (const PinHandleEntry & h : handles_) {
+    if (h.active && h.role == role && h.consumer != consumer) {
+      return &h;
+    }
+  }
+  return nullptr;
+}
+
+inline std::uint64_t PinRegistry::pinInstanceAtSlot(std::uint16_t storageSlot) const noexcept
+{
+  for (const PinnedSlotEntry & phys : physicalSlots_) {
+    if (phys.active && phys.storageSlot == storageSlot) {
+      return phys.pinInstanceSeq;
+    }
+  }
+  return 0;
+}
+
 // ── CausalCheckpointRing ─────────────────────────────────────────────────────
 
 inline CausalCheckpointRing::CausalCheckpointRing(std::size_t capacity) : capacity_(std::max<std::size_t>(1, capacity))
@@ -466,6 +487,29 @@ inline void CausalCheckpointRing::pushImuSegment(const CausalImuSegment & seg)
   }
 }
 
+inline ScanCheckpoint * CausalCheckpointRing::findMutable(std::uint64_t exportEpoch,
+                                                          std::uint64_t scanSequence) noexcept
+{
+  for (std::size_t i = ckptCount_; i > 0; --i) {
+    ScanCheckpoint & ckpt = ckptAt(i - 1);
+    if (ckpt.exportEpoch == exportEpoch && ckpt.scanSequence == scanSequence) {
+      return &ckpt;
+    }
+  }
+  return nullptr;
+}
+
+inline void CausalCheckpointRing::dropPinnedCross(const RetiredPinIdentity & retired) noexcept
+{
+  for (std::size_t i = 0; i < ckptCount_; ++i) {
+    for (CheckpointPinnedCross & cross : ckptAt(i).pinnedCross) {
+      if (cross.storageSlot == retired.storageSlot && cross.pinInstanceSeq == retired.pinInstanceSeq) {
+        cross.active = false;
+      }
+    }
+  }
+}
+
 inline std::int64_t CausalCheckpointRing::earliestStampNs() const noexcept
 {
   return (ckptCount_ == 0) ? 0 : ckptAt(0).endpoint.stamp.ns;
@@ -544,14 +588,59 @@ inline bool CausalCheckpointRing::integrateImuInterval(std::int64_t tStartNs,
   return cursorNs == tEndNs;
 }
 
-inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFromCheckpoint(const ScanCheckpoint & ckpt,
-                                                                                            std::int64_t targetNs) const
+inline bool CausalCheckpointRing::integrateSharedNoise(
+  std::int64_t tOriginNs, std::int64_t tANs, std::int64_t tBNs, int dX, LiveStateMatrix & outCovAB) const noexcept
+{
+  if (dX <= 0 || dX > kLiveDimStage1Levelled || tANs < tOriginNs || tBNs < tANs) {
+    return false;
+  }
+  const LiveStateMatrix identity = LiveStateMatrix::Identity(dX, dX);
+  LiveStateMatrix prefix = LiveStateMatrix::Zero(dX, dX);  // Cov(n(cursor)) up to tA
+  outCovAB = LiveStateMatrix::Zero(dX, dX);
+  std::int64_t cursorNs = tOriginNs;
+  for (std::size_t i = 0; i < imuCount_ && cursorNs < tBNs; ++i) {
+    const CausalImuSegment & seg = imuAt(i);
+    if (seg.tEndNs <= cursorNs) {
+      continue;
+    }
+    if (seg.tStartNs > cursorNs || seg.fStep.rows() != dX || seg.fStep.cols() != dX || seg.qStep.rows() != dX ||
+        seg.qStep.cols() != dX || !seg.fStep.allFinite() || !seg.qStep.allFinite()) {
+      return false;
+    }
+    const auto duration = static_cast<double>(seg.tEndNs - seg.tStartNs);
+    // The transition from the cursor to a stamp of this segment: the segment's own over all of it.
+    const auto transitionTo = [&seg, &identity, cursorNs, duration](std::int64_t untilNs) -> LiveStateMatrix {
+      if (cursorNs == seg.tStartNs && untilNs == seg.tEndNs) {
+        return seg.fStep;
+      }
+      return identity + (static_cast<double>(untilNs - cursorNs) / duration) * (seg.fStep - identity);
+    };
+    const std::int64_t stepEndNs = std::min(seg.tEndNs, tBNs);
+    const LiveStateMatrix toEnd = transitionTo(stepEndNs);
+    if (stepEndNs <= tANs) {
+      const LiveStateMatrix carried = toEnd * prefix * toEnd.transpose();
+      prefix = carried + (static_cast<double>(stepEndNs - cursorNs) / duration) * seg.qStep;
+      prefix = (0.5 * (prefix + prefix.transpose())).eval();
+      if (stepEndNs == tANs) {
+        outCovAB = prefix;
+      }
+    } else if (cursorNs < tANs) {
+      // tA lies inside: both states branch off the cursor and share the noise up to tA.
+      const LiveStateMatrix toA = transitionTo(tANs);
+      outCovAB = toA * prefix * toEnd.transpose();
+      outCovAB += (static_cast<double>(tANs - cursorNs) / duration) * seg.qStep;
+    } else {
+      outCovAB = (outCovAB * toEnd.transpose()).eval();
+    }
+    cursorNs = stepEndNs;
+  }
+  return cursorNs == tBNs;
+}
+
+/// The reconstruction of a state at `targetNs` before any prediction step has carried it away from its checkpoint.
+inline ReconstructedEndpoint reconstructionAtCheckpoint(const ScanCheckpoint & ckpt, std::int64_t targetNs)
 {
   const std::int64_t ckptNs = ckpt.endpoint.stamp.ns;
-  if (targetNs < ckptNs) {
-    return std::nullopt;
-  }
-
   const auto dX = static_cast<int>(ckpt.fBaseLive.cols());
   const auto dTheta = static_cast<int>(ckpt.lBaseTheta.cols());
 
@@ -568,7 +657,46 @@ inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFro
   out.deltaBTheta = LiveThetaMatrix::Zero(dX, dTheta);
   out.fBaseLive = ckpt.fBaseLive;
   out.lBaseTheta = ckpt.lBaseTheta;
+  return out;
+}
 
+/// Carries a reconstruction over the share `alphaSeg` of a prediction step; `fPart` is the step's transition over it.
+inline void carryReconstruction(const CausalImuSegment & seg,
+                                const LiveStateMatrix & fPart,
+                                double alphaSeg,
+                                ReconstructedEndpoint & out)
+{
+  const auto dX = static_cast<int>(fPart.rows());
+  const auto dTheta = static_cast<int>(out.deltaBTheta.cols());
+
+  LiveStateMatrix phiNext(dX, dX);
+  phiNext.noalias() = fPart * out.phiFromCheckpoint;
+  out.phiFromCheckpoint = phiNext;
+
+  LiveStateMatrix fpQ(dX, dX);
+  fpQ.noalias() = fPart * out.qAdded;
+  out.qAdded.noalias() = fpQ * fPart.transpose() + alphaSeg * seg.qStep;
+  fpQ = 0.5 * (out.qAdded + out.qAdded.transpose());
+  out.qAdded = fpQ;
+
+  if (dTheta > 0) {
+    LiveThetaMatrix bNext(dX, dTheta);
+    bNext.noalias() = fPart * out.deltaBTheta + alphaSeg * seg.bThetaStep;
+    out.deltaBTheta = bNext;
+  }
+}
+
+inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFromCheckpoint(const ScanCheckpoint & ckpt,
+                                                                                            std::int64_t targetNs) const
+{
+  const std::int64_t ckptNs = ckpt.endpoint.stamp.ns;
+  if (targetNs < ckptNs) {
+    return std::nullopt;
+  }
+
+  const auto dX = static_cast<int>(ckpt.fBaseLive.cols());
+  const auto dTheta = static_cast<int>(ckpt.lBaseTheta.cols());
+  ReconstructedEndpoint out = reconstructionAtCheckpoint(ckpt, targetNs);
   if (targetNs == ckptNs) {
     return out;
   }
@@ -606,21 +734,7 @@ inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFro
       fPart.noalias() += alphaSeg * (seg.fStep - LiveStateMatrix::Identity(dX, dX));
     }
 
-    LiveStateMatrix phiNext(dX, dX);
-    phiNext.noalias() = fPart * out.phiFromCheckpoint;
-    out.phiFromCheckpoint = phiNext;
-
-    LiveStateMatrix fpQ(dX, dX);
-    fpQ.noalias() = fPart * out.qAdded;
-    out.qAdded.noalias() = fpQ * fPart.transpose() + alphaSeg * seg.qStep;
-    fpQ = 0.5 * (out.qAdded + out.qAdded.transpose());
-    out.qAdded = fpQ;
-
-    if (dTheta > 0) {
-      LiveThetaMatrix bNext(dX, dTheta);
-      bNext.noalias() = fPart * out.deltaBTheta + alphaSeg * seg.bThetaStep;
-      out.deltaBTheta = bNext;
-    }
+    carryReconstruction(seg, fPart, alphaSeg, out);
 
     pCur = pCur + alphaRem * (seg.pEndOdom - pCur);
     qCur = qCur.slerp(alphaRem, seg.qEndOdom.normalized()).normalized();
@@ -638,6 +752,9 @@ inline std::optional<ReconstructedEndpoint> CausalCheckpointRing::reconstructFro
   out.endpoint.pOdomBase = pCur;
   out.endpoint.qOdomBase = qCur;
   out.endpoint.timeJacobianOdom = timeJacCur;
+  if (ckpt.bodyFrameAttitudeError) {
+    out.fBaseLive.block<kRotationDim, kRotationDim>(kPositionDim, kPositionDim) = qCur.toRotationMatrix();
+  }
   return out;
 }
 
@@ -677,6 +794,7 @@ inline void FixedMapSkfCompanion::pushCurrentCheckpoint()
   ckpt.lBaseTheta = latestLBaseTheta_;
   ckpt.pLl = storage_.pLl();
   ckpt.jL = storage_.jL();
+  ckpt.bodyFrameAttitudeError = cfg_.bodyFrameAttitudeError;
 
   LiveBy6Matrix pLPin;
   for (const PinnedSlotEntry & phys : pins_.physicalSlots()) {
@@ -688,6 +806,7 @@ inline void FixedMapSkfCompanion::pushCurrentCheckpoint()
     }
   }
   ckptRing_.push(ckpt);
+  replayLog_.openFrame(exportEpoch_, scanSequence_, storage_);
 }
 
 inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
@@ -740,6 +859,8 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
     return false;
   }
   ckptRing_.reserveBuffers();
+  replayLog_.reset(kCheckpointRingCapacity);
+  replay_.begin(storage_.totalSlotCapacity());
   retiredSlotsScratch_.clear();
   retiredSlotsScratch_.reserve(static_cast<std::size_t>(storage_.totalSlotCapacity()));
   slotHasUnknownStochastic_.assign(static_cast<std::size_t>(storage_.totalSlotCapacity()), 0);
@@ -765,6 +886,112 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
   return true;
 }
 
+// What an IMU step shares with a base reconstructed at pinStampNs from the checkpoint before it: the
+// term the step adds to Cov(x_L, e_base). False when the step shares nothing or the ring cannot give it.
+inline bool FixedMapSkfCompanion::sharedPinNoise(const PassivePredictOp & step,
+                                                 std::int64_t pinStampNs,
+                                                 const Row6xLiveMatrix & fBaseLive,
+                                                 LiveBy6Matrix & outDelta) const
+{
+  if (step.tEndNs <= step.tStartNs || pinStampNs <= step.tStartNs) {
+    return false;
+  }
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  LiveStateMatrix noise(dX, dX);
+  if (step.tEndNs <= pinStampNs) {
+    // The whole step precedes the base: Cov(w, e_base) = Q Phi(end -> base)^T F_base^T.
+    LiveStateMatrix phiEndToPin = LiveStateMatrix::Identity(dX, dX);
+    LiveStateMatrix unusedQ;
+    LiveThetaMatrix unusedB;
+    if (step.tEndNs < pinStampNs &&
+        !ckptRing_.integrateImuInterval(step.tEndNs, pinStampNs, dX, dTheta, phiEndToPin, unusedQ, unusedB)) {
+      return false;
+    }
+    noise.noalias() = step.q * phiEndToPin.transpose();
+  } else {
+    // The base lies inside the step: Cov(w, e_base) = Cov(n(end), n(base)) F_base^T, counted from the step's start.
+    LiveStateMatrix covPinToEnd;
+    if (ckptRing_.integrateSharedNoise(step.tStartNs, pinStampNs, step.tEndNs, dX, covPinToEnd)) {
+      noise = covPinToEnd.transpose();
+    } else if (!step.compound) {
+      // A single step the ring holds no record of shares its noise in proportion to time.
+      const auto dur = static_cast<double>(step.tEndNs - step.tStartNs);
+      noise = (static_cast<double>(pinStampNs - step.tStartNs) / dur) * step.q;
+    } else {
+      return false;
+    }
+  }
+  outDelta.resize(dX, kPoseTangentDim);
+  outDelta.noalias() = noise * fBaseLive.transpose();
+  return true;
+}
+
+inline void FixedMapSkfCompanion::foldSharedNoiseIntoVirtualPins(const PassivePredictOp & step)
+{
+  LiveBy6Matrix delta;
+  for (PinnedSlotEntry & phys : pins_.mutablePhysicalSlots()) {
+    if (!phys.active || phys.exportEpoch != exportEpoch_ || !phys.isVirtualPostCheckpoint ||
+        phys.causalSharedNoiseFolded || phys.stamp.ns <= step.tStartNs) {
+      continue;
+    }
+    if (sharedPinNoise(step, phys.stamp.ns, phys.causalFBaseLive, delta)) {
+      storage_.addSlotLiveCrossCovariance(phys.storageSlot, delta);
+    }
+    phys.causalSharedNoiseFolded = step.tEndNs >= phys.stamp.ns;
+  }
+}
+
+inline bool FixedMapSkfCompanion::predictImu(const ScanImuCompound & compound)
+{
+  if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched() || compound.substeps.empty() ||
+      compound.tStartNs != liveStateStampNs_) {
+    return false;
+  }
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  for (const ImuSubstepRecord & sub : compound.substeps) {
+    if (sub.dtNs <= 0 || sub.phiStep.rows() != dX || sub.phiStep.cols() != dX || sub.qStep.rows() != dX ||
+        sub.qStep.cols() != dX || sub.bThetaStep.rows() != dX || sub.bThetaStep.cols() != dTheta ||
+        !sub.phiStep.allFinite() || !sub.qStep.allFinite() || !sub.bThetaStep.allFinite() ||
+        !sub.pEndOdom.allFinite() || !isValidUnitQuaternion(sub.qEndOdom) || !sub.timeJacobianEndOdom.allFinite()) {
+      return false;
+    }
+  }
+
+  CausalImuSegment seg;
+  std::int64_t cursorNs = compound.tStartNs;
+  for (const ImuSubstepRecord & sub : compound.substeps) {
+    seg.tStartNs = cursorNs;
+    seg.tEndNs = cursorNs + sub.dtNs;
+    seg.fStep = sub.phiStep;
+    seg.qStep = sub.qStep;
+    seg.bThetaStep = sub.bThetaStep;
+    seg.pEndOdom = sub.pEndOdom;
+    seg.qEndOdom = sub.qEndOdom.normalized();
+    seg.timeJacobianEndOdom = sub.timeJacobianEndOdom;
+    ckptRing_.pushImuSegment(seg);
+    cursorNs = seg.tEndNs;
+  }
+
+  // The product of the sub-steps the ring now holds is the one step the live state takes.
+  LiveStateMatrix phi;
+  LiveStateMatrix q;
+  LiveThetaMatrix bTheta;
+  if (!ckptRing_.integrateImuInterval(compound.tStartNs, cursorNs, dX, dTheta, phi, q, bTheta) ||
+      !storage_.predict(phi, q, bTheta)) {
+    return false;
+  }
+  foldSharedNoiseIntoVirtualPins(replayLog_.current()->recordPredict(compound.tStartNs, cursorNs, true, phi, q));
+
+  ++liveRevision_;
+  liveStateStampNs_ = cursorNs;
+  if (cursorNs > completeThrough_.ns) {
+    completeThrough_.ns = cursorNs;
+  }
+  return true;
+}
+
 inline bool FixedMapSkfCompanion::onImuStep(const ImuStepWitness & witness)
 {
   if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched()) {
@@ -778,60 +1005,8 @@ inline bool FixedMapSkfCompanion::onImuStep(const ImuStepWitness & witness)
     return false;
   }
 
-  // Fold shared IMU process noise into P_{L, pin} for any virtual post-checkpoint pins traversed by this IMU step.
-  const int dX = storage_.liveDim();
-  const int dTheta = storage_.thetaDim();
-  for (PinnedSlotEntry & phys : pins_.mutablePhysicalSlots()) {
-    if (!phys.active || phys.exportEpoch != exportEpoch_ || !phys.isVirtualPostCheckpoint ||
-        phys.causalSharedNoiseFolded || phys.stamp.ns <= witness.tStartNs) {
-      continue;
-    }
-    if (witness.tEndNs <= phys.stamp.ns) {
-      LiveStateMatrix phiEndToPin = LiveStateMatrix::Identity(dX, dX);
-      bool ok = true;
-      if (witness.tEndNs < phys.stamp.ns) {
-        LiveStateMatrix unusedQ;
-        LiveThetaMatrix unusedB;
-        ok = ckptRing_.integrateImuInterval(witness.tEndNs, phys.stamp.ns, dX, dTheta, phiEndToPin, unusedQ, unusedB);
-      }
-      if (ok) {
-        LiveStateMatrix qPhiT(dX, dX);
-        qPhiT.noalias() = witness.qStep * phiEndToPin.transpose();
-        LiveBy6Matrix deltaPLb(dX, kPoseTangentDim);
-        deltaPLb.noalias() = qPhiT * phys.causalFBaseLive.transpose();
-        storage_.addSlotLiveCrossCovariance(phys.storageSlot, deltaPLb);
-      }
-      if (witness.tEndNs == phys.stamp.ns) {
-        phys.causalSharedNoiseFolded = true;
-      }
-    } else {
-      // witness.tStartNs < phys.stamp.ns < witness.tEndNs (IMU step straddles virtual pin).
-      LiveStateMatrix unusedPhi1;
-      LiveStateMatrix qStartToPin;
-      LiveThetaMatrix unusedB1;
-      LiveStateMatrix phiPinToEnd;
-      LiveStateMatrix unusedQ2;
-      LiveThetaMatrix unusedB2;
-      const bool hasPre =
-        ckptRing_.integrateImuInterval(witness.tStartNs, phys.stamp.ns, dX, dTheta, unusedPhi1, qStartToPin, unusedB1);
-      const bool hasPost =
-        ckptRing_.integrateImuInterval(phys.stamp.ns, witness.tEndNs, dX, dTheta, phiPinToEnd, unusedQ2, unusedB2);
-      if (!hasPre || !hasPost) {
-        const auto dur = static_cast<double>(witness.tEndNs - witness.tStartNs);
-        const double alpha1 = static_cast<double>(phys.stamp.ns - witness.tStartNs) / dur;
-        const double alpha2 = 1.0 - alpha1;
-        qStartToPin = alpha1 * witness.qStep;
-        phiPinToEnd = LiveStateMatrix::Identity(dX, dX);
-        phiPinToEnd.noalias() += alpha2 * (witness.fStep - LiveStateMatrix::Identity(dX, dX));
-      }
-      LiveStateMatrix phiQ(dX, dX);
-      phiQ.noalias() = phiPinToEnd * qStartToPin;
-      LiveBy6Matrix deltaPLb(dX, kPoseTangentDim);
-      deltaPLb.noalias() = phiQ * phys.causalFBaseLive.transpose();
-      storage_.addSlotLiveCrossCovariance(phys.storageSlot, deltaPLb);
-      phys.causalSharedNoiseFolded = true;
-    }
-  }
+  foldSharedNoiseIntoVirtualPins(
+    replayLog_.current()->recordPredict(witness.tStartNs, witness.tEndNs, false, witness.fStep, witness.qStep));
 
   ++liveRevision_;
   liveStateStampNs_ = witness.tEndNs;
@@ -890,6 +1065,7 @@ inline bool FixedMapSkfCompanion::onTiltWindowClose(const TiltWindowCloseWitness
   if (!storage_.predict(witness.psiClose, witness.qEdge, witness.bThetaClose)) {
     return false;
   }
+  replayLog_.current()->recordPredict(liveStateStampNs_, liveStateStampNs_, false, witness.psiClose, witness.qEdge);
   ++liveRevision_;
   // Q5 = A: Stage 1 walking window without proven kinematic envelope latches (kUnknown, kUnknown).
   if (!witness.windowStatic) {
@@ -945,6 +1121,7 @@ inline bool FixedMapSkfCompanion::onLidarClusterUpdate(const LidarUpdateWitness 
   if (!storage_.updateFixedMapSkf(witness.aTop18, hitPtr, kHit, witness.wTop18, witness.cThetaTop18, witness.qKTop18)) {
     return false;
   }
+  replayLog_.current()->recordUpdate(witness.aTop18, witness.hitSlots, witness.wTop18);
   ++liveRevision_;
   // Monotonically latch pre-epoch contamination for the remainder of this export epoch.
   touchedPreEpochAnchor_ = touchedPreEpochAnchor_ || hitPreEpoch;
@@ -991,6 +1168,38 @@ inline bool FixedMapSkfCompanion::onScanCommitted(const EndpointSummary & commit
   return true;
 }
 
+// The revisit gate input for the nearest exited-ball candidate of the current epoch and map generation;
+// false when no gate applies. The exact rigid transport Gamma_{a->s} = [[I_3, -[p_s - p_a]_x], [0, I_3]]
+// cancels the Odom yaw/translation gauge, and relCovAnchorToScan is expressed in the anchor body frame.
+inline bool FixedMapSkfCompanion::prepareRevisitGate(const MapWriteWitness & witness,
+                                                     const AnchorScanContext & scanCtx,
+                                                     RevisitGateInput & outGate) const
+{
+  const std::optional<std::uint16_t> candSlot =
+    kfMgr_.findNearestRevisitCandidate(scanCtx.positionOdom, scanCtx.currentExportEpoch, scanCtx.currentMapGeneration);
+  const SpatialAnchorRecord * candRec = candSlot.has_value() ? kfMgr_.anchorRecord(*candSlot) : nullptr;
+  if (candRec == nullptr) {
+    return false;
+  }
+  const Matrix6d gammaCand = witness.gammaAnchorToCurOverride.value_or(
+    detail::companion::makeRigidTransportGamma(candRec->positionOdom, scanCtx.positionOdom));
+  if (witness.revisitGateOverride.has_value()) {
+    outGate = *witness.revisitGateOverride;
+    if (witness.useCompanionRelCovForRevisit && (!outGate.hasExplicitChi2 || !outGate.hasExplicitSigma10m) &&
+        !outGate.relCovAnchorToScan.has_value()) {
+      const Matrix6d deltaOdom = storage_.computeIntraAnchorDeltaSigma(*candSlot, witness.fWriteClone, gammaCand);
+      outGate.relCovAnchorToScan = detail::companion::rotateCovarianceOdomToBody(candRec->rotationOdom, deltaOdom);
+    }
+    return true;
+  }
+  if (!witness.useCompanionRelCovForRevisit) {
+    return false;
+  }
+  const Matrix6d deltaOdom = storage_.computeIntraAnchorDeltaSigma(*candSlot, witness.fWriteClone, gammaCand);
+  outGate.relCovAnchorToScan = detail::companion::rotateCovarianceOdomToBody(candRec->rotationOdom, deltaOdom);
+  return true;
+}
+
 inline MapWriteResult FixedMapSkfCompanion::onMapWriteCommitted(const MapWriteWitness & witness)
 {
   MapWriteResult result;
@@ -1023,38 +1232,9 @@ inline MapWriteResult FixedMapSkfCompanion::onMapWriteCommitted(const MapWriteWi
   scanCtx.currentExportEpoch = exportEpoch_;
   scanCtx.currentMapGeneration = mapGeneration_;
 
-  // Prepare RevisitGateInput for nearest exited-ball candidate in current epoch/generation if one exists.
-  // Exact rigid transport Gamma_{a->s} = [[I_3, -[p_s - p_a]_x], [0, I_3]] cancels Odom yaw/translation gauge,
-  // and Gate 4/5 relCovAnchorToScan is expressed in anchor body frame B_a via diag(R_a^T, R_a^T).
-  RevisitGateInput computedGateInput;
-  const RevisitGateInput * gatePtr = nullptr;
-  const std::optional<std::uint16_t> candSlot =
-    kfMgr_.findNearestRevisitCandidate(scanCtx.positionOdom, scanCtx.currentExportEpoch, scanCtx.currentMapGeneration);
-  if (candSlot.has_value()) {
-    const SpatialAnchorRecord * candRec = kfMgr_.anchorRecord(*candSlot);
-    if (candRec != nullptr) {
-      const Matrix6d gammaCand = witness.gammaAnchorToCurOverride.value_or(
-        detail::companion::makeRigidTransportGamma(candRec->positionOdom, scanCtx.positionOdom));
-      if (witness.revisitGateOverride.has_value()) {
-        computedGateInput = *witness.revisitGateOverride;
-        if (witness.useCompanionRelCovForRevisit &&
-            (!computedGateInput.hasExplicitChi2 || !computedGateInput.hasExplicitSigma10m) &&
-            !computedGateInput.relCovAnchorToScan.has_value()) {
-          const Matrix6d deltaOdom = storage_.computeIntraAnchorDeltaSigma(*candSlot, witness.fWriteClone, gammaCand);
-          computedGateInput.relCovAnchorToScan =
-            detail::companion::rotateCovarianceOdomToBody(candRec->rotationOdom, deltaOdom);
-        }
-        gatePtr = &computedGateInput;
-      } else if (witness.useCompanionRelCovForRevisit) {
-        const Matrix6d deltaOdom = storage_.computeIntraAnchorDeltaSigma(*candSlot, witness.fWriteClone, gammaCand);
-        computedGateInput.relCovAnchorToScan =
-          detail::companion::rotateCovarianceOdomToBody(candRec->rotationOdom, deltaOdom);
-        gatePtr = &computedGateInput;
-      }
-    }
-  }
-
-  result.decision = kfMgr_.selectAnchor(scanCtx, gatePtr);
+  RevisitGateInput gateInput;
+  result.decision =
+    kfMgr_.selectAnchor(scanCtx, prepareRevisitGate(witness, scanCtx, gateInput) ? &gateInput : nullptr);
 
   if (result.decision.action == AnchorAction::kCreateNewAnchor) {
     const SlotAllocResult alloc =
@@ -1066,6 +1246,7 @@ inline MapWriteResult FixedMapSkfCompanion::onMapWriteCommitted(const MapWriteWi
       return result;
     }
     const auto newSlot = static_cast<std::uint16_t>(alloc.slot);
+    replayLog_.current()->recordSlotClone(newSlot, 0, witness.fWriteClone);
     slotHasUnknownStochastic_[newSlot] = liveHasUnknownStochastic_ ? 1 : 0;
     kfMgr_.registerCreatedAnchor(
       newSlot, witness.scanTimeSec, scanCtx.positionOdom, scanCtx.rotationOdom, exportEpoch_, mapGeneration_);
@@ -1120,7 +1301,11 @@ inline SlotAllocResult FixedMapSkfCompanion::allocateInternalAnchor(
   if (!initialized_ || thetaCapacityExceeded_) {
     return {kInvalidSlotIndex, SlotAllocStatus::kInvalidDimensions};
   }
-  return storage_.allocateClonedSlot(fClone, lTheta, SlotKind::kInternalAnchor, false);
+  const SlotAllocResult alloc = storage_.allocateClonedSlot(fClone, lTheta, SlotKind::kInternalAnchor, false);
+  if (alloc.status == SlotAllocStatus::kOk) {
+    replayLog_.current()->recordSlotClone(static_cast<std::uint16_t>(alloc.slot), 0, fClone);
+  }
+  return alloc;
 }
 
 inline bool FixedMapSkfCompanion::applyStaticHold(std::uint16_t internalAnchorSlot, double velSigma) noexcept
@@ -1132,6 +1317,7 @@ inline bool FixedMapSkfCompanion::applyStaticHold(std::uint16_t internalAnchorSl
   if (!storage_.overwriteLivePoseFromSlot(internalAnchorSlot, velSigma)) {
     return false;
   }
+  replayLog_.current()->recordStaticHold(internalAnchorSlot);
   ++liveRevision_;
   return true;
 }
@@ -1203,6 +1389,7 @@ inline void FixedMapSkfCompanion::finishEpochTransition(const EpochTransition & 
     latestLBaseTheta_ = *transition.resetLBaseTheta;
   }
   ckptRing_.clear();
+  replayLog_.reset(kCheckpointRingCapacity);
   pushCurrentCheckpoint();
 }
 
@@ -1326,6 +1513,13 @@ inline bool FixedMapSkfCompanion::onEpochTransition(const EpochTransition & tran
   return false;
 }
 
+inline void FixedMapSkfCompanion::reportScanDegraded(bool degraded) noexcept
+{
+  if (initialized_ && !thetaCapacityExceeded_ && health_ != FrontendHealth::kLost) {
+    health_ = degraded ? FrontendHealth::kDegraded : FrontendHealth::kHealthy;
+  }
+}
+
 inline PinError FixedMapSkfCompanion::checkPinPreconditions(const ClockStamp & targetStamp) const noexcept
 {
   if (thetaCapacityExceeded_) {
@@ -1352,9 +1546,7 @@ inline PinError FixedMapSkfCompanion::checkPinPreconditions(const ClockStamp & t
   if (targetStamp.ns > completeThrough_.ns) {
     return PinError::kTargetInFuture;
   }
-  const std::int64_t horizonFloorNs =
-    std::max(epochStartStampNs_, std::max(ckptRing_.earliestStampNs(), completeThrough_.ns - kMaxCheckpointHistoryNs));
-  if (targetStamp.ns < horizonFloorNs) {
+  if (targetStamp.ns < pinHorizonFloorNs()) {
     return PinError::kTargetBeforeCheckpointHorizon;
   }
 
@@ -1401,41 +1593,33 @@ inline void FixedMapSkfCompanion::accumulateVirtualPinSharedNoise(std::uint16_t 
                                                                   const ReconstructedEndpoint & recon)
 {
   const int dX = storage_.liveDim();
-  const int dTheta = storage_.thetaDim();
   if (!qExtra.isZero(0.0)) {
     storage_.addAdditionalSlotDiagonalCovariance(storageSlot, qExtra);
   }
-  // Add exact shared IMU process noise cross-covariance against any other active virtual pin
-  // reconstructed from the same checkpoint: Cov(w_{ckpt->t_min}, w_{ckpt->t_max}) = Q_{ckpt->t_min} * Phi^T.
+  // The IMU noise since the checkpoint that this base shares with every other active base reconstructed
+  // from the same checkpoint: Cov(e_low, e_high) = F_low Cov(n(t_low), n(t_high)) F_high^T.
   for (const PinnedSlotEntry & other : pins_.physicalSlots()) {
     if (!other.active || other.exportEpoch != exportEpoch_ || !other.isVirtualPostCheckpoint ||
         other.causalBaseScanSeq != recon.checkpointScanSeq) {
       continue;
     }
-    LiveStateMatrix phiBetween;
-    LiveStateMatrix unusedQ;
-    LiveThetaMatrix unusedB;
-    if (other.stamp.ns <= targetStamp.ns) {
-      if (ckptRing_.integrateImuInterval(other.stamp.ns, targetStamp.ns, dX, dTheta, phiBetween, unusedQ, unusedB)) {
-        Row6xLiveMatrix fQ(kPoseTangentDim, dX);
-        fQ.noalias() = other.causalFBaseLive * other.causalQAddedFromBase;
-        Row6xLiveMatrix fQPhiT(kPoseTangentDim, dX);
-        fQPhiT.noalias() = fQ * phiBetween.transpose();
-        Matrix6d deltaPOtherNew;
-        deltaPOtherNew.noalias() = fQPhiT * recon.fBaseLive.transpose();
-        storage_.addCrossSlotCovariance(other.storageSlot, storageSlot, deltaPOtherNew);
-      }
-    } else {
-      if (ckptRing_.integrateImuInterval(targetStamp.ns, other.stamp.ns, dX, dTheta, phiBetween, unusedQ, unusedB)) {
-        Row6xLiveMatrix fQ(kPoseTangentDim, dX);
-        fQ.noalias() = recon.fBaseLive * recon.qAdded;
-        Row6xLiveMatrix fQPhiT(kPoseTangentDim, dX);
-        fQPhiT.noalias() = fQ * phiBetween.transpose();
-        Matrix6d deltaPNewOther;
-        deltaPNewOther.noalias() = fQPhiT * other.causalFBaseLive.transpose();
-        storage_.addCrossSlotCovariance(storageSlot, other.storageSlot, deltaPNewOther);
-      }
+    const bool otherFirst = other.stamp.ns <= targetStamp.ns;
+    LiveStateMatrix covLowHigh;
+    if (!ckptRing_.integrateSharedNoise(recon.checkpointStampNs,
+                                        std::min(other.stamp.ns, targetStamp.ns),
+                                        std::max(other.stamp.ns, targetStamp.ns),
+                                        dX,
+                                        covLowHigh)) {
+      continue;
     }
+    const Row6xLiveMatrix & fLow = otherFirst ? other.causalFBaseLive : recon.fBaseLive;
+    const Row6xLiveMatrix & fHigh = otherFirst ? recon.fBaseLive : other.causalFBaseLive;
+    Row6xLiveMatrix fLowCov(kPoseTangentDim, dX);
+    fLowCov.noalias() = fLow * covLowHigh;
+    Matrix6d deltaLowHigh;
+    deltaLowHigh.noalias() = fLowCov * fHigh.transpose();
+    storage_.addCrossSlotCovariance(
+      otherFirst ? other.storageSlot : storageSlot, otherFirst ? storageSlot : other.storageSlot, deltaLowHigh);
   }
 }
 
@@ -1461,7 +1645,151 @@ inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
     return out;
   }
 
-  // Clone from live state (committed scan or causal IMU forward reconstruction from latest checkpoint).
+  if (liveStateStampNs_ == latestEndpoint_.stamp.ns && targetStamp.ns >= latestEndpoint_.stamp.ns) {
+    return pinFromLiveState(consumer, role, targetStamp, callerObsId);
+  }
+  // The live state has moved past the stamp: rebuild the base at its checkpoint and repeat on it what
+  // happened since.
+  PastPinPlan plan;
+  if (!preparePastPin(targetStamp, plan) || !replayPastPin(targetStamp, plan)) {
+    out.error = PinError::kTargetBeforeCheckpointHorizon;
+    return out;
+  }
+  return commitPastPin(consumer, role, targetStamp, callerObsId, plan);
+}
+
+inline bool FixedMapSkfCompanion::preparePastPin(const ClockStamp & targetStamp, PastPinPlan & plan)
+{
+  const int dX = storage_.liveDim();
+  const int dTheta = storage_.thetaDim();
+  const ScanCheckpoint * ckpt = nullptr;
+  const std::optional<ReconstructedEndpoint> recon = ckptRing_.reconstructAt(targetStamp.ns, exportEpoch_, &ckpt);
+  if (!recon.has_value() || ckpt == nullptr || replayLog_.find(exportEpoch_, ckpt->scanSequence) == nullptr) {
+    return false;
+  }
+  plan.checkpoint = ckpt;
+  plan.recon = *recon;
+  plan.fClone.resize(kPoseTangentDim, dX);
+  plan.fClone.noalias() = recon->fBaseLive * recon->phiFromCheckpoint;
+  plan.lClone.resize(kPoseTangentDim, dTheta);
+  plan.jSelf.resize(kPoseTangentDim, dTheta);
+  if (dTheta > 0) {
+    plan.lClone.noalias() = recon->fBaseLive * recon->deltaBTheta + recon->lBaseTheta;
+    plan.jSelf.noalias() = plan.fClone * ckpt->jL + plan.lClone;
+  }
+  Row6xLiveMatrix fQ(kPoseTangentDim, dX);
+  fQ.noalias() = recon->fBaseLive * recon->qAdded;
+  plan.qExtra.noalias() = fQ * recon->fBaseLive.transpose();
+
+  // The blocks a clone of the checkpoint's live state has: its own covariance and Cov(x_L, e_base).
+  Row6xLiveMatrix pNewL(kPoseTangentDim, dX);
+  pNewL.noalias() = plan.fClone * ckpt->pLl;
+  plan.pSelf.noalias() = plan.fClone * pNewL.transpose();
+  plan.pSelf = (0.5 * (plan.pSelf + plan.pSelf.transpose())).eval();
+  plan.column = pNewL.transpose();
+  return true;
+}
+
+// Repeats every frame from the base's checkpoint to the live state on the base's column, and collects
+// Cov(e_B, e_base) of every slot B on the way. False when a frame or a block is missing.
+inline bool FixedMapSkfCompanion::replayPastPin(const ClockStamp & targetStamp, PastPinPlan & plan)
+{
+  const std::uint64_t firstSeq = plan.checkpoint->scanSequence;
+  replay_.begin(storage_.totalSlotCapacity());
+  replay_.seedAnchors(*replayLog_.find(exportEpoch_, firstSeq), plan.fClone);
+  for (const CheckpointPinnedCross & entry : plan.checkpoint->pinnedCross) {
+    if (entry.active) {
+      Matrix6d basePin;
+      basePin.noalias() = plan.fClone * entry.pLPin;
+      replay_.setPin(entry.pinInstanceSeq, basePin.transpose());
+    }
+  }
+  if (targetStamp.ns == plan.recon.checkpointStampNs) {
+    replay_.keepColumn(firstSeq, plan.column);
+  }
+
+  const auto addSharedNoise = [this, &targetStamp, &plan](const PassivePredictOp & op, LiveBy6Matrix & column) {
+    LiveBy6Matrix delta;
+    if (sharedPinNoise(op, targetStamp.ns, plan.recon.fBaseLive, delta)) {
+      column += delta;
+    }
+  };
+  for (std::uint64_t seq = firstSeq; seq <= scanSequence_; ++seq) {
+    const PassiveReplayFrame * frame = replayLog_.find(exportEpoch_, seq);
+    if (frame == nullptr || !replay_.applyFrame(*frame, plan.column, addSharedNoise)) {
+      return false;
+    }
+    if (seq < scanSequence_) {
+      replay_.keepColumn(seq + 1, plan.column);
+    }
+  }
+
+  for (const std::uint16_t slot : storage_.activeSlots()) {
+    const bool known = storage_.slotKind(slot) == SlotKind::kPinnedBase
+                         ? replay_.pin(pins_.pinInstanceAtSlot(slot)) != nullptr
+                         : replay_.anchor(slot) != nullptr;
+    if (!known) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline PinOutcome FixedMapSkfCompanion::commitPastPin(const ConsumerId & consumer,
+                                                      ConsumerRole role,
+                                                      const ClockStamp & targetStamp,
+                                                      const ObservationId & callerObsId,
+                                                      const PastPinPlan & plan)
+{
+  PinOutcome out;
+  const SlotAllocResult alloc =
+    storage_.allocateClonedSlot(plan.fClone, plan.lClone, SlotKind::kPinnedBase, role == ConsumerRole::kYawTracker);
+  if (alloc.status != SlotAllocStatus::kOk) {
+    out.error = alloc.status == SlotAllocStatus::kTrackerSlotQuotaExceeded ? PinError::kTrackerSlotQuotaExceeded
+                                                                           : PinError::kPinCapacityExceeded;
+    return out;
+  }
+  const auto slot = static_cast<std::uint16_t>(alloc.slot);
+  // The clone just made is of the present live state; the base is of the checkpoint's.
+  storage_.overwriteSlotBlocks(slot, plan.pSelf, plan.jSelf, plan.column, [this](std::uint16_t other) {
+    return storage_.slotKind(other) == SlotKind::kPinnedBase ? *replay_.pin(pins_.pinInstanceAtSlot(other))
+                                                             : *replay_.anchor(other);
+  });
+  accumulateVirtualPinSharedNoise(slot, targetStamp, plan.qExtra, plan.recon);
+
+  out = pins_.registerNewPhysicalPin(consumer, role, callerObsId, slot, exportEpoch_, plan.recon.endpoint);
+  PinnedSlotEntry * phys =
+    out.error == PinError::kNone ? pins_.mutablePhysicalSlot(out.receipt.physicalSlotIndex) : nullptr;
+  if (phys == nullptr) {
+    return out;
+  }
+  phys->isVirtualPostCheckpoint = targetStamp.ns > plan.recon.checkpointStampNs;
+  phys->causalSharedNoiseFolded = liveStateStampNs_ >= targetStamp.ns;
+  phys->causalBaseScanSeq = plan.recon.checkpointScanSeq;
+  phys->causalBaseStampNs = plan.recon.checkpointStampNs;
+  phys->causalFBaseLive = plan.recon.fBaseLive;
+  phys->causalPhiFromBase = plan.recon.phiFromCheckpoint;
+
+  // The base enters the history as if pinned on time: its clone at the head of its frame, and its
+  // column in every checkpoint since.
+  replayLog_.find(exportEpoch_, plan.recon.checkpointScanSeq)
+    ->recordSlotClone(slot, phys->pinInstanceSeq, plan.fClone, true);
+  for (std::size_t i = 0; i < replay_.keptColumnCount(); ++i) {
+    if (ScanCheckpoint * ckpt = ckptRing_.findMutable(exportEpoch_, replay_.keptColumnScanSequence(i))) {
+      ckpt->recordPinnedCross(slot, phys->pinInstanceSeq, replay_.keptColumn(i));
+    }
+  }
+  return out;
+}
+
+// A base at or after the latest committed scan while the live state is still at that scan: a clone of
+// the live state, carried forward over the recorded IMU when the stamp is later.
+inline PinOutcome FixedMapSkfCompanion::pinFromLiveState(const ConsumerId & consumer,
+                                                         ConsumerRole role,
+                                                         const ClockStamp & targetStamp,
+                                                         const ObservationId & callerObsId)
+{
+  PinOutcome out;
   EndpointSummary pinEndpoint = latestEndpoint_;
   Row6xLiveMatrix fClone = latestFBaseLive_;
   JacobianThetaMatrix lClone = latestLBaseTheta_;
@@ -1492,6 +1820,7 @@ inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
   if (regOut.error == PinError::kNone) {
     PinnedSlotEntry * phys = pins_.mutablePhysicalSlot(regOut.receipt.physicalSlotIndex);
     if (phys != nullptr) {
+      replayLog_.current()->recordSlotClone(storageSlot, phys->pinInstanceSeq, fClone);
       if (reconOpt) {
         phys->isVirtualPostCheckpoint = true;
         phys->causalSharedNoiseFolded = false;
@@ -1499,7 +1828,6 @@ inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
         phys->causalBaseStampNs = reconOpt->checkpointStampNs;
         phys->causalFBaseLive = reconOpt->fBaseLive;
         phys->causalPhiFromBase = reconOpt->phiFromCheckpoint;
-        phys->causalQAddedFromBase = reconOpt->qAdded;
       } else if (ScanCheckpoint * latestCkpt = ckptRing_.latestMutable(); latestCkpt != nullptr) {
         phys->liveRevisionAtClone = liveRevision_;
         phys->causalBaseScanSeq = latestCkpt->scanSequence;
@@ -1518,14 +1846,31 @@ inline ReleaseStatus FixedMapSkfCompanion::releaseBase(const ConsumerId & consum
 {
   std::optional<RetiredPinIdentity> retired;
   const auto status = pins_.release(consumer, handleId, exportEpoch_, storage_, &retired);
-  auto * checkpoint = ckptRing_.latestMutable();
-  if (retired && checkpoint) {
-    for (auto & cross : checkpoint->pinnedCross) {
-      if (cross.storageSlot == retired->storageSlot && cross.pinInstanceSeq == retired->pinInstanceSeq)
-        cross.active = false;
-    }
+  if (retired) {
+    ckptRing_.dropPinnedCross(*retired);
   }
   return status;
+}
+
+inline std::size_t FixedMapSkfCompanion::reclaimSingleInstanceRoleSlots(ConsumerRole role,
+                                                                        const ConsumerId & activeConsumer) noexcept
+{
+  std::size_t released = 0;
+  if (!isSingleInstanceRole(role) || activeConsumer == ConsumerId{}) {
+    return released;
+  }
+  while (const PinHandleEntry * stale = pins_.findForeignRoleHandle(role, activeConsumer)) {
+    const ConsumerId owner = stale->consumer;
+    releaseBase(owner, stale->handleId);
+    ++released;
+  }
+  return released;
+}
+
+inline std::int64_t FixedMapSkfCompanion::pinHorizonFloorNs() const noexcept
+{
+  return std::max(epochStartStampNs_,
+                  std::max(ckptRing_.earliestStampNs(), completeThrough_.ns - kMaxCheckpointHistoryNs));
 }
 
 inline void FixedMapSkfCompanion::computeAvailability(Availability & outAvail,
@@ -1541,14 +1886,15 @@ inline void FixedMapSkfCompanion::computeAvailability(Availability & outAvail,
     outReason = UnavailableReason::kHistoryIncomplete;
     return;
   }
-  if (priorMapActive_) {
-    outAvail = Availability::kNotAvailable;
-    outReason = UnavailableReason::kPriorMapSourceUnknown;
-    return;
-  }
+  // LOST first: whatever else holds, a LOST front end has no evidence because it is LOST.
   if (health_ == FrontendHealth::kLost) {
     outAvail = Availability::kNotAvailable;
     outReason = UnavailableReason::kFrontendLost;
+    return;
+  }
+  if (priorMapActive_) {
+    outAvail = Availability::kNotAvailable;
+    outReason = UnavailableReason::kPriorMapSourceUnknown;
     return;
   }
   if (storage_.isOverflowLatched()) {
@@ -1635,9 +1981,13 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::buildPairwiseEvidence(const Endp
   ev.unavailableReason = UnavailableReason::kNone;
   ev.boundMethod = BoundMethod::kExactSpatialKeyframe;
   // Two endpoints that are one clone of the live state differ by exactly zero, so no source reaches the
-  // relative, modelled or not. Any other pair inherits what the live state carries.
+  // relative, modelled or not. Any other pair inherits what the live state carries, and nothing is known
+  // of it while the live state misses measurement updates of the main filter.
   if (sameLiveClone) {
     ev.stochasticRelationship = SourceRelationship::kKnown;
+    ev.stochasticBound.kind = BoundKind::kUnknown;
+  } else if (!cfg_.liveSourcesWitnessed) {
+    ev.stochasticRelationship = SourceRelationship::kUnknown;
     ev.stochasticBound.kind = BoundKind::kUnknown;
   } else {
     ev.stochasticRelationship = stochasticRelationship_;
@@ -1710,6 +2060,37 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToCurrent(std::uint
   return buildPairwiseEvidence(epA, latestEndpoint_, blocks, slotA->liveRevisionAtClone == liveRevision_);
 }
 
+/// Fills the blocks a state reconstructed from `ckpt` has of its own, its covariance and its parameter Jacobian, and
+/// returns its row map from the checkpoint's live state, F_B Phi_{B<-ckpt}.
+inline Row6xLiveMatrix reconstructedStateBlocks(const ReconstructedEndpoint & recon,
+                                                const ScanCheckpoint & ckpt,
+                                                int dTheta,
+                                                PairwiseSlotBlocks & blocks)
+{
+  const auto dX = static_cast<int>(recon.phiFromCheckpoint.rows());
+  Row6xLiveMatrix fLiveB(kPoseTangentDim, dX);
+  fLiveB.noalias() = recon.fBaseLive * recon.phiFromCheckpoint;
+  JacobianThetaMatrix lThetaB(kPoseTangentDim, dTheta);
+  if (dTheta > 0) {
+    lThetaB.noalias() = recon.fBaseLive * recon.deltaBTheta + recon.lBaseTheta;
+  }
+  Row6xLiveMatrix fQb(kPoseTangentDim, dX);
+  fQb.noalias() = recon.fBaseLive * recon.qAdded;
+  Matrix6d qExtraB;
+  qExtraB.noalias() = fQb * recon.fBaseLive.transpose();
+
+  Row6xLiveMatrix fBPll(kPoseTangentDim, dX);
+  fBPll.noalias() = fLiveB * ckpt.pLl;
+  Matrix6d pBB;
+  pBB.noalias() = fBPll * fLiveB.transpose() + qExtraB;
+  blocks.pBB = 0.5 * (pBB + pBB.transpose());
+  blocks.jB.resize(kPoseTangentDim, dTheta);
+  if (dTheta > 0) {
+    blocks.jB.noalias() = fLiveB * ckpt.jL + lThetaB;
+  }
+  return fLiveB;
+}
+
 inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64_t baseHandleId,
                                                                      const ClockStamp & targetStamp) const
 {
@@ -1743,41 +2124,19 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64
     return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
   }
 
-  const int dX = storage_.liveDim();
-  const int dTheta = storage_.thetaDim();
-  Row6xLiveMatrix fLiveB(kPoseTangentDim, dX);
-  fLiveB.noalias() = recon->fBaseLive * recon->phiFromCheckpoint;
-  JacobianThetaMatrix lThetaB(kPoseTangentDim, dTheta);
-  if (dTheta > 0) {
-    lThetaB.noalias() = recon->fBaseLive * recon->deltaBTheta + recon->lBaseTheta;
-  }
-  Row6xLiveMatrix fQb(kPoseTangentDim, dX);
-  fQb.noalias() = recon->fBaseLive * recon->qAdded;
-  Matrix6d qExtraB;
-  qExtraB.noalias() = fQb * recon->fBaseLive.transpose();
-
   PairwiseSlotBlocks blocks;
   if (!storage_.extractSingleSlotBlocks(slotA->storageSlot, blocks.pAA, blocks.jA)) {
     return makeUnavailableEvidence(health_, UnavailableReason::kSelfCheckFailed);
   }
-  Row6xLiveMatrix fBPll(kPoseTangentDim, dX);
-  fBPll.noalias() = fLiveB * ckpt->pLl;
-  Matrix6d pBB;
-  pBB.noalias() = fBPll * fLiveB.transpose() + qExtraB;
-  blocks.pBB = 0.5 * (pBB + pBB.transpose());
-  blocks.jB.resize(kPoseTangentDim, dTheta);
-  if (dTheta > 0) {
-    blocks.jB.noalias() = fLiveB * ckpt->jL + lThetaB;
-  }
+  const int dX = storage_.liveDim();
+  const Row6xLiveMatrix fLiveB = reconstructedStateBlocks(*recon, *ckpt, storage_.thetaDim(), blocks);
 
   if (slotA->isVirtualPostCheckpoint && slotA->causalBaseScanSeq == ckpt->scanSequence) {
-    // Both virtual pin A and target B stem causally from the same checkpoint without an intervening scan update.
-    // Exact cross-covariance includes shared IMU process noise on [t_ckpt, t_A]:
-    //   P_AB = F_A Phi_{A<-ckpt} P_LL(ckpt) Phi_{B<-ckpt}^T F_B^T + F_A Q_{ckpt->A} Phi_{B<-A}^T F_B^T.
-    LiveStateMatrix phiAToB;
-    LiveStateMatrix unusedQ;
-    LiveThetaMatrix unusedB;
-    if (!ckptRing_.integrateImuInterval(slotA->stamp.ns, targetStamp.ns, dX, dTheta, phiAToB, unusedQ, unusedB)) {
+    // Both virtual pin A and target B stem causally from the same checkpoint without an intervening scan update:
+    //   P_AB = F_A Phi_{A<-ckpt} P_LL(ckpt) Phi_{B<-ckpt}^T F_B^T + F_A Cov(n(t_A), n(t_B)) F_B^T,
+    // the second term being the IMU noise since the checkpoint that both carry.
+    LiveStateMatrix covAToB;
+    if (!ckptRing_.integrateSharedNoise(ckpt->endpoint.stamp.ns, slotA->stamp.ns, targetStamp.ns, dX, covAToB)) {
       return makeUnavailableEvidence(health_, UnavailableReason::kHistoryIncomplete);
     }
     Row6xLiveMatrix fLiveA(kPoseTangentDim, dX);
@@ -1786,11 +2145,9 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64
     fAPll.noalias() = fLiveA * ckpt->pLl;
     Matrix6d pAB;
     pAB.noalias() = fAPll * fLiveB.transpose();
-    Row6xLiveMatrix fAQ(kPoseTangentDim, dX);
-    fAQ.noalias() = slotA->causalFBaseLive * slotA->causalQAddedFromBase;
-    Row6xLiveMatrix fAQPhiT(kPoseTangentDim, dX);
-    fAQPhiT.noalias() = fAQ * phiAToB.transpose();
-    pAB.noalias() += fAQPhiT * recon->fBaseLive.transpose();
+    Row6xLiveMatrix fACov(kPoseTangentDim, dX);
+    fACov.noalias() = slotA->causalFBaseLive * covAToB;
+    pAB.noalias() += fACov * recon->fBaseLive.transpose();
     blocks.pAB = pAB;
   } else {
     // Historical checkpoint cached exact Cov(x_L(t_ckpt), e_A) for every active pinned slot (Q2=A).

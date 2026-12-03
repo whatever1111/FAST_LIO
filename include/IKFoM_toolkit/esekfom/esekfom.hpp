@@ -367,7 +367,6 @@ public:
     cov f_x_final;
 
     Matrix<scalar_type, m, process_noise_dof> f_w_ = f_w(x_, i_in);
-    Matrix<scalar_type, n, process_noise_dof> f_w_final;
     state x_before = x_;
     x_.oplus(f_, dt);
 
@@ -2120,6 +2119,9 @@ public:
 
   const state & get_x() const { return x_; }
   const cov & get_P() const { return P_; }
+  /// The last predict() over dt: P = F P F^T + (dt G) Q (dt G)^T with this F and this G.
+  const cov & predict_transition() const { return F_x1; }
+  const Matrix<scalar_type, n, process_noise_dof> & predict_noise_gain() const { return f_w_final; }
 
   /// Consider (Schmidt-Kalman) update for the rotation block at `index`: the next
   /// update_iterated_dyn_share_modified() applies `keep` to the rotation rows of its gain (u uᵀ keeps yaw only),
@@ -2145,6 +2147,7 @@ private:
   spMt f_x_1;
   spMt f_x_2;
   cov F_x1 = cov::Identity();
+  Matrix<scalar_type, n, process_noise_dof> f_w_final = Matrix<scalar_type, n, process_noise_dof>::Zero();
   cov F_x2 = cov::Identity();
   cov L_ = cov::Identity();
 

@@ -184,6 +184,18 @@ void FrontendParameters::declareBack(rclcpp::Node & node)
 {
   declareRunawayToPreprocess(node);
   declareImuGapToWheel(node);
+  declareCalibrationLedger(node);
+}
+
+void FrontendParameters::declareCalibrationLedger(rclcpp::Node & node)
+{
+  const OutputParameterSpecs output{};
+  FrontendParams::CalibrationLedger & ledger = values_.fe_calibration_ledger;
+  ledger.present = declareValue(node, output.fe_calibration_ledger_present);
+  ledger.ref_tag = declareValue(node, output.fe_calibration_ledger_ref_tag);
+  ledger.trans_m = declareValue(node, output.fe_calibration_ledger_trans_m);
+  ledger.rot_deg = declareValue(node, output.fe_calibration_ledger_rot_deg);
+  ledger.tau_s = declareValue(node, output.fe_calibration_ledger_tau_s);
 }
 
 void FrontendParameters::declareRunawayToPreprocess(rclcpp::Node & node)

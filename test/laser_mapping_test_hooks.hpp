@@ -3,6 +3,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 
 #include <array>
 #include <cassert>
@@ -72,6 +73,8 @@ extern std::function<bool(double)> initialBuildTakesNoPoint;
 extern std::function<bool(double)> resetBeforeReference;
 /// Read-only reset receipt: installed before/after, required-prior latch, retained pinned voxels.
 extern std::function<void(bool, bool, bool, std::size_t)> afterPriorMapReset;
+/// Seed witness committed into FrontendExportCompanionHost: scan_seq, map_generation, rotationOdom.
+extern std::function<void(std::uint64_t, std::uint32_t, const Eigen::Quaterniond &)> afterSeedWitness;
 /// Commit receipt: epoch, exact preservation of ba/bg/grav and estimator covariance across the epoch transition.
 extern std::function<void(std::uint64_t, bool)> afterLostRecoveryCommit;
 /// Every scan record, whether or not zupt_anchor_trace_en prints it.
@@ -126,19 +129,19 @@ struct HModelExit
 {
   double scan_end = 0.0;
   int call = 0;
-  bool valid = false;               ///< rows went to the filter
-  int effective = 0;                ///< rows
-  double mean_residual = 0.0;       ///< mean |residual| of the rows
-  double pos_eig_min = 0.0;         ///< the rows' position information sum(n n^T): smallest eigenvalue
-  double pos_eig_max = 0.0;         ///< largest eigenvalue
-  double pos_z_weak = 0.0;          ///< |z| of the weakest direction
+  bool valid = false;          ///< rows went to the filter
+  int effective = 0;           ///< rows
+  double mean_residual = 0.0;  ///< mean |residual| of the rows
+  double pos_eig_min = 0.0;    ///< the rows' position information sum(n n^T): smallest eigenvalue
+  double pos_eig_max = 0.0;    ///< largest eigenvalue
+  double pos_z_weak = 0.0;     ///< |z| of the weakest direction
   // The attitude hold was removed; its four fields keep the h_exit.v1 layout and stay false.
   bool hold_scene = false;
   bool hold_allowed = false;
   bool hold_rows = false;
   bool hold_info = false;
-  double rp_info_min = 0.0;         ///< roll/pitch information of the rows
-  bool rp_consider = false;         ///< the scan's update leaves roll/pitch to the gyro (lidar_consider_rp_en)
+  double rp_info_min = 0.0;  ///< roll/pitch information of the rows
+  bool rp_consider = false;  ///< the scan's update leaves roll/pitch to the gyro (lidar_consider_rp_en)
   // No floor conditions the rows; these seven fields keep the h_exit.v1 layout at their neutral values: nothing
   // engaged, unit shares and keep gains, zero eigenvalues and dose.
   bool degeneracy_engaged = false;

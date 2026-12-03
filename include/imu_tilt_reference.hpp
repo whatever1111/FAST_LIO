@@ -35,6 +35,13 @@ struct ImuTiltLegEdge
   bool stream_alive = false;
 };
 
+struct ImuTiltSample
+{
+  double t = 0.0;
+  Eigen::Vector3d gyro = Eigen::Vector3d::Zero();
+  Eigen::Vector3d accel = Eigen::Vector3d::Zero();
+};
+
 enum class ImuTiltWindowRejection
 {
   kNone,
@@ -81,12 +88,22 @@ public:
     initialised_ = true;
   }
 
+  void seedBoundarySample(double prop_time, const ImuTiltSample & last_sample)
+  {
+    last_sample_time_ = prop_time;
+    last_period_ = 0.0;
+    prev_sample_ = last_sample;
+    has_prev_sample_ = true;
+  }
+
   void propagate(const Eigen::Vector3d & gyro_prev,
                  const Eigen::Vector3d & gyro_cur,
                  const Eigen::Vector3d & accel_cur,
-                 double dt)
+                 double dt,
+                 bool count_sample = true,
+                 double bracket_dt = -1.0)
   {
-    if (!initialised_ || !std::isfinite(dt) || !(dt > 0.0))
+    if (!active() || !std::isfinite(dt) || !(dt > 0.0))
       return;
     last_sample_time_ += dt;
     last_period_ = 0.0;
@@ -96,15 +113,20 @@ public:
     last_rate_ = 0.5 * (gyro_prev + gyro_cur) - bias_;
     last_period_ = dt;
     const Eigen::Matrix3d rotation = rotationBack(last_rate_, dt).toRotationMatrix();
-    down_ = (rotation * down_).normalized();
     sum_ = rotation * sum_;
     start_edge_.velocity = rotation * start_edge_.velocity;
-    // The force average and the leg velocity difference span the same window.
-    sum_ += accel_cur;
-    if (samples_++ == 0)
-      first_sample_ = last_sample_time_;
-    last_sample_ = last_sample_time_;
+    // Time-weighted specific-force integral over the exact window span matching the leg velocity difference.
+    sum_ += accel_cur * dt;
+    duration_ += dt;
+    if (count_sample) {
+      if (samples_++ == 0)
+        first_sample_ = last_sample_time_;
+      last_sample_ = last_sample_time_;
+    }
+    if (!initialised_)
+      return;
 
+    down_ = (rotation * down_).normalized();
     const Eigen::Matrix3d pi = tiltProjector();
     Matrix6 phi = Matrix6::Identity();
     phi.topLeftCorner<3, 3>() = rotation;
@@ -112,15 +134,17 @@ public:
     cross << 0.0, -down_.z(), down_.y(), down_.z(), 0.0, -down_.x(), -down_.y(), down_.x(), 0.0;
     phi.topRightCorner<3, 3>() = -dt * cross;
     covariance_ = (phi * covariance_ * phi.transpose()).eval();
-    // Same per-sample gyr_cov and b_gyr_cov as the main filter.
-    covariance_.topLeftCorner<3, 3>() += (params_.gyr_cov * dt * dt) * pi;
-    covariance_.bottomRightCorner<3, 3>().diagonal().array() += params_.b_gyr_cov * dt * dt;
+    // Same per-sample gyr_cov and b_gyr_cov as the main filter; splitting one IMU bracket across scan boundaries
+    // preserves total h^2 process noise (dt_1 * h + dt_2 * h = h^2).
+    const double noise_dt2 = dt * (bracket_dt > 0.0 && std::isfinite(bracket_dt) ? bracket_dt : dt);
+    covariance_.topLeftCorner<3, 3>() += (params_.gyr_cov * noise_dt2) * pi;
+    covariance_.bottomRightCorner<3, 3>().diagonal().array() += params_.b_gyr_cov * noise_dt2;
     projectCovariance(pi);
   }
 
   void closeWindow(const ImuTiltLegEdge & edge_now, bool scan_static, double t)
   {
-    if (!initialised_)
+    if (!active())
       return;
     if (!has_window_start_) {
       resetWindow(edge_now, t);
@@ -142,6 +166,74 @@ public:
     resetWindow(edge_now, t);
   }
 
+  template<typename SampleRange>
+  void propagateScan(double scan_end_time, const SampleRange & samples, const ImuTiltSample * after_end = nullptr)
+  {
+    if (!active() || !std::isfinite(scan_end_time))
+      return;
+    for (const ImuTiltSample & s : samples) {
+      if (!std::isfinite(s.t))
+        continue;
+      if (!has_prev_sample_) {
+        if (has_window_start_ && s.t > window_start_) {
+          last_sample_time_ = window_start_;
+          propagate(s.gyro, s.gyro, s.accel, s.t - window_start_, true);
+        } else {
+          last_sample_time_ = s.t;
+        }
+        prev_sample_ = s;
+        has_prev_sample_ = true;
+        continue;
+      }
+      if (!(s.t > prev_sample_.t))
+        continue;
+      const double seg_begin = std::max(last_sample_time_, prev_sample_.t);
+      const double seg_end = std::min(scan_end_time, s.t);
+      if (seg_end > seg_begin) {
+        propagate(prev_sample_.gyro,
+                  s.gyro,
+                  0.5 * (prev_sample_.accel + s.accel),
+                  seg_end - seg_begin,
+                  s.t <= scan_end_time,
+                  s.t - prev_sample_.t);
+      }
+      if (s.t <= scan_end_time)
+        prev_sample_ = s;
+    }
+    if (has_prev_sample_ && scan_end_time > last_sample_time_) {
+      const double dt_tail = scan_end_time - last_sample_time_;
+      if (after_end && std::isfinite(after_end->t) && after_end->t > prev_sample_.t) {
+        propagate(prev_sample_.gyro,
+                  after_end->gyro,
+                  0.5 * (prev_sample_.accel + after_end->accel),
+                  dt_tail,
+                  false,
+                  after_end->t - prev_sample_.t);
+      } else {
+        propagate(prev_sample_.gyro, prev_sample_.gyro, prev_sample_.accel, dt_tail, false);
+      }
+    }
+  }
+
+  void invalidate()
+  {
+    if (!active())
+      return;
+    initialised_ = false;
+    last_rate_.setZero();
+    last_period_ = 0.0;
+    has_prev_sample_ = false;
+    prev_sample_ = {};
+    has_window_start_ = false;
+    resetWindow({}, 0.0);
+  }
+  void setLastSampleTime(double t)
+  {
+    last_sample_time_ = t;
+    last_period_ = 0.0;
+    has_prev_sample_ = false;
+  }
+  bool active() const { return params_.window_s > 0.0; }
   Eigen::Vector3d downBodyAt(double t) const
   {
     const double dt = std::clamp(t - last_sample_time_, 0.0, last_period_);
@@ -150,6 +242,7 @@ public:
   bool initialised() const { return initialised_; }
   const Eigen::Vector3d & bias() const { return bias_; }
   Eigen::Matrix<double, 6, 1> covarianceDiagonal() const { return covariance_.diagonal(); }
+  const Eigen::Matrix<double, 6, 6> & covariance() const { return covariance_; }
   const ImuTiltWindowDiagnostics & diagnostics() const { return diagnostics_; }
 
 private:
@@ -176,6 +269,7 @@ private:
   void resetWindow(const ImuTiltLegEdge & edge_now, double t)
   {
     sum_.setZero();
+    duration_ = 0.0;
     samples_ = 0;
     start_edge_ = edge_now;
     window_start_ = t;
@@ -185,10 +279,10 @@ private:
   ImuTiltWindowRejection updateWindow(const ImuTiltLegEdge & edge_now, double t)
   {
     using Rejection = ImuTiltWindowRejection;
-    if (samples_ < 20 || last_sample_ - first_sample_ < 0.7 * params_.window_s)
+    if (samples_ < 20 || !(duration_ > 0.0) || last_sample_ - first_sample_ < 0.7 * params_.window_s)
       return Rejection::kCoverage;
 
-    Eigen::Vector3d force = sum_ / static_cast<double>(samples_);
+    Eigen::Vector3d force = sum_ / duration_;
     double sigma_lin = 0.0;
     if (!window_static_) {
       if (!start_edge_.valid || !edge_now.valid || !edge_now.stream_alive)
@@ -212,12 +306,21 @@ private:
     if (!(g_ref > 1e-3 && norm > 1e-6 && std::abs(norm - g_ref) <= params_.accel_tol * g_ref))
       return Rejection::kMagnitude;
     const Eigen::Vector3d measurement = -force / norm;
+    const double sigma = levellingSigma(window_static_, params_.noise_static, params_.noise_moving);
+    const double noise = sigma * sigma + sigma_lin * sigma_lin;
+    if (!initialised_) {
+      down_ = measurement;
+      const double bias_var = std::max(covariance_.bottomRightCorner<3, 3>().diagonal().maxCoeff(), 1e-4);
+      covariance_.setZero();
+      covariance_.topLeftCorner<3, 3>() = noise * tiltProjector();
+      covariance_.bottomRightCorner<3, 3>().diagonal().setConstant(bias_var);
+      initialised_ = true;
+      return Rejection::kNone;
+    }
     diagnostics_.residual_angle = std::atan2(measurement.cross(down_).norm(), measurement.dot(down_));
     if ((measurement - down_).norm() > 0.5)
       return Rejection::kOutlier;
 
-    const double sigma = levellingSigma(window_static_, params_.noise_static, params_.noise_moving);
-    const double noise = sigma * sigma + sigma_lin * sigma_lin;
     const Eigen::Matrix3d pi = tiltProjector();
     const Eigen::Vector3d residual = pi * (measurement - down_);
     Eigen::Matrix3d innovation_cov = pi * covariance_.topLeftCorner<3, 3>() * pi;
@@ -247,8 +350,11 @@ private:
   Eigen::Vector3d last_rate_ = Eigen::Vector3d::Zero();
   double last_sample_time_ = 0.0;
   double last_period_ = 0.0;
+  bool has_prev_sample_ = false;
+  ImuTiltSample prev_sample_;
 
   Eigen::Vector3d sum_ = Eigen::Vector3d::Zero();
+  double duration_ = 0.0;
   ImuTiltLegEdge start_edge_;
   bool has_window_start_ = false;
   bool window_static_ = true;

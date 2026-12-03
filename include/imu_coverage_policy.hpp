@@ -33,7 +33,12 @@ struct ImuCoverageResult
 // The window begins at the estimator's last propagated time, which may be
 // earlier than this scan's first point. Include the retained previous IMU.
 template<class Stamps>
-ImuCoverageResult imuCoverage(double begin, double end, const Stamps & stamps, const ImuCoverageParams & params)
+ImuCoverageResult imuCoverage(double begin,
+                              double end,
+                              const Stamps & stamps,
+                              const ImuCoverageParams & params,
+                              bool has_after_end = false,
+                              double after_end_stamp = 0.0)
 {
   ImuCoverageResult result;
   if (!std::isfinite(begin) || !std::isfinite(end) || begin > end || !std::isfinite(params.max_gap_s) ||
@@ -55,6 +60,10 @@ ImuCoverageResult imuCoverage(double begin, double end, const Stamps & stamps, c
     }
     result.max_gap_s = std::max(result.max_gap_s, stamp - previous);
     previous = stamp;
+  }
+  if (has_after_end && std::isfinite(after_end_stamp) && std::max(begin, stamps.back()) < end &&
+      end < after_end_stamp) {
+    result.max_gap_s = std::max(result.max_gap_s, after_end_stamp - stamps.back());
   }
   result.start_extrapolation_s = std::max(0.0, stamps.front() - begin);
   result.end_extrapolation_s = std::max(0.0, end - stamps.back());

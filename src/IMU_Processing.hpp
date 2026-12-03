@@ -41,7 +41,10 @@
 
 #define MAX_INI_COUNT (10)
 
-const bool time_list(PointType &x, PointType &y) {return (x.curvature < y.curvature);};
+const bool time_list(PointType & x, PointType & y)
+{
+  return (x.curvature < y.curvature);
+};
 
 inline bool validImuForConsumption(const sensor_msgs::msg::Imu::ConstSharedPtr & imu)
 {
@@ -54,22 +57,22 @@ inline bool validImuForConsumption(const sensor_msgs::msg::Imu::ConstSharedPtr &
 /// *************IMU Process and undistortion
 class ImuProcess
 {
- public:
+public:
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
   ImuProcess();
   ~ImuProcess();
-  
+
   void Reset();
   // void Reset(double start_timestamp, const sensor_msgs::ImuConstPtr &lastimu);
-  void Reset(double start_timestamp, const sensor_msgs::msg::Imu::ConstSharedPtr &lastimu);
-  void set_extrinsic(const V3D &transl, const M3D &rot);
-  void set_extrinsic(const V3D &transl);
-  void set_extrinsic(const MD(4,4) &T);
-  void set_gyr_cov(const V3D &scaler);
-  void set_acc_cov(const V3D &scaler);
-  void set_gyr_bias_cov(const V3D &b_g);
-  void set_acc_bias_cov(const V3D &b_a);
+  void Reset(double start_timestamp, const sensor_msgs::msg::Imu::ConstSharedPtr & lastimu);
+  void set_extrinsic(const V3D & transl, const M3D & rot);
+  void set_extrinsic(const V3D & transl);
+  void set_extrinsic(const MD(4, 4) & T);
+  void set_gyr_cov(const V3D & scaler);
+  void set_acc_cov(const V3D & scaler);
+  void set_gyr_bias_cov(const V3D & b_g);
+  void set_acc_bias_cov(const V3D & b_a);
   Eigen::Matrix<double, 12, 12> Q;
   bool Process(const MeasureGroup & meas,
                esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
@@ -146,22 +149,30 @@ class ImuProcess
   double gravity_norm() const { return mean_acc.norm(); }
   void configureTiltReference(const fast_lio::ImuTiltReferenceParams & params) { tilt_reference_params_ = params; }
   const fast_lio::ImuTiltReference & tiltReference() const { return tilt_reference_; }
+  bool tiltReferenceActive() const { return tilt_reference_.active(); }
+  void invalidateTiltReference(const MeasureGroup * meas = nullptr)
+  {
+    tilt_reference_.invalidate();
+    if (meas && !meas->imu.empty() && tilt_reference_.active())
+      tilt_reference_.seedBoundarySample(meas->lidar_end_time, toTiltSample(*meas->imu.back()));
+  }
   void propagateTiltReference(const MeasureGroup & meas)
   {
-    if (!tilt_reference_.initialised())
+    if (!tilt_reference_.active())
       return;
-    for (const auto & imu : meas.imu) {
-      const double t = get_time_sec(imu->header.stamp);
-      const double dt = t - get_time_sec(tilt_last_imu_->header.stamp);
-      if (!(dt > 0.0))
-        continue;
-      const auto & prev = tilt_last_imu_->angular_velocity;
-      const auto & gyro = imu->angular_velocity;
-      const auto & accel = imu->linear_acceleration;
-      tilt_reference_.propagate(
-        V3D(prev.x, prev.y, prev.z), V3D(gyro.x, gyro.y, gyro.z), V3D(accel.x, accel.y, accel.z), dt);
-      tilt_last_imu_ = imu;
+    std::vector<fast_lio::ImuTiltSample> samples;
+    samples.reserve(meas.imu.size());
+    for (const auto & imu : meas.imu)
+      samples.push_back(toTiltSample(*imu));
+    fast_lio::ImuTiltSample after_sample;
+    const fast_lio::ImuTiltSample * after_ptr = nullptr;
+    double after_stamp = 0.0;
+    if (hasValidFrameTailImu(after_stamp)) {
+      after_sample = toTiltSample(*imu_after_end_);
+      after_sample.t = after_stamp;
+      after_ptr = &after_sample;
     }
+    tilt_reference_.propagateScan(meas.lidar_end_time, samples, after_ptr);
   }
   void closeTiltWindow(const fast_lio::ImuTiltLegEdge & edge, bool scan_static, double t)
   {
@@ -172,33 +183,45 @@ class ImuProcess
   const V3D & lidarTranslationForTest() const { return Lidar_T_wrt_IMU; }
 #endif
 
- private:
-   void initialiseTiltReference(const MeasureGroup & meas, bool timed_out)
-   {
-     if (!(tilt_reference_params_.window_s > 0.0))
-       return;
-     tilt_reference_params_.gravity_raw = gravity_norm();
-     tilt_last_imu_ = meas.imu.back();
-     tilt_reference_.initialise(
-       mean_acc, mean_gyr, !timed_out, tilt_reference_params_, get_time_sec(tilt_last_imu_->header.stamp));
-   }
-   fast_lio::ImuTiltReferenceParams tilt_reference_params_;
-   fast_lio::ImuTiltReference tilt_reference_;
-   sensor_msgs::msg::Imu::ConstSharedPtr tilt_last_imu_;
-   fast_lio::ScanHistoryAction
-   prepareHistoryCloud(const MeasureGroup & meas, PointCloudXYZI::Ptr & history_cloud, fast_lio::ProcessAudit * audit);
-   // Discard only the invalid initialization window. In particular, keep the
-   // consumed-scan guard and the initialization attempt clock.
-   void discardInitializationWindow()
-   {
-     init_static_gate_.reset();
-     b_first_frame_ = true;
-     init_iter_num = 0;
-     mean_acc.setZero();
-     mean_gyr.setZero();
-     cov_acc.setZero();
-     cov_gyr.setZero();
-   }
+private:
+  static fast_lio::ImuTiltSample toTiltSample(const sensor_msgs::msg::Imu & imu)
+  {
+    const auto & g = imu.angular_velocity;
+    const auto & a = imu.linear_acceleration;
+    return {get_time_sec(imu.header.stamp), V3D(g.x, g.y, g.z), V3D(a.x, a.y, a.z)};
+  }
+  void initialiseTiltReference(const MeasureGroup & meas, bool timed_out)
+  {
+    if (!(tilt_reference_params_.window_s > 0.0) || meas.imu.empty())
+      return;
+    tilt_reference_params_.gravity_raw = gravity_norm();
+    const double init_time = std::max(meas.lidar_end_time, get_time_sec(meas.imu.back()->header.stamp));
+    tilt_reference_.initialise(mean_acc, mean_gyr, !timed_out, tilt_reference_params_, init_time);
+    tilt_reference_.seedBoundarySample(init_time, toTiltSample(*meas.imu.back()));
+  }
+  fast_lio::ImuTiltReferenceParams tilt_reference_params_;
+  fast_lio::ImuTiltReference tilt_reference_;
+  fast_lio::ScanHistoryAction
+  prepareHistoryCloud(const MeasureGroup & meas, PointCloudXYZI::Ptr & history_cloud, fast_lio::ProcessAudit * audit);
+  bool hasValidFrameTailImu(double & stamp) const
+  {
+    if (!validImuForConsumption(imu_after_end_))
+      return false;
+    stamp = rclcpp::Time(imu_after_end_->header.stamp).seconds();
+    return true;
+  }
+  // Discard only the invalid initialization window. In particular, keep the
+  // consumed-scan guard and the initialization attempt clock.
+  void discardInitializationWindow()
+  {
+    init_static_gate_.reset();
+    b_first_frame_ = true;
+    init_iter_num = 0;
+    mean_acc.setZero();
+    mean_gyr.setZero();
+    cov_acc.setZero();
+    cov_gyr.setZero();
+  }
   fast_lio::ImuProcessOutcome
   IMU_init(const MeasureGroup & meas, esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state, std::size_t & N);
   void UndistortPcl(const MeasureGroup & meas,
@@ -223,7 +246,7 @@ class ImuProcess
   sensor_msgs::msg::Imu::ConstSharedPtr imu_after_end_;
   deque<sensor_msgs::msg::Imu::ConstSharedPtr> v_imu_;
   vector<Pose6D> IMUpose;
-  vector<M3D>    v_rot_pcl_;
+  vector<M3D> v_rot_pcl_;
   M3D Lidar_R_wrt_IMU;
   V3D Lidar_T_wrt_IMU;
   V3D mean_acc;
@@ -244,23 +267,22 @@ class ImuProcess
   std::uint64_t stale_output_reuse_count_ = 0;
   fast_lio::ImuFrameTailCounts frame_tail_counts_;
   std::size_t init_iter_num = 0;
-  bool   b_first_frame_ = true;
-  bool   imu_need_init_ = true;
+  bool b_first_frame_ = true;
+  bool imu_need_init_ = true;
 };
 
-ImuProcess::ImuProcess()
-    : b_first_frame_(true), imu_need_init_(true), start_timestamp_(-1)
+ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true), start_timestamp_(-1)
 {
   init_iter_num = 0;
   Q = process_noise_cov();
-  cov_acc       = V3D(0.1, 0.1, 0.1);
-  cov_gyr       = V3D(0.1, 0.1, 0.1);
-  cov_bias_gyr  = V3D(0.0001, 0.0001, 0.0001);
-  cov_bias_acc  = V3D(0.0001, 0.0001, 0.0001);
-  mean_acc      = V3D(0, 0, -1.0);
-  mean_gyr      = V3D(0, 0, 0);
-  angvel_last     = Zero3d;
-  acc_s_last      = Zero3d;
+  cov_acc = V3D(0.1, 0.1, 0.1);
+  cov_gyr = V3D(0.1, 0.1, 0.1);
+  cov_bias_gyr = V3D(0.0001, 0.0001, 0.0001);
+  cov_bias_acc = V3D(0.0001, 0.0001, 0.0001);
+  mean_acc = V3D(0, 0, -1.0);
+  mean_gyr = V3D(0, 0, 0);
+  angvel_last = Zero3d;
+  acc_s_last = Zero3d;
   Lidar_T_wrt_IMU = Zero3d;
   Lidar_R_wrt_IMU = Eye3d;
   last_imu_ = std::make_shared<sensor_msgs::msg::Imu>();
@@ -268,19 +290,18 @@ ImuProcess::ImuProcess()
 
 ImuProcess::~ImuProcess() {}
 
-void ImuProcess::Reset() 
+void ImuProcess::Reset()
 {
   // ROS_WARN("Reset ImuProcess");
-  mean_acc      = V3D(0, 0, -1.0);
-  mean_gyr      = V3D(0, 0, 0);
-  angvel_last       = Zero3d;
-  imu_need_init_    = true;
+  mean_acc = V3D(0, 0, -1.0);
+  mean_gyr = V3D(0, 0, 0);
+  angvel_last = Zero3d;
+  imu_need_init_ = true;
   tilt_reference_ = {};
-  tilt_last_imu_.reset();
-  start_timestamp_  = -1;
+  start_timestamp_ = -1;
   initialization_attempt_start_ = 0.0;
   has_initialization_attempt_start_ = false;
-  init_iter_num     = 0;
+  init_iter_num = 0;
   v_imu_.clear();
   IMUpose.clear();
   last_imu_ = std::make_shared<sensor_msgs::msg::Imu>();
@@ -297,40 +318,40 @@ void ImuProcess::Reset()
   acc_s_last = Zero3d;
 }
 
-void ImuProcess::set_extrinsic(const MD(4,4) &T)
+void ImuProcess::set_extrinsic(const MD(4, 4) & T)
 {
-  Lidar_T_wrt_IMU = T.block<3,1>(0,3);
-  Lidar_R_wrt_IMU = T.block<3,3>(0,0);
+  Lidar_T_wrt_IMU = T.block<3, 1>(0, 3);
+  Lidar_R_wrt_IMU = T.block<3, 3>(0, 0);
 }
 
-void ImuProcess::set_extrinsic(const V3D &transl)
+void ImuProcess::set_extrinsic(const V3D & transl)
 {
   Lidar_T_wrt_IMU = transl;
   Lidar_R_wrt_IMU.setIdentity();
 }
 
-void ImuProcess::set_extrinsic(const V3D &transl, const M3D &rot)
+void ImuProcess::set_extrinsic(const V3D & transl, const M3D & rot)
 {
   Lidar_T_wrt_IMU = transl;
   Lidar_R_wrt_IMU = rot;
 }
 
-void ImuProcess::set_gyr_cov(const V3D &scaler)
+void ImuProcess::set_gyr_cov(const V3D & scaler)
 {
   cov_gyr_scale = scaler;
 }
 
-void ImuProcess::set_acc_cov(const V3D &scaler)
+void ImuProcess::set_acc_cov(const V3D & scaler)
 {
   cov_acc_scale = scaler;
 }
 
-void ImuProcess::set_gyr_bias_cov(const V3D &b_g)
+void ImuProcess::set_gyr_bias_cov(const V3D & b_g)
 {
   cov_bias_gyr = b_g;
 }
 
-void ImuProcess::set_acc_bias_cov(const V3D &b_a)
+void ImuProcess::set_acc_bias_cov(const V3D & b_a)
 {
   cov_bias_acc = b_a;
 }
@@ -341,11 +362,10 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
 {
   /** 1. initializing the gravity, gyro bias, acc and gyro covariance
    ** 2. normalize the acceleration measurenments to unit gravity **/
-  
+
   V3D cur_acc, cur_gyr;
-  
-  if (b_first_frame_)
-  {
+
+  if (b_first_frame_) {
     // A new statistics window is not a new startup attempt. In particular,
     // retain the timeout origin and the consumed-scan cursor across retries.
     discardInitializationWindow();
@@ -354,14 +374,13 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
     first_lidar_time = meas.lidar_beg_time;
   }
 
-  for (const auto &imu : meas.imu)
-  {
-    const auto &imu_acc = imu->linear_acceleration;
-    const auto &gyr_acc = imu->angular_velocity;
+  for (const auto & imu : meas.imu) {
+    const auto & imu_acc = imu->linear_acceleration;
+    const auto & gyr_acc = imu->angular_velocity;
     cur_acc << imu_acc.x, imu_acc.y, imu_acc.z;
     cur_gyr << gyr_acc.x, gyr_acc.y, gyr_acc.z;
 
-    ++N; // inclusive sample count for both independent vector statistics
+    ++N;  // inclusive sample count for both independent vector statistics
     fast_lio::updatePopulationMoments(cur_acc, N, mean_acc, cov_acc);
     fast_lio::updatePopulationMoments(cur_gyr, N, mean_gyr, cov_gyr);
   }
@@ -375,25 +394,24 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
   // Gravity alignment: rotate world frame so Z-axis aligns with gravity.
   // This prevents gravity-accelerometer bias coupling instability when
   // IMU is mounted at a tilt angle relative to the horizon.
-  Eigen::Quaterniond gravity_align = Eigen::Quaterniond::FromTwoVectors(
-      mean_acc, Eigen::Vector3d::UnitZ());
+  Eigen::Quaterniond gravity_align = Eigen::Quaterniond::FromTwoVectors(mean_acc, Eigen::Vector3d::UnitZ());
   V3D aligned_acc = gravity_align * mean_acc;
 
-  init_state.rot  = SO3(gravity_align);
-  init_state.grav = S2(- aligned_acc / aligned_acc.norm() * fast_lio::G_m_s2);
+  init_state.rot = SO3(gravity_align);
+  init_state.grav = S2(-aligned_acc / aligned_acc.norm() * fast_lio::G_m_s2);
   // get_f subtracts bg directly from the incoming IMU/body-frame gyro.
   // Gravity alignment changes the world orientation, not the gyro input frame.
-  init_state.bg   = mean_gyr;
+  init_state.bg = mean_gyr;
   init_state.offset_T_L_I = Lidar_T_wrt_IMU;
   init_state.offset_R_L_I = Lidar_R_wrt_IMU;
 
   esekfom::esekf<state_ikfom, 12, input_ikfom>::cov init_P = kf_state.get_P();
   init_P.setIdentity();
-  init_P(6,6) = init_P(7,7) = init_P(8,8) = 0.00001;
-  init_P(9,9) = init_P(10,10) = init_P(11,11) = 0.00001;
-  init_P(15,15) = init_P(16,16) = init_P(17,17) = 0.0001;
-  init_P(18,18) = init_P(19,19) = init_P(20,20) = 0.001;
-  init_P(21,21) = init_P(22,22) = 0.00001; 
+  init_P(6, 6) = init_P(7, 7) = init_P(8, 8) = 0.00001;
+  init_P(9, 9) = init_P(10, 10) = init_P(11, 11) = 0.00001;
+  init_P(15, 15) = init_P(16, 16) = init_P(17, 17) = 0.0001;
+  init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = 0.001;
+  init_P(21, 21) = init_P(22, 22) = 0.00001;
   if (!fast_lio::finiteInitializationState(init_state) || !init_P.allFinite())
     return {fast_lio::ImuDisposition::kCommitted, fast_lio::ImuProcessReason::kInitializationInvalidState};
   kf_state.change_x(init_state);
@@ -524,11 +542,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   /*** add the imu of the last frame-tail to the of current frame-head ***/
   auto v_imu = meas.imu;
   v_imu.push_front(last_imu_);
-  const double &imu_beg_time = rclcpp::Time(v_imu.front()->header.stamp).seconds();
-  const double &imu_end_time = rclcpp::Time(v_imu.back()->header.stamp).seconds();
-  const double &pcl_beg_time = meas.lidar_beg_time;
-  const double &pcl_end_time = meas.lidar_end_time;
-  
+  const double & imu_beg_time = rclcpp::Time(v_imu.front()->header.stamp).seconds();
+  const double & imu_end_time = rclcpp::Time(v_imu.back()->header.stamp).seconds();
+  const double & pcl_beg_time = meas.lidar_beg_time;
+  const double & pcl_end_time = meas.lidar_end_time;
+
   /*** sort point clouds by offset time ***/
   pcl_out = working_cloud;
   sort(pcl_out.points.begin(), pcl_out.points.end(), time_list);
@@ -579,16 +597,13 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   // A gap that covers the start of this scan (the scans in between had an empty IMU window and were dropped): carry
   // the state to the scan start first, so that the first deskew pose is where the platform was at pcl_beg_time and
   // not where it was when the last processed scan ended (0826: 0.9 s and 1.1 m earlier).
-  if (gap_params.enabled && prop_time > 0.0 && prop_time < pcl_beg_time)
-  {
-    for (size_t i = 1; i < v_imu.size(); ++i)
-    {
+  if (gap_params.enabled && prop_time > 0.0 && prop_time < pcl_beg_time) {
+    for (size_t i = 1; i < v_imu.size(); ++i) {
       const double first_stamp = rclcpp::Time(v_imu[i]->header.stamp).seconds();
       if (first_stamp < prop_time)
         continue;
       const double before_stamp = rclcpp::Time(v_imu[i - 1]->header.stamp).seconds();
-      if (first_stamp > pcl_beg_time && fast_lio::isImuGap(first_stamp - before_stamp, gap_params))
-      {
+      if (first_stamp > pcl_beg_time && fast_lio::isImuGap(first_stamp - before_stamp, gap_params)) {
         const auto & w0 = v_imu[i - 1]->angular_velocity;
         const auto & w1 = v_imu[i]->angular_velocity;
         const V3D gyro_avr(0.5 * (w0.x + w1.x), 0.5 * (w0.y + w1.y), 0.5 * (w0.z + w1.z));
@@ -610,57 +625,52 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
       break;
     }
   }
-  IMUpose.push_back(set_pose6d(prop_time - pcl_beg_time, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
-  for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++)
-  {
-    auto &&head = *(it_imu);
-    auto &&tail = *(it_imu + 1);
+  IMUpose.push_back(set_pose6d(
+    prop_time - pcl_beg_time, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
+  for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
+    auto && head = *(it_imu);
+    auto && tail = *(it_imu + 1);
 
     double tail_stamp = rclcpp::Time(tail->header.stamp).seconds();
     double head_stamp = rclcpp::Time(head->header.stamp).seconds();
 
-    if (tail_stamp <= prop_time)    continue;
-    
-    angvel_avr<<0.5 * (head->angular_velocity.x + tail->angular_velocity.x),
-                0.5 * (head->angular_velocity.y + tail->angular_velocity.y),
-                0.5 * (head->angular_velocity.z + tail->angular_velocity.z);
-    acc_avr   <<0.5 * (head->linear_acceleration.x + tail->linear_acceleration.x),
-                0.5 * (head->linear_acceleration.y + tail->linear_acceleration.y),
-                0.5 * (head->linear_acceleration.z + tail->linear_acceleration.z);
+    if (tail_stamp <= prop_time)
+      continue;
+
+    angvel_avr << 0.5 * (head->angular_velocity.x + tail->angular_velocity.x),
+      0.5 * (head->angular_velocity.y + tail->angular_velocity.y),
+      0.5 * (head->angular_velocity.z + tail->angular_velocity.z);
+    acc_avr << 0.5 * (head->linear_acceleration.x + tail->linear_acceleration.x),
+      0.5 * (head->linear_acceleration.y + tail->linear_acceleration.y),
+      0.5 * (head->linear_acceleration.z + tail->linear_acceleration.z);
 
     if (runtime_log_en && fout_imu.is_open()) {
-      fout_imu << setw(10) << rclcpp::Time(head->header.stamp).seconds() - first_lidar_time
-               << " " << angvel_avr.transpose() << " " << acc_avr.transpose() << endl;
+      fout_imu << setw(10) << rclcpp::Time(head->header.stamp).seconds() - first_lidar_time << " "
+               << angvel_avr.transpose() << " " << acc_avr.transpose() << endl;
     }
 
-    acc_avr     = acc_avr * fast_lio::G_m_s2 / mean_acc.norm(); // - state_inout.ba;
+    acc_avr = acc_avr * fast_lio::G_m_s2 / mean_acc.norm();  // - state_inout.ba;
 
-    if(head_stamp < prop_time)
-    {
+    if (head_stamp < prop_time) {
       dt = tail_stamp - prop_time;
       // dt = tail->header.stamp.toSec() - pcl_beg_time;
-    }
-    else
-    {
+    } else {
       dt = tail_stamp - head_stamp;
     }
-    
+
     const bool gap = fast_lio::isImuGap(tail_stamp - head_stamp, gap_params);
     Q.block<3, 3>(0, 0).diagonal() = cov_gyr;
     Q.block<3, 3>(3, 3).diagonal() = cov_acc;
     Q.block<3, 3>(6, 6).diagonal() = cov_bias_gyr;
     Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
-    if (gap)
-    {
+    if (gap) {
       // Gyro average as upstream; the bracketing accelerometer mean is NOT integrated over the gap.
       in = gap_input(angvel_avr);
       integration_ledger_.observe(std::max(prop_time, head_stamp), tail_stamp);
       kf_state.predict(dt, Q, in);
       gap_run += std::max(dt, 0.0);
       gap_interval = std::max(gap_interval, tail_stamp - head_stamp);
-    }
-    else
-    {
+    } else {
       close_gap();
       in.acc = acc_avr;
       in.gyro = angvel_avr;
@@ -672,20 +682,17 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     /* save the poses at each IMU measurements */
     imu_state = kf_state.get_x();
     angvel_last = angvel_avr - imu_state.bg;
-    if (gap)
-    {
+    if (gap) {
       acc_s_last = Zero3d;  // the held velocity: no world acceleration inside the gap, for the deskew as well
-    }
-    else
-    {
-      acc_s_last  = imu_state.rot * (acc_avr - imu_state.ba);
-      for(int i=0; i<3; i++)
-      {
+    } else {
+      acc_s_last = imu_state.rot * (acc_avr - imu_state.ba);
+      for (int i = 0; i < 3; i++) {
         acc_s_last[i] += imu_state.grav[i];
       }
     }
-    double &&offs_t = tail_stamp - pcl_beg_time;
-    IMUpose.push_back(set_pose6d(offs_t, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
+    double && offs_t = tail_stamp - pcl_beg_time;
+    IMUpose.push_back(
+      set_pose6d(offs_t, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
   }
 
   integrateFrameTail(
@@ -700,17 +707,19 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   // to the preceding segment (head < t <= tail); only the earliest head is
   // included. The final segment retains unbounded extrapolation past its tail.
   const int n_pts = static_cast<int>(pcl_out.points.size());
-  if (n_pts == 0) return;
+  if (n_pts == 0)
+    return;
   const int n_seg = static_cast<int>(IMUpose.size()) - 1;
-  if (n_seg < 1) return;
+  if (n_seg < 1)
+    return;
   std::vector<double> seg_head_t(IMUpose.size());
-  for (size_t j = 0; j < IMUpose.size(); j++) seg_head_t[j] = IMUpose[j].offset_time;
+  for (size_t j = 0; j < IMUpose.size(); j++)
+    seg_head_t[j] = IMUpose[j].offset_time;
   std::vector<M3D, Eigen::aligned_allocator<M3D>> seg_R(n_seg);
   std::vector<V3D, Eigen::aligned_allocator<V3D>> seg_vel(n_seg), seg_pos(n_seg), seg_acc(n_seg), seg_gyr(n_seg);
-  for (int j = 0; j < n_seg; j++)
-  {
-    const auto &head = IMUpose[j];
-    const auto &tail = IMUpose[j + 1];
+  for (int j = 0; j < n_seg; j++) {
+    const auto & head = IMUpose[j];
+    const auto & tail = IMUpose[j + 1];
     seg_R[j] << MAT_FROM_ARRAY(head.rot);
     seg_vel[j] << VEC_FROM_ARRAY(head.vel);
     seg_pos[j] << VEC_FROM_ARRAY(head.pos);
@@ -729,16 +738,14 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   const M3D M_fold = R_li.transpose() * imu_state.rot.conjugate().toRotationMatrix();
   const V3D c_li = R_li.transpose() * t_li;
   std::vector<M3D, Eigen::aligned_allocator<M3D>> segA0(n_seg), segA1(n_seg), segA2(n_seg);
-  std::vector<V3D, Eigen::aligned_allocator<V3D>> segd0(n_seg), segd1(n_seg), segd2(n_seg),
-    segU(n_seg), segV(n_seg), segAcc(n_seg);
+  std::vector<V3D, Eigen::aligned_allocator<V3D>> segd0(n_seg), segd1(n_seg), segd2(n_seg), segU(n_seg), segV(n_seg),
+    segAcc(n_seg);
   std::vector<double> seg_w(n_seg);
-  for (int j = 0; j < n_seg; j++)
-  {
+  for (int j = 0; j < n_seg; j++) {
     const double w = seg_gyr[j].norm();
     seg_w[j] = w;
     M3D K = M3D::Zero();
-    if (w > 1e-7)
-    {
+    if (w > 1e-7) {
       const V3D axis = seg_gyr[j] / w;
       K << SKEW_SYM_MATRX(axis);
     }
@@ -759,26 +766,25 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   std::vector<int> seg_of(n_pts);
   {
     int p = n_pts - 1;
-    for (int j = n_seg; j >= 1 && p >= 0; j--)
-    {
+    for (int j = n_seg; j >= 1 && p >= 0; j--) {
       const double head_t = seg_head_t[j - 1];
       while (p >= 0 && (pcl_out.points[p].curvature / double(1000) > head_t ||
-                        (j == 1 && pcl_out.points[p].curvature / double(1000) == head_t)))
-      {
+                        (j == 1 && pcl_out.points[p].curvature / double(1000) == head_t))) {
         seg_of[p] = j - 1;
         --p;
       }
     }
-    for (; p >= 0; --p) seg_of[p] = -1;  // earlier than available history (rejected by Process)
+    for (; p >= 0; --p)
+      seg_of[p] = -1;  // earlier than available history (rejected by Process)
   }
 #ifdef MP_EN
-  #pragma omp parallel for
+#pragma omp parallel for
 #endif
-  for (int i = 0; i < n_pts; i++)
-  {
-    auto &pt = pcl_out.points[i];
+  for (int i = 0; i < n_pts; i++) {
+    auto & pt = pcl_out.points[i];
     const int s = seg_of[i];
-    if (s < 0) continue;
+    if (s < 0)
+      continue;
     const double t = pt.curvature / double(1000);
     const double dt_i = t - seg_head_t[s];
 
@@ -789,22 +795,18 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
      * gyro/dt honest. */
     const double th = seg_w[s] * dt_i;
     double sn, vers;
-    if (std::fabs(th) < 0.1)
-    {
+    if (std::fabs(th) < 0.1) {
       const double th2 = th * th;
       sn = th * (1.0 - th2 * (1.0 / 6.0 - th2 * (1.0 / 120.0)));
       vers = th2 * (0.5 - th2 * (1.0 / 24.0 - th2 * (1.0 / 720.0)));
-    }
-    else
-    {
+    } else {
       sn = std::sin(th);
       vers = 1.0 - std::cos(th);
     }
 
     const V3D P_i(pt.x, pt.y, pt.z);
-    const V3D P_compensate = segA0[s] * P_i + sn * (segA1[s] * P_i) + vers * (segA2[s] * P_i)
-                           + segd0[s] + sn * segd1[s] + vers * segd2[s]
-                           + segU[s] + dt_i * segV[s] + (dt_i * dt_i) * segAcc[s];
+    const V3D P_compensate = segA0[s] * P_i + sn * (segA1[s] * P_i) + vers * (segA2[s] * P_i) + segd0[s] +
+                             sn * segd1[s] + vers * segd2[s] + segU[s] + dt_i * segV[s] + (dt_i * dt_i) * segAcc[s];
 
     pt.x = P_compensate(0);
     pt.y = P_compensate(1);
@@ -850,7 +852,7 @@ bool ImuProcess::Process(const MeasureGroup & meas,
 {
   if (audit)
     fast_lio::beginProcessAudit(*audit, meas.lidar ? meas.lidar->size() : 0, lastProcessedEnd());
-  double t1,t2,t3;
+  double t1, t2, t3;
   t1 = omp_get_wtime();
 
   last_status_ = ProcessStatus::kRejected;
@@ -897,8 +899,7 @@ bool ImuProcess::Process(const MeasureGroup & meas,
     }
   }
 
-  if (imu_need_init_)
-  {
+  if (imu_need_init_) {
     if (!has_initialization_attempt_start_) {
       initialization_attempt_start_ = meas.lidar_beg_time;
       has_initialization_attempt_start_ = true;
@@ -907,8 +908,8 @@ bool ImuProcess::Process(const MeasureGroup & meas,
     const bool valid_init = initialization.reason == fast_lio::ImuProcessReason::kInitializationAccumulated;
 
     imu_need_init_ = true;
-    
-    last_imu_   = meas.imu.back();
+
+    last_imu_ = meas.imu.back();
     last_lidar_end_time_ = meas.lidar_end_time;
     scan_consumption_.commit(meas.lidar_end_time);
     integration_ledger_.anchor(meas.lidar_end_time);
@@ -948,8 +949,8 @@ bool ImuProcess::Process(const MeasureGroup & meas,
         initialization_degraded_ = true;
       if ((timed_out && still_ratio > init_still_tol) || sustained == fast_lio::ImuStaticInitDecision::kDegraded)
         std::cerr << "[IMU-INIT] WARN still-gate timeout after " << init_still_timeout_s
-                  << " s — initializing from a MOVING mean (gravity may be tilted; scatter "
-                  << still_ratio << ")" << std::endl;
+                  << " s — initializing from a MOVING mean (gravity may be tilted; scatter " << still_ratio << ")"
+                  << std::endl;
       cov_acc *= pow(fast_lio::G_m_s2 / mean_acc.norm(), 2);
       imu_need_init_ = false;
       initialiseTiltReference(meas, timed_out);
@@ -959,7 +960,8 @@ bool ImuProcess::Process(const MeasureGroup & meas,
       std::cout << "IMU Initial Done" << std::endl;
       // ROS_INFO("IMU Initial Done: Gravity: %.4f %.4f %.4f %.4f; state.bias_g: %.4f %.4f %.4f; acc covarience: %.8f %.8f %.8f; gry covarience: %.8f %.8f %.8f",\
       //          imu_state.grav[0], imu_state.grav[1], imu_state.grav[2], mean_acc.norm(), cov_bias_gyr[0], cov_bias_gyr[1], cov_bias_gyr[2], cov_acc[0], cov_acc[1], cov_acc[2], cov_gyr[0], cov_gyr[1], cov_gyr[2]);
-      if (runtime_log_en) fout_imu.open(DEBUG_FILE_DIR("imu.txt"),ios::out);
+      if (runtime_log_en)
+        fout_imu.open(DEBUG_FILE_DIR("imu.txt"), ios::out);
     }
 
     return finish(fast_lio::ImuDisposition::kCommitted,
@@ -984,7 +986,10 @@ bool ImuProcess::Process(const MeasureGroup & meas,
   fast_lio::ImuCoverageParams limits = coverage_params;
   if (gap_params.enabled && gap_params.empty_scans && limits.max_gap_s > 0.0 && limits.max_extrapolation_s > 0.0)
     limits.max_extrapolation_s = std::max(limits.max_extrapolation_s, limits.max_gap_s);
-  coverage_result = fast_lio::imuCoverage(last_lidar_end_time_, meas.lidar_end_time, imu_stamps, limits);
+  double after_stamp = 0.0;
+  const bool has_after = hasValidFrameTailImu(after_stamp);
+  coverage_result =
+    fast_lio::imuCoverage(last_lidar_end_time_, meas.lidar_end_time, imu_stamps, limits, has_after, after_stamp);
   if (!coverage_result.covered()) {
     // Missing motion cannot be recovered by integrating across the gap. Hold
     // the state, rebase ONLY the input cursor and require caller-side map
@@ -1016,7 +1021,7 @@ bool ImuProcess::Process(const MeasureGroup & meas,
 
   t2 = omp_get_wtime();
   t3 = omp_get_wtime();
-  
+
   // cout<<"[ IMU Process ]: Time: "<<t3 - t1<<endl;
   last_status_ = ProcessStatus::kProcessed;
   const bool output = !cur_pcl_un_->empty();

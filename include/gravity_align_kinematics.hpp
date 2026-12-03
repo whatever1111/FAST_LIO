@@ -38,8 +38,8 @@ struct LevellingWindowScan
   double t_end = 0.0;    ///< s; lidar_end_time of this scan
   Eigen::Vector3d v_start = Eigen::Vector3d::Zero();  ///< body-frame velocity at t_start (m/s)
   Eigen::Vector3d v_end = Eigen::Vector3d::Zero();    ///< body-frame velocity at t_end (m/s)
-  double var_start = 0.0;  ///< trace of the velocity covariance block at t_start ((m/s)²)
-  double var_end = 0.0;    ///< trace of the velocity covariance block at t_end ((m/s)²)
+  double var_start = 0.0;                             ///< trace of the velocity covariance block at t_start ((m/s)²)
+  double var_end = 0.0;                               ///< trace of the velocity covariance block at t_end ((m/s)²)
   bool velocity_overwritten = false;  ///< an edge without a velocity measurement (no fresh leg sample at either end)
 };
 
@@ -64,8 +64,8 @@ inline LinearAccelerationTerm linearAccelerationTerm(const LevellingWindowScan &
   LinearAccelerationTerm term;
   const double span = newest.t_end - oldest.t_start;
   const bool finite = std::isfinite(span) && std::isfinite(gravity) && std::isfinite(sigma_scale) &&
-                      oldest.v_start.allFinite() && newest.v_end.allFinite() &&
-                      std::isfinite(oldest.var_start) && std::isfinite(newest.var_end);
+                      oldest.v_start.allFinite() && newest.v_end.allFinite() && std::isfinite(oldest.var_start) &&
+                      std::isfinite(newest.var_end);
   if (!finite || oldest.velocity_overwritten || newest.velocity_overwritten || span <= 0.0 || gravity <= 0.0 ||
       sigma_scale < 0.0) {
     return term;
@@ -161,6 +161,35 @@ levellingPrediction(const Eigen::Vector3d & up_body, const Eigen::Vector3d & bia
 inline Eigen::Matrix3d levellingBiasJacobian(const Eigen::Vector3d & up_body, double gravity)
 {
   return projectionAcross(up_body) / gravity;
+}
+
+/// ∂ levellingPrediction / ∂up_body: (1 − uᵀb/G)I − u·bᵀ/G.
+inline Eigen::Matrix3d
+levellingUpJacobian(const Eigen::Vector3d & up_body, const Eigen::Vector3d & bias, double gravity)
+{
+  return (1.0 - up_body.dot(bias) / gravity) * Eigen::Matrix3d::Identity() - (up_body * bias.transpose()) / gravity;
+}
+
+/// ∂ levellingPrediction / ∂δθ for right-perturbation R_new = R · Exp(δθ), where up_body = Rᵀ u_world: A · [up_body]×.
+inline Eigen::Matrix3d
+levellingAttitudeJacobian(const Eigen::Vector3d & up_body, const Eigen::Vector3d & bias, double gravity)
+{
+  Eigen::Matrix3d cross;
+  cross << 0.0, -up_body.z(), up_body.y(), up_body.z(), 0.0, -up_body.x(), -up_body.y(), up_body.x(), 0.0;
+  return levellingUpJacobian(up_body, bias, gravity) * cross;
+}
+
+/// ∂ levellingPrediction / ∂δγ for S² gravity perturbation δg = M(g) · δγ, g_norm = ‖g‖: −(1/g_norm) · A · Rᵀ · M(g).
+inline Eigen::Matrix<double, 3, 2> levellingGravityJacobian(const Eigen::Vector3d & up_body,
+                                                            const Eigen::Vector3d & bias,
+                                                            double gravity,
+                                                            const Eigen::Matrix3d & R_world_body,
+                                                            const Eigen::Matrix<double, 3, 2> & s2_mx,
+                                                            double grav_norm)
+{
+  if (!(grav_norm > 1e-6))
+    return Eigen::Matrix<double, 3, 2>::Zero();
+  return -(1.0 / grav_norm) * levellingUpJacobian(up_body, bias, gravity) * R_world_body.transpose() * s2_mx;
 }
 
 }  // namespace fast_lio

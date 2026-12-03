@@ -30,6 +30,7 @@
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
 #include <pcl_conversions/pcl_conversions.h>
@@ -50,9 +51,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fast_lio_interfaces/lidar_custody_ros.hpp>
 #include <fast_lio_interfaces/msg/frontend_observation.hpp>
+#include <fast_lio_interfaces/msg/lidar_window.hpp>
+#include <fast_lio_interfaces/msg/lidar_window_ack.hpp>
 #include <fast_lio_interfaces/msg/reference_health.hpp>
+#include <fast_lio_interfaces/srv/bind_lidar_custody.hpp>
 #include <fstream>
+#include <future>
 #include <gtest/gtest.h>
 #include <limits>
 #include <map>
@@ -68,6 +74,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -5069,6 +5076,737 @@ TEST(AnchorLifecycleInputs, AnInputClockFaultShutsTheNodeDownOnlyUnderFaultExit)
     EXPECT_EQ(counterValue(r, "time_epoch"), "1");
     EXPECT_EQ(r.context_ok != 0, policy == "hold");
   }
+}
+
+namespace
+{
+struct FaultPathResult
+{
+  std::string error;
+  bool context_ok = false;
+  bool input_faulted = false;
+  std::size_t lidar_queued = 0;
+  std::size_t imu_queued = 0;
+  std::uint64_t time_epoch_events = 0;
+  std::string last_custody_failure;
+};
+
+enum class FaultPathMode
+{
+  kOfflineEmptyStep,
+  kPausedSimClock,
+  kCustodyThenImuRollback,
+  kImuRollbackThenCustody,
+  kCustodyValidEpochRejected,
+};
+
+FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy)
+{
+  FaultPathResult out;
+  int fds[2];
+  if (::pipe(fds) != 0) {
+    out.error = "pipe failed";
+    return out;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    out.error = "fork failed";
+    return out;
+  }
+  if (pid == 0) {
+    ::close(fds[0]);
+    ::alarm(kChildAlarmSeconds);
+    FaultPathResult child;
+    try {
+      setenv("FLIO_ASYNC_MAP", "0", 1);
+      if (mode == FaultPathMode::kOfflineEmptyStep)
+        setenv("FLIO_OFFLINE_STEP", "1", 1);
+      else
+        unsetenv("FLIO_OFFLINE_STEP");
+      rclcpp::init(0, nullptr);
+      auto executor = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+      auto loader = std::make_unique<class_loader::ClassLoader>(FASTLIO_TEST_COMPONENT_PATH);
+      auto factory = loader->createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
+      std::uint64_t time_epoch_lines = 0;
+      fast_lio_test::afterAnchorTraceLine = [&](const std::string & line) {
+        if (line.find("reason=time_epoch") != std::string::npos)
+          ++time_epoch_lines;
+      };
+
+      Scenario cfg = inputScenario("fault_path");
+      setParam(cfg, rclcpp::Parameter("input_epoch_on_fault", policy));
+      setParam(cfg, rclcpp::Parameter("zupt_anchor_trace_en", true));
+      if (mode == FaultPathMode::kPausedSimClock)
+        setParam(cfg, rclcpp::Parameter("use_sim_time", true));
+      const bool use_custody = mode == FaultPathMode::kCustodyThenImuRollback ||
+                               mode == FaultPathMode::kImuRollbackThenCustody ||
+                               mode == FaultPathMode::kCustodyValidEpochRejected;
+      constexpr const char * kCustodyEndpoint = "/test_fault_path/custody";
+      if (use_custody)
+        setParam(cfg, rclcpp::Parameter("lidar_custody_endpoint", std::string(kCustodyEndpoint)));
+
+      std::vector<rclcpp::Parameter> overrides;
+      for (const auto & entry : cfg.params)
+        overrides.push_back(entry.second);
+      rclcpp::NodeOptions options;
+      options.use_intra_process_comms(false);
+      options.parameter_overrides(overrides);
+      auto subject = std::make_optional<rclcpp_components::NodeInstanceWrapper>(factory->create_node_instance(options));
+
+      rclcpp::NodeOptions obs_opts;
+      obs_opts.use_intra_process_comms(false);
+      auto observer = std::make_shared<rclcpp::Node>("fault_path_observer", obs_opts);
+      fast_lio_test::FixtureStream<fast_lio_interfaces::msg::ImuSample> imu(*observer, kImuTopic, kImuPublisherDepth);
+      auto step_pub = observer->create_publisher<std_msgs::msg::Empty>(
+        "/lio/offline_step", rclcpp::QoS(rclcpp::KeepLast(16)).reliable().durability_volatile());
+      rclcpp::Publisher<fast_lio_interfaces::msg::LidarWindow>::SharedPtr custody_pub;
+      rclcpp::Subscription<fast_lio_interfaces::msg::LidarWindowAck>::SharedPtr custody_ack_sub;
+      rclcpp::Client<fast_lio_interfaces::srv::BindLidarCustody>::SharedPtr custody_bind;
+      std::size_t ack_count = 0;
+      std::string ack_failure;
+      if (use_custody) {
+        custody_pub = observer->create_publisher<fast_lio_interfaces::msg::LidarWindow>(
+          std::string(kCustodyEndpoint) + "/window",
+          fast_lio_interfaces::lidarCustodyQos(fast_lio_interfaces::kLidarDataDepth));
+        custody_ack_sub = observer->create_subscription<fast_lio_interfaces::msg::LidarWindowAck>(
+          std::string(kCustodyEndpoint) + "/ack",
+          fast_lio_interfaces::lidarCustodyReaderQos(fast_lio_interfaces::kLidarAckDepth),
+          [&](fast_lio_interfaces::msg::LidarWindowAck::ConstSharedPtr msg) {
+            ++ack_count;
+            ack_failure = msg->failure;
+          });
+        custody_bind =
+          observer->create_client<fast_lio_interfaces::srv::BindLidarCustody>(std::string(kCustodyEndpoint) + "/bind");
+      }
+
+      executor->add_node(subject->get_node_base_interface());
+      executor->add_node(observer);
+      const auto spin_for = [&](auto && pred, double sec = 5.0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(sec);
+        while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
+          if (pred())
+            return true;
+          executor->spin_some();
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+      };
+      if (!spin_for([&] {
+            return imu.get_subscription_count() == 1 &&
+                   (mode != FaultPathMode::kOfflineEmptyStep || step_pub->get_subscription_count() == 1) &&
+                   (!use_custody || (custody_pub->get_subscription_count() == 1 &&
+                                     custody_ack_sub->get_publisher_count() == 1 && custody_bind->service_is_ready()));
+          })) {
+        child.error = "endpoints never matched";
+      }
+
+      const auto send_imu = [&](double stamp_s) {
+        sensor_msgs::msg::Imu msg;
+        const auto ns = static_cast<std::int64_t>(std::llround(stamp_s * 1e9));
+        msg.header.stamp = rclcpp::Time(ns);
+        msg.linear_acceleration.z = kGravity;
+        imu.publish(msg);
+      };
+
+      fast_lio::LidarInstance sender_id = fast_lio_interfaces::newLidarInstance();
+      fast_lio::LidarInstance receiver_id{};
+      if (child.error.empty() && mode == FaultPathMode::kCustodyValidEpochRejected) {
+        auto req = std::make_shared<fast_lio_interfaces::srv::BindLidarCustody::Request>();
+        req->sender = sender_id;
+        req->challenge = 7;
+        auto fut = custody_bind->async_send_request(req);
+        if (!spin_for([&] { return fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }))
+          child.error = "custody bind timed out";
+        else {
+          const auto resp = fut.get();
+          if (!resp->ready)
+            child.error = "custody bind refused";
+          receiver_id = resp->prefix.receiver;
+        }
+      }
+
+      const auto send_custody_window = [&](std::uint64_t seq, double stamp_s) {
+        fast_lio_interfaces::msg::LidarWindow w;
+        w.sender = sender_id;
+        w.receiver = receiver_id;
+        w.sequence = seq;
+        w.window_id = static_cast<std::int64_t>(seq);
+        pcl::PointCloud<ouster_ros::Point> pcl_cloud;
+        pcl_cloud.resize(8);
+        for (std::size_t i = 0; i < pcl_cloud.size(); ++i) {
+          pcl_cloud[i] = ouster_ros::Point{};
+          pcl_cloud[i].x = 4.0f + static_cast<float>(i) * 0.1f;
+          pcl_cloud[i].z = 1.0f;
+          pcl_cloud[i].intensity = 1.0f;
+          pcl_cloud[i].t = static_cast<std::uint32_t>(i * 5000000u);
+        }
+        pcl::toROSMsg(pcl_cloud, w.cloud);
+        w.cloud.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(stamp_s * 1e9)));
+        w.cloud.header.frame_id = "lidar";
+        const std::size_t prev_acks = ack_count;
+        custody_pub->publish(w);
+        return spin_for([&] { return ack_count > prev_acks; });
+      };
+      const auto find_scan_timer = [&]() {
+        rclcpp::TimerBase::SharedPtr match;
+        subject->get_node_base_interface()->get_default_callback_group()->find_timer_ptrs_if(
+          [&](const rclcpp::TimerBase::SharedPtr & timer) {
+            std::int64_t period_ns = 0;
+            if (rcl_timer_get_period(timer->get_timer_handle().get(), &period_ns) != RCL_RET_OK)
+              rcl_reset_error();
+            else if (period_ns == kScanPathPeriodNs)
+              match = timer;
+            return false;
+          });
+        return match;
+      };
+
+      if (child.error.empty()) {
+        // 1. Valid baseline IMU at 100.0 s.
+        send_imu(100.0);
+        spin_for([&] { return fast_lio_test::inspectImuInput().imuQueued == 1; });
+
+        if (mode == FaultPathMode::kCustodyThenImuRollback) {
+          // Trigger receiver failure first (unbound window -> window_instance), then >1 s IMU rollback.
+          if (!send_custody_window(1, 100.05) || ack_failure.empty())
+            child.error = "expected custody receiver failure before IMU rollback";
+          send_imu(98.5);
+          spin_for([&] { return !rclcpp::ok() || time_epoch_lines >= 1; });
+        } else if (mode == FaultPathMode::kImuRollbackThenCustody) {
+          // Pause scan timer so imu_cbk (with use_sim_time=false) and custody ACK run deterministically before timer.
+          const auto scan_timer = find_scan_timer();
+          if (!scan_timer)
+            child.error = "missing scan timer";
+          else {
+            scan_timer->cancel();
+            send_imu(98.5);
+            if (!spin_for([&] { return fast_lio_test::inspectImuInput().faulted; }))
+              child.error = "IMU rollback did not latch";
+            else if (!rclcpp::ok() || time_epoch_lines != 0)
+              child.error = "real-time imu_cbk executed fault policy before scan timer";
+            else if (!send_custody_window(99, 100.05) || ack_failure.empty())
+              child.error = "custody failure ACK was not delivered while context remained live";
+            else {
+              scan_timer->reset();
+              spin_for([&] { return !rclcpp::ok() || time_epoch_lines >= 1; });
+            }
+          }
+        } else if (mode == FaultPathMode::kCustodyValidEpochRejected) {
+          // Latch IMU rollback first, then send a valid bound custody window -> kEpochRejected, no custody failure.
+          send_imu(98.5);
+          spin_for([&] { return fast_lio_test::inspectImuInput().faulted; });
+          if (!send_custody_window(1, 100.05))
+            child.error = "valid bound custody window never acknowledged";
+          spin_for([&] { return time_epoch_lines >= 1; });
+        } else if (mode == FaultPathMode::kOfflineEmptyStep) {
+          send_imu(98.5);
+          spin_for([&] { return fast_lio_test::inspectImuInput().faulted; });
+          step_pub->publish(std_msgs::msg::Empty{});
+          spin_for([&] { return !rclcpp::ok() || time_epoch_lines >= 1; });
+        } else if (mode == FaultPathMode::kPausedSimClock) {
+          // /clock never publishes, so the ROS-clock scan timer never comes due; callback maintenance must run.
+          send_imu(98.5);
+          spin_for([&] { return !rclcpp::ok() || time_epoch_lines >= 1; });
+        }
+      }
+
+      const auto snap = fast_lio_test::inspectImuInput();
+      child.context_ok = rclcpp::ok();
+      child.input_faulted = snap.faulted;
+      child.lidar_queued = snap.lidarQueued;
+      child.imu_queued = snap.imuQueued;
+      child.time_epoch_events = time_epoch_lines;
+      child.last_custody_failure = ack_failure;
+
+      if (subject)
+        executor->remove_node(subject->get_node_base_interface());
+      executor->remove_node(observer);
+      subject.reset();
+      fast_lio_test::afterAnchorTraceLine = {};
+      custody_bind.reset();
+      custody_ack_sub.reset();
+      custody_pub.reset();
+      step_pub.reset();
+      observer.reset();
+      factory.reset();
+      loader.reset();
+      executor.reset();
+      if (rclcpp::ok())
+        rclcpp::shutdown();
+    } catch (const std::exception & e) {
+      child.error = std::string("exception: ") + e.what();
+    }
+    const auto write_str = [&](const std::string & s) {
+      const auto n = static_cast<std::uint32_t>(s.size());
+      (void)::write(fds[1], &n, sizeof(n));
+      if (n > 0)
+        (void)::write(fds[1], s.data(), n);
+    };
+    write_str(child.error);
+    (void)::write(fds[1], &child.context_ok, sizeof(child.context_ok));
+    (void)::write(fds[1], &child.input_faulted, sizeof(child.input_faulted));
+    (void)::write(fds[1], &child.lidar_queued, sizeof(child.lidar_queued));
+    (void)::write(fds[1], &child.imu_queued, sizeof(child.imu_queued));
+    (void)::write(fds[1], &child.time_epoch_events, sizeof(child.time_epoch_events));
+    write_str(child.last_custody_failure);
+    ::close(fds[1]);
+    ::_exit(0);
+  }
+  ::close(fds[1]);
+  const auto read_exact = [&](void * dst, std::size_t n) {
+    auto * p = static_cast<char *>(dst);
+    while (n > 0) {
+      const ssize_t r = ::read(fds[0], p, n);
+      if (r <= 0)
+        return false;
+      p += r;
+      n -= static_cast<std::size_t>(r);
+    }
+    return true;
+  };
+  const auto read_str = [&](std::string & s) {
+    std::uint32_t n = 0;
+    if (!read_exact(&n, sizeof(n)))
+      return false;
+    s.resize(n);
+    return n == 0 || read_exact(s.data(), n);
+  };
+  if (!read_str(out.error) || !read_exact(&out.context_ok, sizeof(out.context_ok)) ||
+      !read_exact(&out.input_faulted, sizeof(out.input_faulted)) ||
+      !read_exact(&out.lidar_queued, sizeof(out.lidar_queued)) ||
+      !read_exact(&out.imu_queued, sizeof(out.imu_queued)) ||
+      !read_exact(&out.time_epoch_events, sizeof(out.time_epoch_events)) || !read_str(out.last_custody_failure)) {
+    out.error = "short pipe read from child";
+  }
+  ::close(fds[0]);
+  int status = 0;
+  (void)::waitpid(pid, &status, 0);
+  return out;
+}
+}  // namespace
+
+TEST(AnchorLifecycleInputs, OfflineEmptyStepAndPausedSimClockExecuteInputEpochFaultPolicy)
+{
+  for (const auto mode : {FaultPathMode::kOfflineEmptyStep, FaultPathMode::kPausedSimClock}) {
+    for (const std::string policy : {"hold", "fault_exit"}) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(mode)) + "/" + policy);
+      const FaultPathResult r = runFaultPathChild(mode, policy);
+      ASSERT_EQ(r.error, "");
+      EXPECT_TRUE(r.input_faulted);
+      EXPECT_EQ(r.lidar_queued, 0u);
+      EXPECT_EQ(r.imu_queued, 0u);
+      EXPECT_EQ(r.time_epoch_events, 1u);
+      EXPECT_EQ(r.context_ok, policy == "hold");
+    }
+  }
+}
+
+TEST(AnchorLifecycleInputs, CustodyFailureDoesNotMaskLatchedInputEpochFault)
+{
+  for (const auto mode : {FaultPathMode::kCustodyThenImuRollback, FaultPathMode::kImuRollbackThenCustody}) {
+    for (const std::string policy : {"hold", "fault_exit"}) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(mode)) + "/" + policy);
+      const FaultPathResult r = runFaultPathChild(mode, policy);
+      ASSERT_EQ(r.error, "");
+      EXPECT_TRUE(r.input_faulted);
+      EXPECT_EQ(r.lidar_queued, 0u);
+      EXPECT_EQ(r.imu_queued, 0u);
+      EXPECT_EQ(r.time_epoch_events, 1u);
+      EXPECT_FALSE(r.last_custody_failure.empty());
+      EXPECT_EQ(r.context_ok, policy == "hold");
+    }
+  }
+  // Pure kEpochRejected on a valid bound custody window does not latch a custody protocol failure.
+  const FaultPathResult clean = runFaultPathChild(FaultPathMode::kCustodyValidEpochRejected, "hold");
+  ASSERT_EQ(clean.error, "");
+  EXPECT_TRUE(clean.input_faulted);
+  EXPECT_EQ(clean.last_custody_failure, "");
+  EXPECT_TRUE(clean.context_ok);
+}
+
+namespace
+{
+struct TiltNodeResult
+{
+  std::string error;
+  double max_seed_normal_x = 1.0;
+  double min_seed_normal_z = 0.0;
+  double max_bridged_normal_x = 1.0;
+  double min_bridged_normal_z = 0.0;
+  bool has_rebuild_seed_witness = false;
+  double min_rebuild_normal_x = 0.0;
+  double max_rebuild_witness_diff = 1.0;
+  double max_post_gap_normal_x = 1.0;
+  double min_post_gap_normal_z = 0.0;
+};
+
+TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
+{
+  TiltNodeResult out;
+  int fds[2];
+  if (::pipe(fds) != 0) {
+    out.error = "pipe failed";
+    return out;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    out.error = "fork failed";
+    return out;
+  }
+  if (pid == 0) {
+    ::close(fds[0]);
+    ::alarm(kChildAlarmSeconds);
+    TiltNodeResult child;
+    try {
+      setenv("FLIO_ASYNC_MAP", "0", 1);
+      unsetenv("FLIO_OFFLINE_STEP");
+      rclcpp::init(0, nullptr);
+      auto executor = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+      auto loader = std::make_unique<class_loader::ClassLoader>(FASTLIO_TEST_COMPONENT_PATH);
+      auto factory = loader->createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
+
+      std::vector<fast_lio_test::HModelRow> latest_rows;
+      int completed_scans = 0;
+      int seed_witness_count = 0;
+      std::uint32_t latest_seed_gen = 0;
+      Eigen::Quaterniond latest_seed_rot = Eigen::Quaterniond::Identity();
+      int gap_scans = 0;
+      double rebuild_trip_end = -1.0;
+      const Eigen::Quaterniond rebuild_pitch_rot(Eigen::AngleAxisd(0.18, Eigen::Vector3d::UnitY()));
+      fast_lio_test::afterHModelSelection = [&](const fast_lio_test::HModelSelection & sel) {
+        if (!sel.rows.empty())
+          latest_rows = sel.rows;
+      };
+      fast_lio_test::afterSeedWitness = [&](std::uint64_t, std::uint32_t gen, const Eigen::Quaterniond & rot) {
+        ++seed_witness_count;
+        latest_seed_gen = gen;
+        latest_seed_rot = rot;
+      };
+      fast_lio_test::afterAnchorScanRecord = [&](const fast_lio::AnchorScanRecord & rec) {
+        if (rec.outcome == fast_lio::AnchorScanOutcome::kImuCoverageGap)
+          ++gap_scans;
+        if (rec.published)
+          ++completed_scans;
+      };
+      fast_lio_test::beforeAnchorStep = [&](double end, fast_lio_test::AnchorFixtureState & fixture) {
+        if (rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3) {
+          fixture.overwrite = true;
+          fixture.rot_wxyz[0] = rebuild_pitch_rot.w();
+          fixture.rot_wxyz[1] = rebuild_pitch_rot.x();
+          fixture.rot_wxyz[2] = rebuild_pitch_rot.y();
+          fixture.rot_wxyz[3] = rebuild_pitch_rot.z();
+        }
+      };
+      fast_lio_test::forceRunawayTrip = [&](double end) {
+        return rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3;
+      };
+
+      Scenario cfg = baseParams("tilt_map_node", false);
+      productRunawayWatchdog(cfg);
+      setParam(cfg, rclcpp::Parameter("runaway_on_trip", std::string("reset_map")));
+      setParam(cfg, rclcpp::Parameter("gravity_align_window_s", 1.0));
+      setParam(cfg, rclcpp::Parameter("imu_coverage.max_gap_s", 2.0));
+      setParam(cfg, rclcpp::Parameter("imu_gap_prior_en", true));
+      setParam(cfg, rclcpp::Parameter("imu_gap_min_s", 0.1));
+      if (reloc_pending_seed) {
+        setParam(cfg, rclcpp::Parameter("prior_map_pcd", priorMapPath()));
+        setParam(cfg, rclcpp::Parameter("prior_map_align", std::string("relocalization")));
+        setParam(cfg, rclcpp::Parameter("imu_init_still_gate_en", true));
+        setParam(cfg, rclcpp::Parameter("imu_init_still_timeout_s", 0.01));
+        setParam(cfg, rclcpp::Parameter("imu_init_still_min_duration_s", 0.01));
+        setParam(cfg, rclcpp::Parameter("imu_init_still_min_samples", 10));
+      }
+
+      std::vector<rclcpp::Parameter> overrides;
+      for (const auto & entry : cfg.params)
+        overrides.push_back(entry.second);
+      rclcpp::NodeOptions options;
+      options.use_intra_process_comms(false);
+      options.parameter_overrides(overrides);
+      auto subject = std::make_optional<rclcpp_components::NodeInstanceWrapper>(factory->create_node_instance(options));
+
+      rclcpp::NodeOptions obs_opts;
+      obs_opts.use_intra_process_comms(false);
+      auto observer = std::make_shared<rclcpp::Node>("tilt_map_observer", obs_opts);
+      fast_lio_test::FixtureStream<fast_lio_interfaces::msg::ImuSample> imu(*observer, kImuTopic, kImuPublisherDepth);
+      auto lidar = observer->create_publisher<sensor_msgs::msg::PointCloud2>(
+        kLidarTopic, rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
+      fast_lio_test::FixtureStream<fast_lio_interfaces::msg::TwistSample> wheel(
+        *observer, kWheelTopic, kWheelPublisherDepth);
+
+      executor->add_node(subject->get_node_base_interface());
+      executor->add_node(observer);
+      const auto spin_for = [&](auto && pred, double sec = 5.0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(sec);
+        while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
+          if (pred())
+            return true;
+          executor->spin_some();
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+      };
+      if (!spin_for([&] {
+            return imu.get_subscription_count() == 1 && lidar->get_subscription_count() == 1 &&
+                   wheel.get_subscription_count() == 1;
+          })) {
+        child.error = "subscriptions never matched";
+      }
+
+      const auto publish_imu_range = [&](double t0, double t1, double wy, bool jitter) {
+        int k = 0;
+        for (double t = t0; t <= t1 + 1e-9; t += 0.005, ++k) {
+          sensor_msgs::msg::Imu msg;
+          msg.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(t * 1e9)));
+          msg.linear_acceleration.x = jitter ? ((k % 2 == 0) ? 0.6 : -0.6) : 0.0;
+          msg.linear_acceleration.z = kGravity;
+          msg.angular_velocity.y = wy;
+          imu.publish(msg);
+        }
+      };
+      const auto publish_floor_scan = [&](double start_s, double dur_s = 0.05, float x_base = 2.0f) {
+        geometry_msgs::msg::TwistStamped tw;
+        tw.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround((start_s + dur_s) * 1e9)));
+        wheel.publish(tw);
+
+        pcl::PointCloud<ouster_ros::Point> cloud;
+        cloud.resize(kScanPoints);
+        const auto len_ns = static_cast<std::uint64_t>(std::llround(dur_s * 1e9));
+        for (std::size_t i = 0; i < kScanPoints; ++i) {
+          auto & pt = cloud[i];
+          pt = ouster_ros::Point{};
+          const float col = static_cast<float>(i % 50);
+          const float row = static_cast<float>(i / 50);
+          pt.x = x_base + col * 0.12f;
+          pt.y = -2.0f + row * 0.10f;
+          pt.z = -1.0f;
+          pt.intensity = 1.0f;
+          pt.t = static_cast<std::uint32_t>(i * len_ns / (kScanPoints - 1));
+        }
+        auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+        pcl::toROSMsg(cloud, *msg);
+        msg->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
+        msg->header.frame_id = "lidar";
+        lidar->publish(std::move(msg));
+      };
+
+      if (child.error.empty() && reloc_pending_seed) {
+        publish_imu_range(0.95, 1.16, 0.8, true);
+        publish_floor_scan(1.00);
+        publish_floor_scan(1.10);
+        if (!spin_for([&] { return fast_lio_test::inspectImuInput().lidarQueued == 0 && seed_witness_count == 0; }))
+          child.error = "unexpected pre-seed state during moving init";
+        publish_imu_range(1.165, 1.41, 0.0, false);
+        publish_floor_scan(1.20, 0.20);
+        if (!spin_for([&] { return seed_witness_count >= 1; }))
+          child.error = "pending relocalization seed scan did not write initial map";
+        latest_rows.clear();
+        publish_imu_range(1.415, 1.51, 0.8, false);
+        const int before_match = completed_scans;
+        publish_floor_scan(1.45, 0.05);
+        if (!spin_for([&] { return completed_scans > before_match && !latest_rows.empty(); }))
+          child.error = "match scan against pending seed produced no H-model rows";
+        child.max_seed_normal_x = 0.0;
+        child.min_seed_normal_z = 1.0;
+        for (const auto & r : latest_rows) {
+          child.max_seed_normal_x = std::max<double>(child.max_seed_normal_x, std::abs(r.normal[0]));
+          child.min_seed_normal_z = std::min<double>(child.min_seed_normal_z, std::abs(r.normal[2]));
+        }
+      } else if (child.error.empty()) {
+        // Initial level seed at [1.00..1.20].
+        publish_imu_range(0.95, 1.26, 0.0, false);
+        publish_floor_scan(1.00);
+        publish_floor_scan(1.10);
+        publish_floor_scan(1.20);
+        if (!spin_for([&] { return seed_witness_count >= 1; }))
+          child.error = "initial level seed did not write initial map";
+
+        // (a) B01: Bridged 1.5 s gap (1.26 -> 2.76 with wy = 0.8 rad/s: 0.6 rad = 34.4 deg > 0.5 outlier gate if not
+        // invalidated on bridged gaps). Re-anchor stationary level over [2.85..3.95], insert fresh patch x_base=14 at
+        // 4.05, and verify level normals at 4.15 BEFORE any > 2.0 s gap.
+        sensor_msgs::msg::Imu bridge_spike;
+        bridge_spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(2.76 * 1e9)));
+        bridge_spike.linear_acceleration.z = kGravity;
+        bridge_spike.angular_velocity.y = 0.8;
+        imu.publish(bridge_spike);
+        publish_imu_range(2.765, 4.21, 0.0, false);
+        const int before_bridge = completed_scans;
+        publish_floor_scan(2.75);
+        if (!spin_for([&] { return completed_scans > before_bridge; }))
+          child.error = "bridged gap scan did not complete";
+        for (double s = 2.85; s <= 3.95 + 1e-6; s += 0.10)
+          publish_floor_scan(s);
+        spin_for([&] { return fast_lio_test::inspectImuInput().lidarQueued == 0; });
+        const int before_b01_insert = completed_scans;
+        publish_floor_scan(4.05, 0.05, 14.0f);
+        if (!spin_for([&] { return completed_scans > before_b01_insert; }))
+          child.error = "B01 fresh patch insert scan did not complete";
+        latest_rows.clear();
+        const int before_b01_match = completed_scans;
+        publish_floor_scan(4.15, 0.05, 14.0f);
+        if (!spin_for([&] { return completed_scans > before_b01_match && !latest_rows.empty(); }))
+          child.error = "B01 fresh patch match scan produced no H-model rows";
+        child.max_bridged_normal_x = 0.0;
+        child.min_bridged_normal_z = 1.0;
+        for (const auto & r : latest_rows) {
+          child.max_bridged_normal_x = std::max<double>(child.max_bridged_normal_x, std::abs(r.normal[0]));
+          child.min_bridged_normal_z = std::min<double>(child.min_bridged_normal_z, std::abs(r.normal[2]));
+        }
+
+        // (b) B02: Non-prior rebuildLocalMap("RUNAWAY") at [4.25, 4.30] when main filter has 0.18 rad (~10.3 deg) pitch
+        // while pre-rebuild ImuTiltReference is 0 deg level. Both rebuilt map normals and exportWitness_ seed rotation
+        // must reflect the same post-invalidation attitude.
+        publish_imu_range(4.215, 4.46, 0.0, false);
+        const int seeds_before_rebuild = seed_witness_count;
+        rebuild_trip_end = 4.30;
+        const int before_rebuild = completed_scans;
+        publish_floor_scan(4.25, 0.05, 2.0f);
+        if (!spin_for([&] { return completed_scans > before_rebuild; }))
+          child.error = "B02 rebuild scan did not complete";
+        rebuild_trip_end = -1.0;
+        child.has_rebuild_seed_witness = (seed_witness_count > seeds_before_rebuild && latest_seed_gen >= 2);
+        const Eigen::Vector3d witness_up = (latest_seed_rot * Eigen::Vector3d::UnitZ()).cwiseAbs();
+        latest_rows.clear();
+        const int before_b02_match = completed_scans;
+        publish_floor_scan(4.35, 0.05, 2.0f);
+        if (!spin_for([&] { return completed_scans > before_b02_match && !latest_rows.empty(); }))
+          child.error = "B02 post-rebuild match scan produced no H-model rows";
+        child.min_rebuild_normal_x = 1.0;
+        child.max_rebuild_witness_diff = 0.0;
+        for (const auto & r : latest_rows) {
+          const Eigen::Vector3d n_abs(std::abs(r.normal[0]), std::abs(r.normal[1]), std::abs(r.normal[2]));
+          child.min_rebuild_normal_x = std::min<double>(child.min_rebuild_normal_x, n_abs.x());
+          child.max_rebuild_witness_diff =
+            std::max<double>(child.max_rebuild_witness_diff, (n_abs - witness_up).norm());
+        }
+
+        // (c) #461 B1: Coverage-rejected 2.25 s > 2.0 s gap at [6.70, 6.75] (4.46 -> 6.71) with wy = 0.5 rad/s,
+        // stationary level recovery over [6.80..7.90], fresh patch x_base=26 at 8.00, and monotonic check at 8.10.
+        sensor_msgs::msg::Imu spike;
+        spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(6.71 * 1e9)));
+        spike.linear_acceleration.z = kGravity;
+        spike.angular_velocity.y = 0.5;
+        imu.publish(spike);
+        publish_imu_range(6.715, 8.16, 0.0, false);
+        publish_floor_scan(6.70);
+        if (!spin_for([&] { return gap_scans >= 1; }))
+          child.error = "expected coverage gap scan";
+        for (double s = 6.80; s <= 7.90 + 1e-6; s += 0.10)
+          publish_floor_scan(s);
+        spin_for([&] { return fast_lio_test::inspectImuInput().lidarQueued == 0; });
+        const int before_c_insert = completed_scans;
+        publish_floor_scan(8.00, 0.05, 26.0f);
+        if (!spin_for([&] { return completed_scans > before_c_insert; }))
+          child.error = "post-coverage-gap insert scan did not complete";
+        latest_rows.clear();
+        const int before_c_match = completed_scans;
+        publish_floor_scan(8.10, 0.05, 26.0f);
+        if (!spin_for([&] { return completed_scans > before_c_match && !latest_rows.empty(); }))
+          child.error = "post-coverage-gap match scan produced no H-model rows";
+        child.max_post_gap_normal_x = 0.0;
+        child.min_post_gap_normal_z = 1.0;
+        for (const auto & r : latest_rows) {
+          child.max_post_gap_normal_x = std::max<double>(child.max_post_gap_normal_x, std::abs(r.normal[0]));
+          child.min_post_gap_normal_z = std::min<double>(child.min_post_gap_normal_z, std::abs(r.normal[2]));
+        }
+      }
+
+      if (subject)
+        executor->remove_node(subject->get_node_base_interface());
+      executor->remove_node(observer);
+      subject.reset();
+      fast_lio_test::afterHModelSelection = {};
+      fast_lio_test::afterSeedWitness = {};
+      fast_lio_test::afterAnchorScanRecord = {};
+      fast_lio_test::beforeAnchorStep = {};
+      fast_lio_test::forceRunawayTrip = {};
+      lidar.reset();
+      observer.reset();
+      factory.reset();
+      loader.reset();
+      executor.reset();
+      if (rclcpp::ok())
+        rclcpp::shutdown();
+    } catch (const std::exception & e) {
+      child.error = std::string("exception: ") + e.what();
+    }
+    const auto n = static_cast<std::uint32_t>(child.error.size());
+    (void)::write(fds[1], &n, sizeof(n));
+    if (n > 0)
+      (void)::write(fds[1], child.error.data(), n);
+    (void)::write(fds[1], &child.max_seed_normal_x, sizeof(child.max_seed_normal_x));
+    (void)::write(fds[1], &child.min_seed_normal_z, sizeof(child.min_seed_normal_z));
+    (void)::write(fds[1], &child.max_bridged_normal_x, sizeof(child.max_bridged_normal_x));
+    (void)::write(fds[1], &child.min_bridged_normal_z, sizeof(child.min_bridged_normal_z));
+    (void)::write(fds[1], &child.has_rebuild_seed_witness, sizeof(child.has_rebuild_seed_witness));
+    (void)::write(fds[1], &child.min_rebuild_normal_x, sizeof(child.min_rebuild_normal_x));
+    (void)::write(fds[1], &child.max_rebuild_witness_diff, sizeof(child.max_rebuild_witness_diff));
+    (void)::write(fds[1], &child.max_post_gap_normal_x, sizeof(child.max_post_gap_normal_x));
+    (void)::write(fds[1], &child.min_post_gap_normal_z, sizeof(child.min_post_gap_normal_z));
+    ::close(fds[1]);
+    ::_exit(0);
+  }
+  ::close(fds[1]);
+  const auto read_exact = [&](void * dst, std::size_t n) {
+    auto * p = static_cast<char *>(dst);
+    while (n > 0) {
+      const ssize_t r = ::read(fds[0], p, n);
+      if (r <= 0)
+        return false;
+      p += r;
+      n -= static_cast<std::size_t>(r);
+    }
+    return true;
+  };
+  std::uint32_t err_len = 0;
+  if (!read_exact(&err_len, sizeof(err_len)))
+    out.error = "short pipe read";
+  else {
+    out.error.resize(err_len);
+    if ((err_len > 0 && !read_exact(out.error.data(), err_len)) ||
+        !read_exact(&out.max_seed_normal_x, sizeof(out.max_seed_normal_x)) ||
+        !read_exact(&out.min_seed_normal_z, sizeof(out.min_seed_normal_z)) ||
+        !read_exact(&out.max_bridged_normal_x, sizeof(out.max_bridged_normal_x)) ||
+        !read_exact(&out.min_bridged_normal_z, sizeof(out.min_bridged_normal_z)) ||
+        !read_exact(&out.has_rebuild_seed_witness, sizeof(out.has_rebuild_seed_witness)) ||
+        !read_exact(&out.min_rebuild_normal_x, sizeof(out.min_rebuild_normal_x)) ||
+        !read_exact(&out.max_rebuild_witness_diff, sizeof(out.max_rebuild_witness_diff)) ||
+        !read_exact(&out.max_post_gap_normal_x, sizeof(out.max_post_gap_normal_x)) ||
+        !read_exact(&out.min_post_gap_normal_z, sizeof(out.min_post_gap_normal_z))) {
+      out.error = "short pipe payload";
+    }
+  }
+  ::close(fds[0]);
+  int status = 0;
+  (void)::waitpid(pid, &status, 0);
+  return out;
+}
+}  // namespace
+
+TEST(AnchorLifecycleInputs, PendingRelocalizationSeedAndCoverageGapKeepTiltInsertionConsistent)
+{
+  const TiltNodeResult reloc = runTiltMapNodeChild(true);
+  ASSERT_EQ(reloc.error, "");
+  EXPECT_LT(reloc.max_seed_normal_x, 0.02);
+  EXPECT_GT(reloc.min_seed_normal_z, 0.999);
+
+  const TiltNodeResult gap = runTiltMapNodeChild(false);
+  ASSERT_EQ(gap.error, "");
+  EXPECT_LT(gap.max_bridged_normal_x, 0.02);
+  EXPECT_GT(gap.min_bridged_normal_z, 0.999);
+  EXPECT_TRUE(gap.has_rebuild_seed_witness);
+  EXPECT_GT(gap.min_rebuild_normal_x, 0.14);
+  EXPECT_LT(gap.max_rebuild_witness_diff, 0.02);
+  EXPECT_LT(gap.max_post_gap_normal_x, 0.02);
+  EXPECT_GT(gap.min_post_gap_normal_z, 0.999);
 }
 
 // Missing evidence, an expired/non-finite newest causal sample, or only another epoch inside the freshness window is

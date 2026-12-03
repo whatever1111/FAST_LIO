@@ -1415,9 +1415,7 @@ static void closeImuTiltWindow(const fast_lio::FrontendParams & p, const Gravity
 class ScanTiltWindow
 {
 public:
-  explicit ScanTiltWindow(const fast_lio::FrontendParams & p)
-      : params_(p), pending_(p_imu->tiltReference().initialised())
-  {}
+  explicit ScanTiltWindow(const fast_lio::FrontendParams & p) : params_(p), pending_(p_imu->tiltReferenceActive()) {}
 
   ~ScanTiltWindow()
   {
@@ -2423,6 +2421,7 @@ void markImuCoverageGap(double end)
   dropStationaryAnchor(fast_lio::AnchorDrop::kImuCoverageGap, end);
   startUnobservedImuRecovery(fast_lio::RecoveryCause::kImuCoverageGap, end);
   fast_lio::updateReanchorGate(&reanchor_gate, true, 0, 0.0, end, reanchor_params);
+  p_imu->invalidateTiltReference();
   flio_map_frozen = true;
   flio_degraded_odom = true;
 }
@@ -2434,6 +2433,7 @@ void dropAnchorForLostImu(double end)
 {
   dropStationaryAnchor(fast_lio::AnchorDrop::kImuCoverageGap, end);
   startUnobservedImuRecovery(fast_lio::RecoveryCause::kImuCoverageGap, end);
+  p_imu->invalidateTiltReference();
 }
 std::uint64_t imu_gap_bridged_count = 0;
 void markImuGapBridged(double end)
@@ -2563,10 +2563,9 @@ static void setFrameTailImuFromQueue(std::size_t count, double scan_end)
   p_imu->setFrameTailImu(after < imu_buffer.size() ? imu_buffer[after].message : nullptr);
 }
 
-bool sync_packages(MeasureGroup & meas, fast_lio::TimeAdmissionAccounting * observer)
+// Called with mtx_buffer held. Once latched, ends the old epoch's anchor and recovery proofs exactly once.
+static void latchInputEpochStateLocked()
 {
-  std::unique_lock<std::mutex> lock(mtx_buffer);
-  p_imu->setFrameTailImu(nullptr);
   if (input_epoch_guard.faulted() && !input_epoch_handled) {
     input_epoch_handled = true;
     anchorEvidence(fast_lio::AnchorTraceReason::kTimeEpoch,
@@ -2579,6 +2578,13 @@ bool sync_packages(MeasureGroup & meas, fast_lio::TimeAdmissionAccounting * obse
     fast_lio::breakRecoveryRun(&recovery_state);
     fast_lio::revokeRecoveryStartup(&recovery_state);
   }
+}
+
+bool sync_packages(MeasureGroup & meas, fast_lio::TimeAdmissionAccounting * observer)
+{
+  std::unique_lock<std::mutex> lock(mtx_buffer);
+  p_imu->setFrameTailImu(nullptr);
+  latchInputEpochStateLocked();
   if (!imu_fifo_transaction.acceptsInput(input_epoch_guard.faulted()))
     return false;
   if (lidar_buffer.empty() || imu_buffer.empty()) {
@@ -2794,6 +2800,7 @@ std::function<bool(double)> forceRunawayTrip;
 std::function<bool(double)> initialBuildTakesNoPoint;
 std::function<bool(double)> resetBeforeReference;
 std::function<void(bool, bool, bool, std::size_t)> afterPriorMapReset;
+std::function<void(std::uint64_t, std::uint32_t, const Eigen::Quaterniond &)> afterSeedWitness;
 std::function<void(std::uint64_t, bool)> afterLostRecoveryCommit;
 std::function<void(const fast_lio::AnchorScanRecord &)> afterAnchorScanRecord;
 std::function<void(const std::string &)> afterAnchorTraceLine;
@@ -3094,6 +3101,10 @@ bool rebuildLocalMapStorage(int & map_before,
     fast_lio_test::afterPendingReset();
 #endif
   feats_down_world->resize(feats_down_size);
+#ifdef USE_IVOX
+  if (ikdtree.pinnedVoxels() == 0)
+#endif
+    p_imu->invalidateTiltReference();
   const Eigen::Quaterniond insert_rot = mapInsertionRotation(prior_map_installed);
   for (int i = 0; i < feats_down_size; i++) {
     pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]), insert_rot);
@@ -3960,14 +3971,7 @@ public:
     if (offline_step_en_) {
       subOfflineStep_ = this->create_subscription<std_msgs::msg::Empty>(
         "/lio/offline_step", controlReaderQos(kOfflineStepDepth), [this](std_msgs::msg::Empty::UniquePtr) {
-          size_t queued = 0;
-          {
-            std::lock_guard<std::mutex> lk(mtx_buffer);
-            queued = lidar_buffer.size();
-          }
-          for (size_t i = 0; i < queued; ++i) {
-            timer_callback();
-          }
+          stepOfflineScanPath();
         });
       RCLCPP_WARN(this->get_logger(), "[OFFLINE_STEP] processing driven by /lio/offline_step (FLIO_OFFLINE_STEP set)");
     } else {
@@ -4409,7 +4413,8 @@ private:
             fast_lio_test::afterCustodyIngress(header, result);
 #endif
           return result;
-        });
+        },
+        [this] { handleOnlineSimClockEpochFault(); });
 #ifdef FASTLIO_TEST_HOOKS
       if (fast_lio_test::installCustodyTestHold)
         custodyTestHold_ = fast_lio_test::installCustodyTestHold(*this);
@@ -4418,7 +4423,10 @@ private:
       sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(
         startup.lid_topic,
         completeSequenceReaderQos(kLivoxInputDepth),
-        [this](livox_ros_driver2::msg::CustomMsg::UniquePtr msg) { livox_pcl_cbk(std::move(msg), lidar_input_lead_); });
+        [this](livox_ros_driver2::msg::CustomMsg::UniquePtr msg) {
+          livox_pcl_cbk(std::move(msg), lidar_input_lead_);
+          handleOnlineSimClockEpochFault();
+        });
     } else if (p_pre->lidar_type == ALLPOINT) {
       // /pre/all_point is published RELIABLE with fixed 8MB messages; a small
       // reliable KeepLast queue matches the bag publisher and bounds memory
@@ -4427,6 +4435,7 @@ private:
       sub_pcl_shm_ = this->create_subscription<shm_msgs::msg::PointCloud8mAndPose>(
         startup.lid_topic, shm_qos, [this](shm_msgs::msg::PointCloud8mAndPose::UniquePtr msg) {
           shm_allpoint_cbk(std::move(msg), lidar_input_lead_);
+          handleOnlineSimClockEpochFault();
         });
       RCLCPP_INFO(this->get_logger(),
                   "shm allpoint mode: subscribing %s (shm_msgs/PointCloud8mAndPose)",
@@ -4447,6 +4456,7 @@ private:
       sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
         startup.lid_topic, pc_qos, [this](sensor_msgs::msg::PointCloud2::UniquePtr msg) {
           standard_pcl_cbk(std::move(msg), lidar_input_lead_, admissionObserver());
+          handleOnlineSimClockEpochFault();
         });
     }
     if (startup.imu_input_type == "fixposition_fpa") {
@@ -4454,6 +4464,7 @@ private:
       sub_imu_fpa_ = this->create_subscription<fixposition_driver_msgs::msg::FpaImu>(
         startup.imu_topic, imu_qos, [this](fixposition_driver_msgs::msg::FpaImu::UniquePtr msg) {
           imu_fpa_cbk(std::move(msg), imu_input_lead_, admissionObserver());
+          handleOnlineSimClockEpochFault();
         });
       sub_imu_bias_ = this->create_subscription<fixposition_driver_msgs::msg::FpaImubias>(
         startup.imu_bias_topic, imu_qos, imu_bias_cbk);
@@ -4467,6 +4478,7 @@ private:
         "imu", startup.imu_topic, [this](std::unique_ptr<fast_lio_interfaces::msg::ImuSample> sample) {
           imu_cbk(
             std::make_unique<sensor_msgs::msg::Imu>(std::move(sample->imu)), imu_input_lead_, admissionObserver());
+          handleOnlineSimClockEpochFault();
         });
       RCLCPP_INFO(this->get_logger(), "Standard IMU mode: topic=%s", sub_imu_->reader().envelopeTopic().c_str());
     }
@@ -5142,6 +5154,42 @@ private:
                           input_epoch_fault_stamp);
   }
 
+  bool handleLatchedInputEpochFault()
+  {
+    {
+      std::lock_guard<std::mutex> lk(mtx_buffer);
+      if (!input_epoch_guard.faulted())
+        return false;
+      latchInputEpochStateLocked();
+    }
+    if (!rclcpp::ok())
+      return true;
+    publishPendingReference();
+    onInputEpochFault();
+    return true;
+  }
+
+  void handleOnlineSimClockEpochFault()
+  {
+    if (!offline_step_en_ && this->get_clock()->ros_time_is_active())
+      handleLatchedInputEpochFault();
+  }
+
+  void stepOfflineScanPath()
+  {
+    std::size_t queued = 0;
+    {
+      std::lock_guard<std::mutex> lk(mtx_buffer);
+      queued = lidar_buffer.size();
+    }
+    if (queued == 0) {
+      handleLatchedInputEpochFault();
+      return;
+    }
+    for (std::size_t i = 0; i < queued; ++i)
+      timer_callback();
+  }
+
   void configureDiagnostics(fast_lio::FrontendStartup & startup)
   {
     params_.readDiagnosticsAndMapSave(
@@ -5497,7 +5545,6 @@ private:
       return false;
     }
     anchor_scan_scope.noteImuSettlement(p_imu->lastOutcome());
-    p_imu->propagateTiltReference(Measures);
     if (p_imu->lastOutcome().reason == fast_lio::ImuProcessReason::kInitializationComplete) {
       const ScanTiltWindow tilt_initialising(params_.values());
     }
@@ -5530,6 +5577,10 @@ private:
       }
       return false;
     }
+    if (p_imu->gap_summary.gaps > 0)
+      p_imu->invalidateTiltReference(&Measures);
+    else
+      p_imu->propagateTiltReference(Measures);
     return true;
   }
 
@@ -5712,9 +5763,20 @@ private:
       return;
     }
     if (fast_lio::mapPointIdentityStatus(ikdtree) == fast_lio::MapIdentityStatus::kOk &&
-        fast_lio::mapBackendHoldsPoints(ikdtree))
+        fast_lio::mapBackendHoldsPoints(ikdtree)) {
+      const auto mapGen = *fast_lio::mapGeneration(ikdtree);
       exportWitness_.onSeedCommitted(
-        seq, *fast_lio::mapGeneration(ikdtree), lidar_end_time, state_point.pos, mapInsertionRotation(priorInstalled));
+        seq, mapGen, lidar_end_time, state_point.pos, mapInsertionRotation(priorInstalled));
+#ifdef FASTLIO_TEST_HOOKS
+      if (fast_lio_test::afterSeedWitness) {
+        const auto * batch = exportWitness_.manager().lookupWriteBatchShortCov(
+          {seq, mapGen, static_cast<std::uint8_t>(fast_lio::MapPointOrigin::kScanSeed)});
+        const auto * rec = batch ? exportWitness_.manager().anchorRecord(batch->anchorSlot) : nullptr;
+        if (rec)
+          fast_lio_test::afterSeedWitness(seq, mapGen, rec->rotationOdom);
+      }
+#endif
+    }
   }
 
   void writeInitialSeed(bool add, bool priorInstalled)
@@ -5765,16 +5827,14 @@ private:
 
   void timer_callback()
   {
-    if (custodyInput_ && custodyInput_->failed())
+    if (handleLatchedInputEpochFault() || (custodyInput_ && custodyInput_->failed()))
       return;
     const fast_lio::FrontendParams & p = params_.values();
     auto * observer = admissionObserver();
     const bool ready = sync_packages(Measures, observer);
     publishPendingReference();  // sync's drop path has released mtx_buffer
     if (!ready) {
-      if (input_epoch_guard.faulted())
-        onInputEpochFault();
-      else
+      if (!handleLatchedInputEpochFault())
         publishReferenceRepeat();
     }
     if (ready) {
@@ -6057,22 +6117,23 @@ private:
 
               // 4. Transform current scan to world frame
               ikdtree.set_downsample_param(filter_size_map_min);
-              transformMapSeed(true);
+              const bool install_prior_now = p.prior_map_align != fast_lio::PriorMapAlign::kRelocalization;
+              transformMapSeed(install_prior_now);
 
               // 5. Prior map + current scan → map backend. The prior map goes into a tier of
               //    its own (an ikd-Tree build refused it at load: it has no tier to keep it in).
               //    On the relocalization path nothing goes in yet: the map is held in its own
               //    frame until an alignment says where to put it (installPriorMap below).
-              if (p.prior_map_align == fast_lio::PriorMapAlign::kRelocalization) {
+              if (!install_prior_now) {
                 prior_map_ds_ = prior_ds;
                 observeMapOperation(
                   observer,
                   fast_lio::AdmissionMapKind::kInitialBuild,
                   [] { return std::array<std::uint64_t, 3>{feats_down_world->size(), 0, 0}; },
-                  [this] { writeInitialSeed(false, true); });
+                  [this] { writeInitialSeed(false, false); });
                 anchorTraceMapUpdated();
                 fast_lio::noteMapWritten(&parked_map_write_,
-                                         parkedMapWriteInput(mapInsertionRotation(true), scan_ranges.rms_range));
+                                         parkedMapWriteInput(mapInsertionRotation(false), scan_ranges.rms_range));
                 RCLCPP_INFO(this->get_logger(),
                             "map built from the current scan (%d points); the prior map (%zu points) is held "
                             "until /relocalization/result says where it is",
@@ -6589,20 +6650,15 @@ private:
           V3D residual = m_body - h_body;  // z − h(x)
           if (residual.norm() <= 0.5) {    // ~30° outlier gate (never inject a wild window)
             Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
-            H.block<3, 3>(0, 3) = skew_sym_mat(g_body);  // ∂h/∂(rot); yaw in null space
+            H.block<3, 3>(0, 3) = fast_lio::levellingAttitudeJacobian(g_body, st.ba, fast_lio::G_m_s2);
             H.block<3, 3>(0, 18) = fast_lio::levellingBiasJacobian(g_body, fast_lio::G_m_s2);
-            // [v4] An init window in motion can bias the S2 gravity state (m20_0831).
-            // These columns let the Kalman gain split the residual among attitude,
-            // accelerometer bias and gravity according to the covariance.
-            // ∂h/∂δg = −(1/‖g‖)·Rᵀ·M(g), M = S2_Mx (same helper df_dx uses).
+            // [v4] S2 gravity columns: chain-ruled through ∂h/∂u so attitude, bias and S2 share one H(x).
             {
               Eigen::Matrix<state_ikfom::scalar, 2, 1> dz0 = Eigen::Matrix<state_ikfom::scalar, 2, 1>::Zero();
               Eigen::Matrix<state_ikfom::scalar, 3, 2> Mg;
               st.S2_Mx(Mg, dz0, 21);
-              const double gnorm = grav_w.norm();
-              if (gnorm > 1e-6) {
-                H.block<3, 2>(0, 21) = -(1.0 / gnorm) * Rw.transpose() * Mg;
-              }
+              H.block<3, 2>(0, 21) =
+                fast_lio::levellingGravityJacobian(g_body, st.ba, fast_lio::G_m_s2, Rw, Mg, grav_w.norm());
             }
             // [v4] fading memory on the gravity block: with no process noise the
             // grav variance collapses and even a correct H routes nothing into it.

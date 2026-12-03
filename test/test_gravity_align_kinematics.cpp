@@ -538,3 +538,186 @@ TEST(GravityAlignKinematics, LevellingSigmaFollowsTheBody)
   EXPECT_DOUBLE_EQ(levellingSigma(true, 0.01, 0.045), 0.01);
   EXPECT_DOUBLE_EQ(levellingSigma(false, 0.01, 0.045), 0.045);
 }
+
+TEST(ImuTiltReference, UnevenSampleIntervalsPreserveZeroNetAccelerationVertical)
+{
+  // F2 (#461): (0,0.2] 0 @ 5ms, (0.2,0.5] +1 @ 5ms (60 samples), (0.5,0.8] -1 @ 10ms (30 samples),
+  // (0.8,1.0] 0 @ 5ms. True integral of dv/dt is zero and both 0.2 s leg edges equal 1 m/s; sample-count
+  // averaging falsely tilted by atan2(30/170, 9.81) = 1.030574 deg.
+  ImuTiltReference tilt;
+  tilt.initialise(kAccel, kZero, true, tiltParams());
+  tilt.closeWindow(legEdge(1.0), false, 0.0);
+  const auto feed = [&](int n, double dt, double ax) {
+    const Eigen::Vector3d f(ax, 0.0, kG);
+    for (int i = 0; i < n; ++i)
+      tilt.propagate(kZero, kZero, f, dt);
+  };
+  feed(40, 0.005, 0.0);
+  feed(60, 0.005, 1.0);
+  feed(30, 0.010, -1.0);
+  feed(40, 0.005, 0.0);
+  tilt.closeWindow(legEdge(1.0), false, 1.0);
+  ASSERT_TRUE(tilt.diagnostics().updated);
+  EXPECT_LE(tilt.diagnostics().residual_angle, 1e-12);
+  EXPECT_LE(angle(tilt.downBodyAt(1.0), kDown), 1e-12);
+}
+
+TEST(ImuTiltReference, InvalidationwithholdsInsertionAndReanchorsBeyondOutlierThreshold)
+{
+  // F1 (#461): after an unobserved IMU gap invalidates the reference, insertion falls back to rot and the next valid
+  // stationary window re-anchors even if the body turned > 30 deg (> 0.5 chord outlier gate) across the gap.
+  ImuTiltReference tilt;
+  tilt.initialise(kAccel, kZero, true, tiltParams(), 10.0);
+  ASSERT_TRUE(tilt.initialised());
+  tilt.invalidate();
+  EXPECT_FALSE(tilt.initialised());
+  EXPECT_TRUE(tilt.active());
+  Eigen::Quaterniond rot(Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitY()));
+  expectSameRotation(rot, fast_lio::insertionRotationFromImuTilt(rot, tilt, false, 12.1));
+
+  // Platform pitched 35 deg (2*sin(17.5 deg) = 0.601 > 0.5) while unobserved, then rests at the tilted attitude.
+  const Eigen::Matrix3d world_to_tilted =
+    Eigen::AngleAxisd(-35.0 * M_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const Eigen::Vector3d tilted_accel = world_to_tilted * kAccel;
+  const Eigen::Vector3d expected_down = world_to_tilted * kDown;
+  tilt.setLastSampleTime(12.1);
+  tilt.closeWindow({}, true, 12.1);
+  EXPECT_FALSE(tilt.initialised());
+  for (int i = 1; i <= kImuHz; ++i)
+    tilt.propagate(kZero, kZero, tilted_accel, kDt);
+  tilt.closeWindow({}, true, 13.1);
+  ASSERT_TRUE(tilt.initialised());
+  ASSERT_TRUE(tilt.diagnostics().updated);
+  EXPECT_EQ(tilt.diagnostics().rejection, ImuTiltWindowRejection::kNone);
+  EXPECT_LE(angle(tilt.downBodyAt(13.1), expected_down), 1e-12);
+}
+
+TEST(ImuTiltReference, ScanBoundaryIntegrationAlignsForceAndLegVelocityHorizons)
+{
+  // B03 (#461 B2): scan window [10, 11] s with IMU every 1/32 s omitting t=11 (right lookahead at 11 + 1/32 s) and a
+  // 1 m/s^2 horizontal pulse over [10.25, 10.75] (leg velocity 0.5 -> 1.0 m/s). Specific-force integration clipped to
+  // [10, 11] s cancels the 0.5 / 1.0 m/s^2 leg difference instead of leaving a 1/62 m/s^2 pseudo tilt.
+  ImuTiltReference tilt;
+  const auto params = tiltParams();
+  tilt.initialise(kAccel, kZero, true, params, 10.0);
+  tilt.seedBoundarySample(10.0, {10.0, kZero, Eigen::Vector3d(0.0, 0.0, kG)});
+  tilt.closeWindow(legEdge(0.5), false, 10.0);
+
+  std::vector<fast_lio::ImuTiltSample> samples;
+  constexpr double dt = 1.0 / 32.0;
+  for (int k = 1; k <= 31; ++k) {
+    const double t = 10.0 + k * dt;
+    const double ax = (t > 10.25 + 1e-9 && t <= 10.75 + 1e-9) ? 1.0 : 0.0;
+    // Piecewise-constant 1 m/s^2 over [10.25, 10.75] with exact step endpoints at 10.25 (0.5) and 10.75 (0.5) under
+    // trapezoidal quadrature gives exact integral 0.5 m/s over [10.25, 10.75].
+    const double sample_ax = (std::abs(t - 10.25) < 1e-9 || std::abs(t - 10.75) < 1e-9) ? 0.5 : ax;
+    samples.push_back({t, kZero, Eigen::Vector3d(sample_ax, 0.0, kG)});
+  }
+  const fast_lio::ImuTiltSample after_end{11.0 + dt, kZero, Eigen::Vector3d(0.0, 0.0, kG)};
+  tilt.propagateScan(11.0, samples, &after_end);
+  tilt.closeWindow(legEdge(1.0), false, 11.0);
+  ASSERT_TRUE(tilt.diagnostics().updated);
+  EXPECT_EQ(tilt.diagnostics().samples, 31);
+  EXPECT_LE(tilt.diagnostics().residual_angle, 1e-12);
+  EXPECT_LE(angle(tilt.downBodyAt(11.0), kDown), 1e-12);
+
+  // First moving window after invalidate() without seedBoundarySample still integrates [10, 10 + 1/32] s so the
+  // specific-force horizon matches the [10, 11] s leg-velocity difference instead of leaving a 1/62 m/s^2 pseudo tilt.
+  tilt.invalidate();
+  tilt.closeWindow(legEdge(0.5), false, 10.0);
+  tilt.propagateScan(11.0, samples, &after_end);
+  tilt.closeWindow(legEdge(1.0), false, 11.0);
+  ASSERT_TRUE(tilt.initialised());
+  ASSERT_TRUE(tilt.diagnostics().updated);
+  EXPECT_EQ(tilt.diagnostics().rejection, ImuTiltWindowRejection::kNone);
+  EXPECT_LE(angle(tilt.downBodyAt(11.0), kDown), 1e-12);
+
+  // Splitting one stationary IMU bracket [0, h] across a scan boundary preserves the same process-noise covariance as
+  // propagating the unsplit bracket once.
+  auto cov_params = params;
+  cov_params.gyr_cov = 0.04;
+  cov_params.b_gyr_cov = 0.0;
+  constexpr double h = 0.02;
+  const fast_lio::ImuTiltSample s0{0.0, kZero, Eigen::Vector3d(0.0, 0.0, kG)};
+  const fast_lio::ImuTiltSample s1{h, kZero, Eigen::Vector3d(0.0, 0.0, kG)};
+  ImuTiltReference unsplit, split;
+  unsplit.initialise(kAccel, kZero, true, cov_params, 0.0);
+  unsplit.seedBoundarySample(0.0, s0);
+  unsplit.propagateScan(h, std::vector<fast_lio::ImuTiltSample>{s1});
+  split.initialise(kAccel, kZero, true, cov_params, 0.0);
+  split.seedBoundarySample(0.0, s0);
+  split.propagateScan(0.5 * h, std::vector<fast_lio::ImuTiltSample>{}, &s1);
+  split.propagateScan(h, std::vector<fast_lio::ImuTiltSample>{s1});
+  EXPECT_LE((unsplit.covariance() - split.covariance()).lpNorm<Eigen::Infinity>(), 1e-15);
+}
+
+TEST(GravityAlignKinematics, NonZeroBiasAttitudeAndGravityJacobiansMatchCentralDifferenceAndKalmanPosterior)
+{
+  // L461-F1 (#461): chain-rule factor A = dh/du = (1 - u^T b / G) I - u b^T / G on attitude and S2 gravity columns.
+  constexpr double G = 9.81;
+  const Eigen::Matrix3d R_wb =
+    (Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(-0.18, Eigen::Vector3d::UnitX()) *
+     Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitY()))
+      .toRotationMatrix();
+  const Eigen::Vector3d g_world =
+    Eigen::AngleAxisd(0.07, Eigen::Vector3d(1.0, -2.0, 0.0).normalized()) * Eigen::Vector3d(0.0, 0.0, -G);
+  // Orthogonal S2 tangent basis M(g) matching MTK::S2::S2_Mx at zero perturbation: dg = -skew(g) * B * dgamma.
+  const Eigen::Vector3d e1 = g_world.unitOrthogonal();
+  const Eigen::Vector3d e2 = g_world.normalized().cross(e1);
+  Eigen::Matrix<double, 3, 2> s2_mx;
+  s2_mx.col(0) = G * e1;
+  s2_mx.col(1) = G * e2;
+
+  const Eigen::Vector3d up_nominal = R_wb.transpose() * (-g_world.normalized());
+  for (const Eigen::Vector3d & bias : {kZero,
+                                       Eigen::Vector3d(0.04, -0.02, 0.0),
+                                       Eigen::Vector3d(0.0, 0.0, 0.05),
+                                       Eigen::Vector3d(0.03, -0.02, 0.05)}) {
+    const Eigen::Matrix3d H_rot = fast_lio::levellingAttitudeJacobian(up_nominal, bias, G);
+    const Eigen::Matrix<double, 3, 2> H_grav =
+      fast_lio::levellingGravityJacobian(up_nominal, bias, G, R_wb, s2_mx, g_world.norm());
+    EXPECT_LE((H_rot * up_nominal).norm(), 1e-15);  // yaw about body-up remains in null space
+
+    constexpr double step = 1e-6;
+    for (int axis = 0; axis < 3; ++axis) {
+      const Eigen::Vector3d dtheta = step * Eigen::Vector3d::Unit(axis);
+      const Eigen::Matrix3d R_plus = R_wb * Eigen::AngleAxisd(step, Eigen::Vector3d::Unit(axis)).toRotationMatrix();
+      const Eigen::Matrix3d R_minus = R_wb * Eigen::AngleAxisd(-step, Eigen::Vector3d::Unit(axis)).toRotationMatrix();
+      const Eigen::Vector3d h_plus =
+        fast_lio::levellingPrediction(R_plus.transpose() * (-g_world.normalized()), bias, G);
+      const Eigen::Vector3d h_minus =
+        fast_lio::levellingPrediction(R_minus.transpose() * (-g_world.normalized()), bias, G);
+      const Eigen::Vector3d numeric = (h_plus - h_minus) / (2.0 * step);
+      EXPECT_LE((H_rot.col(axis) - numeric).lpNorm<Eigen::Infinity>(), 1e-10) << "rot col " << axis;
+      (void)dtheta;
+    }
+    for (int col = 0; col < 2; ++col) {
+      const Eigen::Vector3d tangent = (col == 0 ? e1 : e2);
+      const Eigen::Vector3d axis = g_world.normalized().cross(tangent);
+      const Eigen::Vector3d g_plus = Eigen::AngleAxisd(step, axis) * g_world;
+      const Eigen::Vector3d g_minus = Eigen::AngleAxisd(-step, axis) * g_world;
+      const Eigen::Vector3d h_plus = fast_lio::levellingPrediction(R_wb.transpose() * (-g_plus.normalized()), bias, G);
+      const Eigen::Vector3d h_minus =
+        fast_lio::levellingPrediction(R_wb.transpose() * (-g_minus.normalized()), bias, G);
+      const Eigen::Vector3d numeric = (h_plus - h_minus) / (2.0 * step);
+      EXPECT_LE((H_grav.col(col) - numeric).lpNorm<Eigen::Infinity>(), 1e-10) << "grav col " << col;
+    }
+  }
+
+  // Scalar zero-innovation covariance oracle from 461-levelling.md: u = e_z, b = (0,0,0.05), P_pitch = 0.01,
+  // P_grav = 1e-5, P_ba = 0.001, R = 0.008^2 => posterior P_pitch = 8.4436248271e-5 rad^2.
+  const Eigen::Vector3d u_ez = Eigen::Vector3d::UnitZ();
+  const Eigen::Vector3d b_axial(0.0, 0.0, 0.05);
+  Eigen::Matrix<double, 3, 2> mx_ez = Eigen::Matrix<double, 3, 2>::Zero();
+  mx_ez(0, 0) = G;
+  mx_ez(1, 1) = G;
+  Eigen::Matrix<double, 3, 3> H_sub;  // columns: [delta_theta_y, delta_ba_x, delta_gamma_0]
+  H_sub.col(0) = fast_lio::levellingAttitudeJacobian(u_ez, b_axial, G).col(1);
+  H_sub.col(1) = fast_lio::levellingBiasJacobian(u_ez, G).col(0);
+  H_sub.col(2) = fast_lio::levellingGravityJacobian(u_ez, b_axial, G, Eigen::Matrix3d::Identity(), mx_ez, G).col(0);
+  const Eigen::Matrix3d P_prior = Eigen::Vector3d(0.01, 0.001, 1e-5).asDiagonal();
+  const Eigen::Matrix3d R_meas = Eigen::Vector3d::Constant(0.008 * 0.008).asDiagonal();
+  const Eigen::Matrix3d S = H_sub * P_prior * H_sub.transpose() + R_meas;
+  const Eigen::Matrix3d P_post = P_prior - P_prior * H_sub.transpose() * S.inverse() * H_sub * P_prior;
+  EXPECT_NEAR(P_post(0, 0), 8.4436248271e-5, 1e-14);
+}

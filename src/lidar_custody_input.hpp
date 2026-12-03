@@ -25,11 +25,13 @@ public:
   using Bind = fast_lio_interfaces::srv::BindLidarCustody;
   using Ingress = std::function<LidarIngress(const LidarWindowHeader &, Cloud::UniquePtr)>;
 
-  LidarCustodyInput(rclcpp::Node & node, std::string endpoint, bool compatible, Ingress ingress)
+  LidarCustodyInput(
+    rclcpp::Node & node, std::string endpoint, bool compatible, Ingress ingress, std::function<void()> after_ack = {})
       : node_(node),
         endpoint_(std::move(endpoint)),
         state_(fast_lio_interfaces::newLidarInstance()),
-        ingress_(std::move(ingress))
+        ingress_(std::move(ingress)),
+        afterAck_(std::move(after_ack))
   {
     using fast_lio_interfaces::isLidarCustodyQos;
     using fast_lio_interfaces::isLidarCustodyReaderQos;
@@ -52,6 +54,8 @@ public:
       endpoint_ + "/bind",
       [this](const Bind::Request::SharedPtr req, Bind::Response::SharedPtr res) { bind(*req, *res); });
     logFailure();
+    if (afterAck_)
+      afterAck_();
   }
 
   ~LidarCustodyInput()
@@ -113,6 +117,8 @@ private:
     }
     response.prefix = receipt();
     logFailure();
+    if (afterAck_)
+      afterAck_();
   }
 
   void receive(Window::UniquePtr window)
@@ -140,6 +146,8 @@ private:
       RCLCPP_ERROR(node_.get_logger(), "lidar_custody_fast ACK publication exception: %s", e.what());
     }
     logFailure();
+    if (afterAck_)
+      afterAck_();
   }
 
   void logFailure()
@@ -158,6 +166,7 @@ private:
   std::string endpoint_;
   LidarCustodyReceiver state_;
   Ingress ingress_;
+  std::function<void()> afterAck_;
   bool loggedFailure_{};
   rclcpp::Publisher<Ack>::SharedPtr ack_;
   rclcpp::Subscription<Window>::SharedPtr input_;

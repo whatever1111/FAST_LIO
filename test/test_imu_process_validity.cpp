@@ -790,18 +790,17 @@ TEST(ImuInitializationValidity, NumericalNormBoundaryAndNonFiniteMeans)
   EXPECT_FALSE(fast_lio::validInitializationMean(V3D(0, 0, 9.81), V3D(std::numeric_limits<double>::quiet_NaN(), 0, 0)));
 }
 
-
 TEST(ImuProcessValidity, TiltedStationaryInitializationKeepsGyroBiasInTheImuFrame)
 {
   for (const V3D tilt : {V3D(0.2, -0.3, 0.0), V3D(-0.4, 0.1, 0.0), V3D(0.0, 0.0, 0.0)}) {
     ImuProcess process;
     InitFilter filter;
     configureInitialization(process, filter);
-    const M3D mounting = (Eigen::AngleAxisd(tilt.x(), V3D::UnitX()) *
-                          Eigen::AngleAxisd(tilt.y(), V3D::UnitY())).toRotationMatrix();
+    const M3D mounting =
+      (Eigen::AngleAxisd(tilt.x(), V3D::UnitX()) * Eigen::AngleAxisd(tilt.y(), V3D::UnitY())).toRotationMatrix();
     const V3D acceleration = mounting.transpose() * V3D(0.0, 0.0, 9.81);
     const V3D gyroBias(0.03, -0.02, 0.01);
-    const auto samples = [&](double begin, const V3D& gyro) {
+    const auto samples = [&](double begin, const V3D & gyro) {
       auto input = scan(begin);
       input.lidar->points[0].curvature = 50.0f;
       for (int i = 0; i < 20; ++i)
@@ -824,7 +823,7 @@ TEST(ImuProcessValidity, TiltedStationaryInitializationKeepsGyroBiasInTheImuFram
     updated.bg = updatedBias;
     filter.change_x(updated);
     auto next = scan(10.2);
-    addImu(next, 10.195, acceleration, updatedBias); // refreshed boundary sample
+    addImu(next, 10.195, acceleration, updatedBias);  // refreshed boundary sample
     for (int i = 0; i < 20; ++i)
       addImu(next, 10.2 + i * 0.005, acceleration, updatedBias);
     ASSERT_TRUE(process.Process(next, filter, output));
@@ -853,10 +852,12 @@ TEST(ImuProcessValidity, PopulationScatterRejectsAMovingWindowThenAcceptsFreshSt
   EXPECT_FALSE(process.Process(one, filter, output));
   EXPECT_EQ(process.lastStatus(), ImuProcess::ProcessStatus::kInitializing);
   auto still = scan(10.2);
-  for (int i = 0; i < 20; ++i) addImu(still, 10.2 + i * 0.005);
+  for (int i = 0; i < 20; ++i)
+    addImu(still, 10.2 + i * 0.005);
   EXPECT_FALSE(process.Process(still, filter, output));
   auto next = scan(10.3);
-  for (int i = 0; i < 20; ++i) addImu(next, 10.3 + i * 0.005);
+  for (int i = 0; i < 20; ++i)
+    addImu(next, 10.3 + i * 0.005);
   EXPECT_TRUE(process.Process(next, filter, output));
   EXPECT_TRUE(fast_lio::finiteInitializationState(filter.get_x()));
 }
@@ -886,7 +887,8 @@ TEST(ImuProcessValidity, OverflowingPopulationScatterCannotBypassInitializationV
   EXPECT_TRUE(process.cov_gyr.allFinite());
 }
 
-namespace {
+namespace
+{
 MeasureGroup initializationWindow(double begin, bool moving, bool zeroMean = false)
 {
   auto input = scan(begin);
@@ -909,14 +911,14 @@ TEST(ImuProcessValidity, StillnessTimeoutSpansRetriesFromZeroAndIsStrict)
   for (double begin : {0.0, 30.0, 60.0, 90.0}) {
     auto moving = initializationWindow(begin, true);
     EXPECT_FALSE(process.Process(moving, filter, output));
-    EXPECT_NEAR(process.cov_acc.x(), 0.1024, 1e-12); // not completed (configured noise is 0.1)
+    EXPECT_NEAR(process.cov_acc.x(), 0.1024, 1e-12);  // not completed (configured noise is 0.1)
     EXPECT_DOUBLE_EQ(process.lastProcessedEnd(), moving.lidar_end_time);
     EXPECT_FALSE(process.Process(moving, filter, output));
     EXPECT_EQ(process.lastStatus(), ImuProcess::ProcessStatus::kRejected);
   }
   auto one = scan(90.1);
   addImu(one, 90.195);
-  EXPECT_FALSE(process.Process(one, filter, output)); // exactly 90 did not complete
+  EXPECT_FALSE(process.Process(one, filter, output));  // exactly 90 did not complete
   EXPECT_EQ(process.lastStatus(), ImuProcess::ProcessStatus::kInitializing);
   EXPECT_FALSE(process.initializationDegraded());
   EXPECT_FALSE(process.Process(initializationWindow(90.25, true), filter, output));
@@ -935,7 +937,7 @@ TEST(ImuProcessValidity, ExplicitResetStartsANewAttemptAndStillnessCanRecoverEar
   EXPECT_FALSE(process.Process(initializationWindow(0.0, true), filter, output));
   process.Reset();
   EXPECT_FALSE(process.Process(initializationWindow(100.0, true), filter, output));
-  EXPECT_NEAR(process.cov_acc.x(), 0.1024, 1e-12); // old attempt would already have expired
+  EXPECT_NEAR(process.cov_acc.x(), 0.1024, 1e-12);  // old attempt would already have expired
   auto one = scan(100.1);
   addImu(one, 100.195);
   EXPECT_FALSE(process.Process(one, filter, output));
@@ -944,7 +946,7 @@ TEST(ImuProcessValidity, ExplicitResetStartsANewAttemptAndStillnessCanRecoverEar
   EXPECT_FALSE(process.initializationDegraded());
   EXPECT_TRUE(process.Process(initializationWindow(100.3, false), filter, output));
   process.Reset();
-  EXPECT_FALSE(process.Process(initializationWindow(0.0, false), filter, output)); // Reset also clears scan cursor
+  EXPECT_FALSE(process.Process(initializationWindow(0.0, false), filter, output));  // Reset also clears scan cursor
   EXPECT_TRUE(process.Process(initializationWindow(0.1, false), filter, output));
 }
 
@@ -966,7 +968,7 @@ TEST(ImuProcessValidity, ExpiredAttemptNeverAcceptsAnInvalidMeanAndRetainsConsum
   addImu(one, 100.195);
   EXPECT_FALSE(process.Process(one, filter, output));
   EXPECT_EQ(process.lastStatus(), ImuProcess::ProcessStatus::kInitializing);
-  EXPECT_FALSE(process.Process(invalid, filter, output)); // reseeding must not erase consumption
+  EXPECT_FALSE(process.Process(invalid, filter, output));  // reseeding must not erase consumption
   EXPECT_EQ(process.lastStatus(), ImuProcess::ProcessStatus::kRejected);
   EXPECT_FALSE(process.Process(initializationWindow(100.2, true), filter, output));
   EXPECT_EQ(process.lastOutcome().reason, fast_lio::ImuProcessReason::kInitializationComplete);
@@ -974,8 +976,9 @@ TEST(ImuProcessValidity, ExpiredAttemptNeverAcceptsAnInvalidMeanAndRetainsConsum
   EXPECT_TRUE(process.Process(initializationWindow(100.3, false), filter, output));
 }
 
-namespace {
-void deskewPoints(MeasureGroup& input, const std::vector<float>& offsets)
+namespace
+{
+void deskewPoints(MeasureGroup & input, const std::vector<float> & offsets)
 {
   input.lidar->clear();
   for (float offset : offsets) {
@@ -985,16 +988,17 @@ void deskewPoints(MeasureGroup& input, const std::vector<float>& offsets)
     input.lidar->push_back(p);
   }
 }
-} // namespace
+}  // namespace
 
 TEST(ImuProcessValidity, DeskewIncludesEarliestPointAndInternalBoundaryNeighbors)
 {
   GapFixture fixture(false);
   auto input = scan(10.1);
   deskewPoints(input, {0.0f, 49.999f, 50.0f, 50.001f, 100.0f});
-  for (int i = 0; i <= 20; ++i) addImu(input, 10.1 + i * 0.005);
+  for (int i = 0; i <= 20; ++i)
+    addImu(input, 10.1 + i * 0.005);
   ASSERT_TRUE(fixture.process.Process(input, fixture.filter, fixture.output));
-  for (const auto& p : *fixture.output)
+  for (const auto & p : *fixture.output)
     EXPECT_NEAR(p.x, 7.9 + p.curvature / 1000.0, 2e-6);
 }
 
@@ -1088,7 +1092,8 @@ TEST(ImuProcessValidity, AllOldHistoryPointsStillRejectWithoutAdvancingOrReusing
   auto accepted = scan(10.05);
   deskewPoints(accepted, {51.0f, 100.0f});
   // Retained IMU is 10.095; a valid successor must not prepend older samples.
-  for (int i = 9; i <= 20; ++i) addImu(accepted, 10.05 + i * 0.005);
+  for (int i = 9; i <= 20; ++i)
+    addImu(accepted, 10.05 + i * 0.005);
   ASSERT_TRUE(fixture.process.Process(accepted, fixture.filter, fixture.output));
   EXPECT_NEAR(fixture.filter.get_x().pos.x(), 0.05, 1e-10);
   EXPECT_NEAR(fixture.output->front().x, 8.0 - 0.049, 2e-6);
@@ -1222,7 +1227,8 @@ TEST(ImuProcessValidity, DeskewUsesNegativeSeedOffsetAcrossScanGap)
   auto input = scan(10.125);
   input.lidar_end_time = 10.25;
   deskewPoints(input, {0.0f, 125.0f});
-  for (int i = 0; i <= 30; ++i) addImu(input, 10.1 + i * 0.005);
+  for (int i = 0; i <= 30; ++i)
+    addImu(input, 10.1 + i * 0.005);
   ASSERT_TRUE(fixture.process.Process(input, fixture.filter, fixture.output));
   EXPECT_NEAR(fixture.output->front().x, 7.875, 2e-6);
   EXPECT_NEAR(fixture.output->back().x, 8.0, 2e-6);
@@ -1234,7 +1240,7 @@ TEST(ImuProcessValidity, DeskewSynthesizesOrdinaryTailForTwoMillisecondScan)
   auto input = scan(10.1);
   input.lidar_end_time = 10.102;
   deskewPoints(input, {0.0f, 2.0f});
-  addImu(input, 10.095); // no newer IMU knot than retained filter state
+  addImu(input, 10.095);  // no newer IMU knot than retained filter state
   ASSERT_TRUE(fixture.process.Process(input, fixture.filter, fixture.output));
   EXPECT_NEAR(fixture.output->front().x, 7.998, 2e-6);
   EXPECT_NEAR(fixture.output->back().x, 8.0, 2e-6);
@@ -1247,7 +1253,8 @@ TEST(ImuProcessValidity, InitializationCompletesAtExactlyTenSamples)
   configureInitialization(process, filter);
   auto output = std::make_shared<PointCloudXYZI>();
   auto nine = scan(10.0);
-  for (int i = 0; i < 9; ++i) addImu(nine, 10.0 + i * 0.01);
+  for (int i = 0; i < 9; ++i)
+    addImu(nine, 10.0 + i * 0.01);
   fast_lio::ProcessAudit audit{};
   EXPECT_FALSE(process.Process(nine, filter, output, &audit));
   fast_lio::TimeAdmissionAccounting accounting{};
@@ -1345,10 +1352,11 @@ TEST(ImuProcessValidity, DeskewConstantYawIncludesStartWithNonzeroExtrinsics)
     addImu(input, 10.1 + i * 0.005, restAcceleration, V3D(0, 0, 1));
   ASSERT_TRUE(fixture.process.Process(input, fixture.filter, fixture.output));
   const M3D end = Eigen::AngleAxisd(0.1, V3D::UnitZ()).toRotationMatrix();
-  for (const auto& point : *fixture.output) {
+  for (const auto & point : *fixture.output) {
     const double t = point.curvature / 1000.0;
     const M3D rotation = Eigen::AngleAxisd(t, V3D::UnitZ()).toRotationMatrix();
-    const V3D expected = extrinsic.transpose() *
+    const V3D expected =
+      extrinsic.transpose() *
       (end.transpose() * (rotation * (extrinsic * V3D(8, 0, 0) + translation) + V3D(t - 0.1, 0, 0)) - translation);
     EXPECT_NEAR(point.x, expected.x(), 2e-6);
     EXPECT_NEAR(point.y, expected.y(), 2e-6);
@@ -1414,7 +1422,7 @@ TEST(ImuProcessValidity, DeskewInternalKnotBelongsToPrecedingMotionSegment)
   ASSERT_TRUE(fixture.process.Process(input, fixture.filter, fixture.output));
   const M3D r1 = Eigen::AngleAxisd(knot, V3D::UnitZ()).toRotationMatrix();
   const auto end = fixture.filter.get_x();
-  for (const auto& point : *fixture.output) {
+  for (const auto & point : *fixture.output) {
     const double t = point.curvature / 1000.0;
     const bool first = t <= knot;
     const double d = first ? t : t - knot;
@@ -1423,8 +1431,8 @@ TEST(ImuProcessValidity, DeskewInternalKnotBelongsToPrecedingMotionSegment)
     const V3D headP = first ? V3D::Zero().eval() : V3D(knot, 0, 0);
     const V3D headV = first ? V3D(1, 0, 0) : V3D(1 + knot, 0, 0);
     const double rate = first ? 1.0 : 4.0;
-    const V3D worldPoint = headR * Eigen::AngleAxisd(rate * d, V3D::UnitZ()) * V3D(8, 0, 0) +
-      headP + headV * d + 0.5 * tailR * V3D(rate, 0, 0) * d * d;
+    const V3D worldPoint = headR * Eigen::AngleAxisd(rate * d, V3D::UnitZ()) * V3D(8, 0, 0) + headP + headV * d +
+                           0.5 * tailR * V3D(rate, 0, 0) * d * d;
     const V3D expected = end.rot.inverse() * (worldPoint - end.pos);
     EXPECT_NEAR(point.x, expected.x(), 2e-6);
     EXPECT_NEAR(point.y, expected.y(), 2e-6);
@@ -1772,4 +1780,56 @@ TEST(ImuProcessValidity, EmptyScanBridgeUsesTheIntervalAcrossTheScanEnd)
   EXPECT_NEAR(f.process.gap_summary.longest_s, 0.1, 1e-6);
   EXPECT_NEAR(f.process.gap_summary.longest_interval_s, 0.135, 1e-6);  // from 10.195 to 10.33
   EXPECT_EQ(f.process.frameTailCounts().bracketed, 2u);
+}
+
+TEST(ImuProcessValidity, FrameTailBracketBeyondCoverageLimitSkipsWithoutPropagatingState)
+{
+  // F1 (#465): prefix samples {10.0, 10.09375} inside [10.0, 10.125] satisfy prefix coverage, while the lookahead
+  // right-endpoint sample at 12.59375 forms a 2.5 s > max_gap_s (2.0 s) bracket and must reject as kCoverageGap
+  // without mutating state, covariance, or deskewed output.
+  GapFixture f(true);
+  f.process.coverage_params = {2.0, 0.1};
+  f.process.gap_params.min_gap_s = 0.1;
+  f.process.gap_params.empty_scans = true;
+  const V3D rest = -f.filter.get_x().grav.get_vect() * f.process.gravity_norm() / fast_lio::G_m_s2;
+  // Advance cleanly to 10.1 so last_imu_ is at 10.1, then test [10.1, 10.225] with a = 10.19375 and b = 12.69375.
+  auto warmup = scan(10.1);
+  warmup.lidar_end_time = 10.1;
+  warmup.lidar->points[0].curvature = 0.0f;
+  addImu(warmup, 10.1, rest, V3D::Zero());
+  ASSERT_TRUE(f.process.Process(warmup, f.filter, f.output));
+
+  const auto state_before = f.filter.get_x();
+  const auto cov_before = f.filter.get_P();
+  auto over_limit = scan(10.1);
+  over_limit.lidar_end_time = 10.225;
+  deskewPoints(over_limit, {0.0f, 125.0f});
+  addImu(over_limit, 10.19375, rest, V3D::Zero());
+  const auto far_after = imuSample(12.69375, rest, V3D(0.0, 0.0, 2.0));
+  f.process.setFrameTailImu(far_after);
+  EXPECT_FALSE(f.process.Process(over_limit, f.filter, f.output));
+  EXPECT_EQ(f.process.lastStatus(), ImuProcess::ProcessStatus::kCoverageGap);
+  EXPECT_EQ(f.process.coverage_result.status, fast_lio::ImuCoverageStatus::kGap);
+  EXPECT_DOUBLE_EQ(f.process.coverage_result.max_gap_s, 2.5);
+  EXPECT_EQ(f.process.lastOutcome().disposition, fast_lio::ImuDisposition::kCommitted);
+  EXPECT_EQ(f.process.lastOutcome().reason, fast_lio::ImuProcessReason::kCoverageGap);
+  EXPECT_DOUBLE_EQ(f.process.lastProcessedEnd(), 10.225);
+  EXPECT_TRUE(f.output->empty());
+  expectUnchangedInitialization(f.filter, state_before, cov_before);
+
+  // Exact boundary (2.0 s == max_gap_s) and disabled limit (max_gap_s = 0) remain accepted.
+  for (const double limit_s : {2.0, 0.0}) {
+    GapFixture ok(true);
+    ok.process.coverage_params = {limit_s, 0.1};
+    ok.process.gap_params.min_gap_s = 0.1;
+    auto target = scan(10.1);
+    target.lidar_end_time = 10.225;
+    deskewPoints(target, {0.0f, 125.0f});
+    addImu(target, 10.19375, rest, V3D::Zero());
+    const double next_t = limit_s == 0.0 ? 12.69375 : (10.19375 + 2.0);
+    ok.process.setFrameTailImu(imuSample(next_t, rest, V3D(0.0, 0.0, 0.5)));
+    EXPECT_TRUE(ok.process.Process(target, ok.filter, ok.output)) << "limit_s=" << limit_s;
+    EXPECT_EQ(ok.process.lastStatus(), ImuProcess::ProcessStatus::kProcessed);
+    EXPECT_FALSE(ok.output->empty());
+  }
 }

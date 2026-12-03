@@ -7551,7 +7551,6 @@ private:
   std::uint64_t entry_view_round_ = 0;  // the recovery episode the entry view was last opened for
 };
 
-#ifndef FASTLIO_AS_COMPONENT
 namespace
 {
 void relayStandaloneSigterm(int) noexcept
@@ -7562,7 +7561,7 @@ void relayStandaloneSigterm(int) noexcept
 }
 }  // namespace
 
-int main(int argc, char ** argv)
+int fast_lio_run_standalone(int argc, char ** argv)
 {
   // Preserve the pre-init action, not rclcpp's subsequently uninstalled SIGTERM handler.
   struct sigaction previousTermAction{};
@@ -7662,14 +7661,9 @@ int main(int argc, char ** argv)
   }
   return 0;
 }
-#endif  // FASTLIO_AS_COMPONENT
 
-#ifdef FASTLIO_AS_COMPONENT
-// Built as a SHARED rclcpp component (see CMakeLists) so LaserMappingNode can load
-// into the shared input_adapters MT container and receive /lio/points via an
-// intra-process pointer move instead of an 8 MB cross-process DDS copy. main() is
-// excluded in this build; the container owns the spin loop. The node's many
-// file-scope globals are safe here because exactly ONE LaserMappingNode is loaded.
+// Registered unconditionally in the shared object set so LaserMappingNode loads into the
+// shared input_adapters MT container via intra-process pointer move, while fastlio_mapping
+// links the same compiled objects through fastlio_mapping_main.cpp without recompiling.
 #include "rclcpp_components/register_node_macro.hpp"
 RCLCPP_COMPONENTS_REGISTER_NODE(LaserMappingNode)
-#endif  // FASTLIO_AS_COMPONENT

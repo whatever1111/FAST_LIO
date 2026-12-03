@@ -18,6 +18,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+option(ENABLE_LLD "Use LLVM lld linker when available (faster linking, lower peak RSS)" ON)
+if(ENABLE_LLD AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  find_program(FASTLIO_LLD_EXECUTABLE ld.lld)
+  if(FASTLIO_LLD_EXECUTABLE)
+    message(STATUS "fast_lio: fast linker enabled: ${FASTLIO_LLD_EXECUTABLE} (-fuse-ld=lld)")
+    add_link_options(-fuse-ld=lld -L/usr/local/lib)
+  endif()
+endif()
+
 message(STATUS "Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 
 include(ProcessorCount)
@@ -105,18 +114,28 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 )
 ament_export_dependencies(rosidl_default_runtime)
 
-add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
+# ─────────── Shared production object compilation (single-compile) ────────────
+# Compile the 6 heavy mapping translation units once with PIC and link their
+# object files directly into both the self-contained standalone executable
+# (fastlio_mapping) and the intra-process component library
+# (fastlio_mapping_component). Keeping OBJECT (rather than linking fastlio_mapping
+# dynamically against libfastlio_mapping_component.so) preserves single-binary
+# staging via lio_stage_add and avoids archive dead-stripping of the component's
+# CLASS_LOADER_REGISTER_CLASS initializer.
+add_library(fastlio_mapping_objs OBJECT
+  src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
   src/frontend_parameters_ros.cpp src/frontend_measurement.cpp src/frontend_export_witness.cpp)
-target_include_directories(fastlio_mapping BEFORE PRIVATE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
-target_include_directories(fastlio_mapping PUBLIC
+set_target_properties(fastlio_mapping_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(fastlio_mapping_objs BEFORE PRIVATE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
+target_include_directories(fastlio_mapping_objs PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
+target_link_libraries(fastlio_mapping_objs ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
 if(PythonLibs_FOUND)
-  target_link_libraries(fastlio_mapping ${PYTHON_LIBRARIES})
-  target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
+  target_link_libraries(fastlio_mapping_objs ${PYTHON_LIBRARIES})
+  target_include_directories(fastlio_mapping_objs PRIVATE ${PYTHON_INCLUDE_DIRS})
 endif()
 
 # Option B: iVox voxel-grid map backend (drop-in for ikd-Tree). Default ON for the GPS
@@ -124,7 +143,7 @@ endif()
 # to fall back to ikd-Tree (e.g. GPS-denied, where iVox's raw-Z is weaker — GPS masks it).
 option(USE_IVOX "Use the iVox voxel-grid map backend instead of ikd-Tree" ON)
 if(USE_IVOX)
-  target_compile_definitions(fastlio_mapping PRIVATE USE_IVOX)
+  target_compile_definitions(fastlio_mapping_objs PRIVATE USE_IVOX)
   message(STATUS "fast_lio: map backend = iVox (default; -DUSE_IVOX=OFF for ikd-Tree)")
 else()
   message(STATUS "fast_lio: map backend = ikd-Tree (USE_IVOX=OFF)")
@@ -134,40 +153,44 @@ list(APPEND EOL_LIST "foxy" "galactic" "eloquent" "dashing" "crystal")
 
 if($ENV{ROS_DISTRO} IN_LIST EOL_LIST)
   # Custommsg to support foxy & galactic
-  rosidl_target_interfaces(fastlio_mapping
+  rosidl_target_interfaces(fastlio_mapping_objs
     ${PROJECT_NAME} "rosidl_typesupport_cpp")
 else()
   rosidl_get_typesupport_target(cpp_typesupport_target
     ${PROJECT_NAME} "rosidl_typesupport_cpp")
-  target_link_libraries(fastlio_mapping ${cpp_typesupport_target})
+  target_link_libraries(fastlio_mapping_objs ${cpp_typesupport_target})
 endif()
 
+ament_target_dependencies(fastlio_mapping_objs ${dependencies})
+
+add_executable(fastlio_mapping src/fastlio_mapping_main.cpp)
+target_include_directories(fastlio_mapping PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  ${PCL_INCLUDE_DIRS}
+)
+target_link_libraries(fastlio_mapping fastlio_mapping_objs ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
+if(PythonLibs_FOUND)
+  target_link_libraries(fastlio_mapping ${PYTHON_LIBRARIES})
+endif()
+if(cpp_typesupport_target)
+  target_link_libraries(fastlio_mapping ${cpp_typesupport_target})
+else()
+  rosidl_target_interfaces(fastlio_mapping
+    ${PROJECT_NAME} "rosidl_typesupport_cpp")
+endif()
 ament_target_dependencies(fastlio_mapping ${dependencies})
 
 # ─────────── Composable component (intra-process zero-copy) ───────────────────
-# Built from the SAME sources as the standalone executable but with
-# FASTLIO_AS_COMPONENT, which excludes main() and registers LaserMappingNode as an
-# rclcpp component. This lets FAST-LIO load into the shared input_adapters MT
-# container, where the lidar_adapter hands it /lio/points via an intra-process
-# unique_ptr move instead of an ~8 MB cross-process DDS copy. The node's file-scope
-# globals are safe because exactly ONE LaserMappingNode is ever loaded.
-add_library(fastlio_mapping_component SHARED
-  src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
-  src/frontend_parameters_ros.cpp src/frontend_measurement.cpp src/frontend_export_witness.cpp)
-target_include_directories(fastlio_mapping_component BEFORE PRIVATE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
-target_compile_definitions(fastlio_mapping_component PRIVATE FASTLIO_AS_COMPONENT)
+add_library(fastlio_mapping_component SHARED src/fastlio_mapping_component_entry.cpp)
 target_include_directories(fastlio_mapping_component PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping_component ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
+target_link_libraries(fastlio_mapping_component fastlio_mapping_objs ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
 if(PythonLibs_FOUND)
   target_link_libraries(fastlio_mapping_component ${PYTHON_LIBRARIES})
-  target_include_directories(fastlio_mapping_component PRIVATE ${PYTHON_INCLUDE_DIRS})
-endif()
-if(USE_IVOX)
-  target_compile_definitions(fastlio_mapping_component PRIVATE USE_IVOX)
 endif()
 if(cpp_typesupport_target)  # set by rosidl_get_typesupport_target above (non-EOL distros)
   target_link_libraries(fastlio_mapping_component ${cpp_typesupport_target})

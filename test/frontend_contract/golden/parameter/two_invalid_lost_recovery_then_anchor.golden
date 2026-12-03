@@ -1,5 +1,5 @@
 # frontend contract golden: parameter/two_invalid_lost_recovery_then_anchor
-# fork_sha: d3a197e0c03598bfb5a077a8876e12dd3b4edb84
+# fork_sha: 997270653173dfbfb60e9946406de600018dff58
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
@@ -26,4 +26,4 @@ override zupt_anchor_confirm_scans type=integer value=0
 outcome threw std::invalid_argument: "lost_recovery_stable_sec must be finite and positive (representable in ns); lost_recovery_en=true requires reanchor_total_timeout_sec > 0"
 event.v1 declare_front declared=102 names_sha256=5d49e9c62055cd12fa09d48cc6ad097a22c7884c43b2aae9c757e9825a2d64e9
 event.v1 typed_outputs declared=106 names_sha256=dfa1225d30c0f84c1de9bc54abd99bb62a0dd155d0c0e87483d0aa2ded650d70
-event.v1 declare_back declared=176 names_sha256=06ab111cd85ada52df01c49c3db7d82f58048f8fe04632872f1338193c4761d2
+event.v1 declare_back declared=181 names_sha256=55aead27d536f55256ded6939bf43bc4e3970ec48dda1076eefe4399505b91f5

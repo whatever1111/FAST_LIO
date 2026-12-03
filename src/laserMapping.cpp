@@ -5573,6 +5573,7 @@ private:
   // the whole insertion pipeline; a parked scan only withholds its own batch while earlier ones mature.
   std::size_t updateMapAfterScan(const state_ikfom & before,
                                  bool degraded,
+                                 bool reanchor_degraded,
                                  double scan_rms_range,
                                  fast_lio::TimeAdmissionAccounting * observer)
   {
@@ -5583,6 +5584,7 @@ private:
     const bool parked_write = fast_lio::decideParkedMapWrite(&parked_map_write_, parked_in).write;
     const bool map_open = map_enabled && !flio_map_frozen && !frozen_by_prior;
     const bool stage_scan = map_open && parked_write;
+    afterPublishedWitness(stage_scan, reanchor_degraded, anchor_final_snapshot);
     if (stage_scan)
       map_reach_.noteWritten();
     const double map_reach_radius = map_reach_.radius(DET_RANGE, fast_lio::mapVoxelEdge(ikdtree));
@@ -5743,7 +5745,7 @@ private:
     scan.anchor.scanTimeSec = lidar_end_time;
     scan.anchor.positionOdom = state_point.pos;
     scan.anchor.rotationOdom = mapInsertionRotation(prior_map_installed_);
-    scan.anchor.parked = parked_map_write_.rest_proven;
+    scan.anchor.parked = parked_map_write_.last_anchored_scan.has_value();
     scan.anchor.currentMapGeneration = fast_lio::mapGeneration(ikdtree).value_or(0);
     scan.dtSec = lidar_end_time - Measures.lidar_beg_time;
     scan.meanResidualM = res_mean_last;
@@ -7176,7 +7178,6 @@ private:
       reference_pending = reference_health_en;
       const auto & final = anchor_final_snapshot;
       publish_odometry(pubOdomAftMapped_, tf_broadcaster_, final);
-      afterPublishedWitness(map_write, reanchor.degraded, final);
       accounting.finish(fast_lio::AdmissionExit::kPublished);
       markPublishedRecord();
       if (frontend_observation_en)
@@ -7184,8 +7185,8 @@ private:
 
       /*** add the feature points to map kdtree, then delete what this scan left out of reach ***/
       t3 = omp_get_wtime();
-      const int add_point_size =
-        static_cast<int>(updateMapAfterScan(state_before_update, flio_in_degraded, scan_ranges.rms_range, observer));
+      const int add_point_size = static_cast<int>(
+        updateMapAfterScan(state_before_update, flio_in_degraded, reanchor.degraded, scan_ranges.rms_range, observer));
       t5 = omp_get_wtime();
 
       // [ikd-profile] per-scan split: iEKF (search-bound) vs map_incre Add vs transform

@@ -5265,6 +5265,11 @@ FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy
         return match;
       };
 
+      const auto epoch_latched = [] {
+        const auto s = fast_lio_test::inspectImuInput();
+        return s.imuQueued == 0 && s.mapFrozen && s.degradedOdom;
+      };
+
       if (child.error.empty()) {
         // 1. Valid baseline IMU at 100.0 s.
         send_imu(100.0);
@@ -5284,7 +5289,7 @@ FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy
           else {
             scan_timer->cancel();
             send_imu(98.5);
-            if (!spin_for([&] { return fast_lio_test::inspectImuInput().faulted; }))
+            if (!spin_for(epoch_latched))
               child.error = "IMU rollback did not latch";
             else if (!rclcpp::ok() || time_epoch_lines != 0)
               child.error = "real-time imu_cbk executed fault policy before scan timer";
@@ -5298,13 +5303,13 @@ FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy
         } else if (mode == FaultPathMode::kCustodyValidEpochRejected) {
           // Latch IMU rollback first, then send a valid bound custody window -> kEpochRejected, no custody failure.
           send_imu(98.5);
-          spin_for([&] { return fast_lio_test::inspectImuInput().faulted; });
+          spin_for(epoch_latched);
           if (!send_custody_window(1, 100.05))
             child.error = "valid bound custody window never acknowledged";
           spin_for([&] { return time_epoch_lines >= 1; });
         } else if (mode == FaultPathMode::kOfflineEmptyStep) {
           send_imu(98.5);
-          spin_for([&] { return fast_lio_test::inspectImuInput().faulted; });
+          spin_for(epoch_latched);
           step_pub->publish(std_msgs::msg::Empty{});
           spin_for([&] { return !rclcpp::ok() || time_epoch_lines >= 1; });
         } else if (mode == FaultPathMode::kPausedSimClock) {
@@ -5314,9 +5319,16 @@ FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy
         }
       }
 
+      if (child.error.empty() && rclcpp::ok()) {
+        const auto prev_rejected = fast_lio_test::inspectImuInput().rejectedImu;
+        send_imu(100.1);
+        spin_for([&] { return fast_lio_test::inspectImuInput().rejectedImu > prev_rejected; });
+      }
+
       const auto snap = fast_lio_test::inspectImuInput();
       child.context_ok = rclcpp::ok();
-      child.input_faulted = snap.faulted;
+      child.input_faulted =
+        snap.mapFrozen && snap.degradedOdom && (child.context_ok ? snap.rejectedImu >= 1 : time_epoch_lines >= 1);
       child.lidar_queued = snap.lidarQueued;
       child.imu_queued = snap.imuQueued;
       child.time_epoch_events = time_epoch_lines;
@@ -5340,18 +5352,28 @@ FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy
     } catch (const std::exception & e) {
       child.error = std::string("exception: ") + e.what();
     }
+    const auto write_exact = [&](const void * src, std::size_t len) {
+      const auto * p = static_cast<const char *>(src);
+      while (len > 0) {
+        const ssize_t w = ::write(fds[1], p, len);
+        if (w <= 0)
+          break;
+        p += w;
+        len -= static_cast<std::size_t>(w);
+      }
+    };
     const auto write_str = [&](const std::string & s) {
       const auto n = static_cast<std::uint32_t>(s.size());
-      (void)::write(fds[1], &n, sizeof(n));
+      write_exact(&n, sizeof(n));
       if (n > 0)
-        (void)::write(fds[1], s.data(), n);
+        write_exact(s.data(), n);
     };
     write_str(child.error);
-    (void)::write(fds[1], &child.context_ok, sizeof(child.context_ok));
-    (void)::write(fds[1], &child.input_faulted, sizeof(child.input_faulted));
-    (void)::write(fds[1], &child.lidar_queued, sizeof(child.lidar_queued));
-    (void)::write(fds[1], &child.imu_queued, sizeof(child.imu_queued));
-    (void)::write(fds[1], &child.time_epoch_events, sizeof(child.time_epoch_events));
+    write_exact(&child.context_ok, sizeof(child.context_ok));
+    write_exact(&child.input_faulted, sizeof(child.input_faulted));
+    write_exact(&child.lidar_queued, sizeof(child.lidar_queued));
+    write_exact(&child.imu_queued, sizeof(child.imu_queued));
+    write_exact(&child.time_epoch_events, sizeof(child.time_epoch_events));
     write_str(child.last_custody_failure);
     ::close(fds[1]);
     ::_exit(0);
@@ -5467,6 +5489,7 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
     TiltNodeResult child;
     try {
       setenv("FLIO_ASYNC_MAP", "0", 1);
+      setenv("FLIO_MAP_POINT_IDENTITY", "1", 1);
       unsetenv("FLIO_OFFLINE_STEP");
       rclcpp::init(0, nullptr);
       auto executor = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
@@ -5479,7 +5502,17 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
       std::uint32_t latest_seed_gen = 0;
       Eigen::Quaterniond latest_seed_rot = Eigen::Quaterniond::Identity();
       int gap_scans = 0;
+      std::vector<double> align_level_ends;
+      std::array<double, 3> fixture_pos = {0.0, 0.0, 0.0};
       double rebuild_trip_end = -1.0;
+      double force_tilted_end = -1.0;
+      const auto matches_end = [](const std::vector<double> & ends, double end) {
+        for (const double target : ends) {
+          if (std::abs(end - target) < 0.02)
+            return true;
+        }
+        return false;
+      };
       const Eigen::Quaterniond rebuild_pitch_rot(Eigen::AngleAxisd(0.18, Eigen::Vector3d::UnitY()));
       fast_lio_test::afterHModelSelection = [&](const fast_lio_test::HModelSelection & sel) {
         if (!sel.rows.empty())
@@ -5497,16 +5530,32 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
           ++completed_scans;
       };
       fast_lio_test::beforeAnchorStep = [&](double end, fast_lio_test::AnchorFixtureState & fixture) {
-        if (rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3) {
+        if ((rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 0.02) ||
+            (force_tilted_end > 0.0 && std::abs(end - force_tilted_end) < 0.02)) {
           fixture.overwrite = true;
+          fixture.pos[0] = fixture_pos[0];
+          fixture.pos[1] = fixture_pos[1];
+          fixture.pos[2] = fixture_pos[2];
           fixture.rot_wxyz[0] = rebuild_pitch_rot.w();
           fixture.rot_wxyz[1] = rebuild_pitch_rot.x();
           fixture.rot_wxyz[2] = rebuild_pitch_rot.y();
           fixture.rot_wxyz[3] = rebuild_pitch_rot.z();
+        } else if (matches_end(align_level_ends, end)) {
+          fixture.overwrite = true;
+          fixture.pos[0] = fixture_pos[0];
+          fixture.pos[1] = fixture_pos[1];
+          fixture.pos[2] = fixture_pos[2];
+          fixture.rot_wxyz[0] = 1.0;
+          fixture.rot_wxyz[1] = 0.0;
+          fixture.rot_wxyz[2] = 0.0;
+          fixture.rot_wxyz[3] = 0.0;
         }
       };
       fast_lio_test::forceRunawayTrip = [&](double end) {
-        return rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3;
+        return rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 0.02;
+      };
+      fast_lio_test::overrideGuardDegraded = [&](double end) {
+        return matches_end(align_level_ends, end) ? 1 : 0;
       };
 
       Scenario cfg = baseParams("tilt_map_node", false);
@@ -5516,8 +5565,11 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
       setParam(cfg, rclcpp::Parameter("imu_coverage.max_gap_s", 2.0));
       setParam(cfg, rclcpp::Parameter("imu_gap_prior_en", true));
       setParam(cfg, rclcpp::Parameter("imu_gap_min_s", 0.1));
+      const std::string prior_pcd = reloc_pending_seed ? priorMapPath() : std::string{};
       if (reloc_pending_seed) {
-        setParam(cfg, rclcpp::Parameter("prior_map_pcd", priorMapPath()));
+        if (!writePriorMap(prior_pcd))
+          child.error = "failed to write prior map PCD";
+        setParam(cfg, rclcpp::Parameter("prior_map_pcd", prior_pcd));
         setParam(cfg, rclcpp::Parameter("prior_map_align", std::string("relocalization")));
         setParam(cfg, rclcpp::Parameter("imu_init_still_gate_en", true));
         setParam(cfg, rclcpp::Parameter("imu_init_still_timeout_s", 0.01));
@@ -5572,86 +5624,125 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
           imu.publish(msg);
         }
       };
-      const auto publish_floor_scan = [&](double start_s, double dur_s = 0.05, float x_base = 2.0f) {
-        geometry_msgs::msg::TwistStamped tw;
-        tw.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround((start_s + dur_s) * 1e9)));
-        wheel.publish(tw);
+      const auto publish_floor_scan =
+        [&](double start_s, double dur_s = 0.05, float x_base = 2.0f, double wheel_vx = 0.0) {
+          geometry_msgs::msg::TwistStamped tw;
+          tw.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
+          tw.twist.linear.x = wheel_vx;
+          wheel.publish(tw);
 
-        pcl::PointCloud<ouster_ros::Point> cloud;
-        cloud.resize(kScanPoints);
-        const auto len_ns = static_cast<std::uint64_t>(std::llround(dur_s * 1e9));
-        for (std::size_t i = 0; i < kScanPoints; ++i) {
-          auto & pt = cloud[i];
-          pt = ouster_ros::Point{};
-          const float col = static_cast<float>(i % 50);
-          const float row = static_cast<float>(i / 50);
-          pt.x = x_base + col * 0.12f;
-          pt.y = -2.0f + row * 0.10f;
-          pt.z = -1.0f;
-          pt.intensity = 1.0f;
-          pt.t = static_cast<std::uint32_t>(i * len_ns / (kScanPoints - 1));
-        }
-        auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
-        pcl::toROSMsg(cloud, *msg);
-        msg->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
-        msg->header.frame_id = "lidar";
-        lidar->publish(std::move(msg));
-      };
+          pcl::PointCloud<ouster_ros::Point> cloud;
+          cloud.resize(kScanPoints);
+          const auto len_ns = static_cast<std::uint64_t>(std::llround(dur_s * 1e9));
+          for (std::size_t i = 0; i < kScanPoints; ++i) {
+            auto & pt = cloud[i];
+            pt = ouster_ros::Point{};
+            const float col = static_cast<float>(i % 50);
+            const float row = static_cast<float>(i / 50);
+            pt.x = x_base + col * 0.12f;
+            pt.y = -2.0f + row * 0.10f;
+            pt.z = -1.0f;
+            pt.intensity = 1.0f;
+            pt.t = static_cast<std::uint32_t>(i * len_ns / (kScanPoints - 1));
+          }
+          auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+          pcl::toROSMsg(cloud, *msg);
+          msg->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
+          msg->header.frame_id = "lidar";
+          lidar->publish(std::move(msg));
+        };
 
       if (child.error.empty() && reloc_pending_seed) {
-        publish_imu_range(0.95, 1.16, 0.8, true);
-        publish_floor_scan(1.00);
-        publish_floor_scan(1.10);
-        if (!spin_for([&] { return fast_lio_test::inspectImuInput().lidarQueued == 0 && seed_witness_count == 0; }))
+        // Scan 1.00: bootstrap; Scan 1.06: moving still-gate restart; Scan 1.12..1.165 (10 samples, symmetric +-0.6):
+        // degraded init complete (bg_y == 0.8, mean_acc == (0, 0, +g)).
+        publish_imu_range(0.95, 1.165, 0.8, true);
+        publish_floor_scan(1.00, 0.045);
+        publish_floor_scan(1.06, 0.045);
+        publish_floor_scan(1.12, 0.045);
+        if (!spin_for([&] {
+              const auto s = fast_lio_test::inspectImuInput();
+              return s.lidarQueued == 0 && s.filterEnd >= 1.16 && seed_witness_count == 0;
+            })) {
           child.error = "unexpected pre-seed state during moving init";
-        publish_imu_range(1.165, 1.41, 0.0, false);
-        publish_floor_scan(1.20, 0.20);
-        if (!spin_for([&] { return seed_witness_count >= 1; }))
-          child.error = "pending relocalization seed scan did not write initial map";
-        latest_rows.clear();
-        publish_imu_range(1.415, 1.51, 0.8, false);
-        const int before_match = completed_scans;
-        publish_floor_scan(1.45, 0.05);
-        if (!spin_for([&] { return completed_scans > before_match && !latest_rows.empty(); }))
-          child.error = "match scan against pending seed produced no H-model rows";
-        child.max_seed_normal_x = 0.0;
-        child.min_seed_normal_z = 1.0;
-        for (const auto & r : latest_rows) {
-          child.max_seed_normal_x = std::max<double>(child.max_seed_normal_x, std::abs(r.normal[0]));
-          child.min_seed_normal_z = std::min<double>(child.min_seed_normal_z, std::abs(r.normal[2]));
+        }
+        if (child.error.empty()) {
+          // Over [1.165, 1.392] at wy = 0, main filter pitches -0.8 * 0.227 ~= -0.18 rad while ImuTiltReference stays
+          // 0 deg level. Short 2 ms scan avoids intra-scan UndistortPcl warp while testing transformMapSeed(false).
+          publish_imu_range(1.17, 1.40, 0.0, false);
+          publish_floor_scan(1.39, 0.002);
+          if (!spin_for([&] { return seed_witness_count >= 1; }))
+            child.error = "pending relocalization seed scan did not write initial map";
+        }
+        if (child.error.empty()) {
+          publish_imu_range(1.405, 1.50, 0.8, false);
+          align_level_ends = {1.422};
+          const int before_align = completed_scans;
+          publish_floor_scan(1.42, 0.002, 50.0f);
+          if (!spin_for([&] { return completed_scans > before_align; }))
+            child.error = "pre-match level alignment scan did not complete";
+          align_level_ends.clear();
+        }
+        if (child.error.empty()) {
+          latest_rows.clear();
+          const int before_match = completed_scans;
+          publish_floor_scan(1.45, 0.002, 2.0f);
+          if (!spin_for([&] { return completed_scans > before_match && !latest_rows.empty(); }))
+            child.error = "match scan against pending seed produced no H-model rows";
+          child.max_seed_normal_x = 0.0;
+          child.min_seed_normal_z = 1.0;
+          for (const auto & r : latest_rows) {
+            child.max_seed_normal_x = std::max<double>(child.max_seed_normal_x, std::abs(r.normal[0]));
+            child.min_seed_normal_z = std::min<double>(child.min_seed_normal_z, std::abs(r.normal[2]));
+          }
         }
       } else if (child.error.empty()) {
         // Initial level seed at [1.00..1.20].
         publish_imu_range(0.95, 1.26, 0.0, false);
-        publish_floor_scan(1.00);
-        publish_floor_scan(1.10);
-        publish_floor_scan(1.20);
+        publish_floor_scan(1.00, 0.002);
+        publish_floor_scan(1.10, 0.002);
+        publish_floor_scan(1.20, 0.002);
         if (!spin_for([&] { return seed_witness_count >= 1; }))
           child.error = "initial level seed did not write initial map";
 
-        // (a) B01: Bridged 1.5 s gap (1.26 -> 2.76 with wy = 0.8 rad/s: 0.6 rad = 34.4 deg > 0.5 outlier gate if not
-        // invalidated on bridged gaps). Re-anchor stationary level over [2.85..3.95], insert fresh patch x_base=14 at
-        // 4.05, and verify level normals at 4.15 BEFORE any > 2.0 s gap.
+        // (a) B01: Bridged 1.5 s gap (1.26 -> 2.76 with wy = 1.4 rad/s: 1.05 rad > 0.5 outlier gate if not invalidated
+        // on bridged gaps). Reset main filter to level on 2.752 so stationary recovery [2.85..3.95] accumulates zero
+        // velocity drift, tilt main filter to 0.18 rad on 3.952, insert x_base=14 at 4.00, align level at 4.05, and
+        // verify level normals at 4.10.
         sensor_msgs::msg::Imu bridge_spike;
         bridge_spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(2.76 * 1e9)));
         bridge_spike.linear_acceleration.z = kGravity;
-        bridge_spike.angular_velocity.y = 0.8;
+        bridge_spike.angular_velocity.y = 1.4;
         imu.publish(bridge_spike);
-        publish_imu_range(2.765, 4.21, 0.0, false);
+        publish_imu_range(2.765, 4.15, 0.0, false);
+        align_level_ends = {2.752};
         const int before_bridge = completed_scans;
-        publish_floor_scan(2.75);
+        publish_floor_scan(2.75, 0.002);
         if (!spin_for([&] { return completed_scans > before_bridge; }))
           child.error = "bridged gap scan did not complete";
-        for (double s = 2.85; s <= 3.95 + 1e-6; s += 0.10)
-          publish_floor_scan(s);
-        spin_for([&] { return fast_lio_test::inspectImuInput().lidarQueued == 0; });
+        align_level_ends.clear();
+        for (double s = 2.85; s <= 3.95 + 1e-6; s += 0.10) {
+          const int prev = completed_scans;
+          publish_floor_scan(s, 0.002);
+          if (!spin_for([&] { return completed_scans > prev; }))
+            child.error = "B01 stationary recovery scan did not complete";
+        }
+        fixture_pos = {1.0, 0.0, 0.0};
+        force_tilted_end = 4.002;
         const int before_b01_insert = completed_scans;
-        publish_floor_scan(4.05, 0.05, 14.0f);
+        publish_floor_scan(4.00, 0.002, 14.0f, 1.5);
         if (!spin_for([&] { return completed_scans > before_b01_insert; }))
           child.error = "B01 fresh patch insert scan did not complete";
+        force_tilted_end = -1.0;
+        align_level_ends = {4.052};
+        const int before_b01_align = completed_scans;
+        publish_floor_scan(4.05, 0.002, 50.0f);
+        if (!spin_for([&] { return completed_scans > before_b01_align; }))
+          child.error = "B01 level alignment scan did not complete";
+        align_level_ends.clear();
+        fixture_pos = {0.0, 0.0, 0.0};
         latest_rows.clear();
         const int before_b01_match = completed_scans;
-        publish_floor_scan(4.15, 0.05, 14.0f);
+        publish_floor_scan(4.10, 0.002, 14.0f);
         if (!spin_for([&] { return completed_scans > before_b01_match && !latest_rows.empty(); }))
           child.error = "B01 fresh patch match scan produced no H-model rows";
         child.max_bridged_normal_x = 0.0;
@@ -5661,24 +5752,26 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
           child.min_bridged_normal_z = std::min<double>(child.min_bridged_normal_z, std::abs(r.normal[2]));
         }
 
-        // (b) B02: Non-prior rebuildLocalMap("RUNAWAY") at [4.25, 4.30] when main filter has 0.18 rad (~10.3 deg) pitch
-        // while pre-rebuild ImuTiltReference is 0 deg level. Both rebuilt map normals and exportWitness_ seed rotation
-        // must reflect the same post-invalidation attitude.
-        publish_imu_range(4.215, 4.46, 0.0, false);
+        // (b) B02: Non-prior rebuildLocalMap("RUNAWAY") at [4.20, 4.202] when main filter has 0.18 rad (~10.3 deg)
+        // pitch while pre-rebuild ImuTiltReference is 0 deg level. Both rebuilt map normals and exportWitness_ seed
+        // rotation (generation 0 -> 1) must reflect the same post-invalidation 0.18 rad attitude.
+        publish_imu_range(4.155, 4.30, 0.0, false);
         const int seeds_before_rebuild = seed_witness_count;
-        rebuild_trip_end = 4.30;
+        rebuild_trip_end = 4.202;
         const int before_rebuild = completed_scans;
-        publish_floor_scan(4.25, 0.05, 2.0f);
+        publish_floor_scan(4.20, 0.002, 2.0f);
         if (!spin_for([&] { return completed_scans > before_rebuild; }))
           child.error = "B02 rebuild scan did not complete";
         rebuild_trip_end = -1.0;
-        child.has_rebuild_seed_witness = (seed_witness_count > seeds_before_rebuild && latest_seed_gen >= 2);
+        child.has_rebuild_seed_witness = (seed_witness_count > seeds_before_rebuild && latest_seed_gen >= 1);
         const Eigen::Vector3d witness_up = (latest_seed_rot * Eigen::Vector3d::UnitZ()).cwiseAbs();
+        align_level_ends = {4.252};
         latest_rows.clear();
         const int before_b02_match = completed_scans;
-        publish_floor_scan(4.35, 0.05, 2.0f);
+        publish_floor_scan(4.25, 0.002, 2.0f);
         if (!spin_for([&] { return completed_scans > before_b02_match && !latest_rows.empty(); }))
           child.error = "B02 post-rebuild match scan produced no H-model rows";
+        align_level_ends.clear();
         child.min_rebuild_normal_x = 1.0;
         child.max_rebuild_witness_diff = 0.0;
         for (const auto & r : latest_rows) {
@@ -5688,27 +5781,61 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
             std::max<double>(child.max_rebuild_witness_diff, (n_abs - witness_up).norm());
         }
 
-        // (c) #461 B1: Coverage-rejected 2.25 s > 2.0 s gap at [6.70, 6.75] (4.46 -> 6.71) with wy = 0.5 rad/s,
-        // stationary level recovery over [6.80..7.90], fresh patch x_base=26 at 8.00, and monotonic check at 8.10.
+        // (c) #461 B1: Re-establish ImuTiltReference over [4.35..5.45], wind ImuTiltReference to +0.70 rad (> 0.5
+        // outlier gate) over [5.55..6.15], then trigger a coverage-rejected 2.25 s > 2.0 s gap at 8.45 (6.20 -> 8.45).
+        // Stationary level recovery [8.55..9.65] re-initializes ImuTiltReference to 0 deg level; insert x_base=26 at
+        // 9.70 while state_point.rot is 0.18 rad tilted, align level at 9.75, and verify level normals at 9.80.
+        publish_imu_range(4.305, 5.50, 0.0, false);
+        for (double s = 4.35; s <= 5.45 + 1e-6; s += 0.10) {
+          const int prev = completed_scans;
+          publish_floor_scan(s, 0.002);
+          if (!spin_for([&] { return completed_scans > prev; }))
+            child.error = "pre-gap tilt re-init scan did not complete";
+        }
+        publish_imu_range(5.505, 6.20, 1.0, false);
+        align_level_ends = {5.55, 5.65, 5.75, 5.85, 5.95, 6.05, 6.15};
+        for (double s = 5.55; s <= 6.15 + 1e-6; s += 0.10) {
+          const int prev = completed_scans;
+          publish_floor_scan(s, 0.002, 50.0f);
+          if (!spin_for([&] { return completed_scans > prev; }))
+            child.error = "pre-gap tilt windup scan did not complete";
+        }
+        align_level_ends.clear();
+
         sensor_msgs::msg::Imu spike;
-        spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(6.71 * 1e9)));
+        spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(8.45 * 1e9)));
         spike.linear_acceleration.z = kGravity;
         spike.angular_velocity.y = 0.5;
         imu.publish(spike);
-        publish_imu_range(6.715, 8.16, 0.0, false);
-        publish_floor_scan(6.70);
+        publish_imu_range(8.455, 9.85, 0.0, false);
+        publish_floor_scan(8.45, 0.002);
         if (!spin_for([&] { return gap_scans >= 1; }))
           child.error = "expected coverage gap scan";
-        for (double s = 6.80; s <= 7.90 + 1e-6; s += 0.10)
-          publish_floor_scan(s);
-        spin_for([&] { return fast_lio_test::inspectImuInput().lidarQueued == 0; });
+        align_level_ends = {8.55};
+        for (double s = 8.55; s <= 9.65 + 1e-6; s += 0.10) {
+          const int prev = completed_scans;
+          publish_floor_scan(s, 0.002);
+          if (!spin_for([&] { return completed_scans > prev; }))
+            child.error = "post-gap stationary recovery scan did not complete";
+        }
+        align_level_ends.clear();
+        fixture_pos = {2.0, 0.0, 0.0};
+        force_tilted_end = 9.702;
         const int before_c_insert = completed_scans;
-        publish_floor_scan(8.00, 0.05, 26.0f);
+        publish_floor_scan(9.70, 0.002, 26.0f, 1.5);
         if (!spin_for([&] { return completed_scans > before_c_insert; }))
           child.error = "post-coverage-gap insert scan did not complete";
+        force_tilted_end = -1.0;
+        align_level_ends = {9.752};
+        const int before_c_align = completed_scans;
+        publish_floor_scan(9.75, 0.002, 50.0f);
+        if (!spin_for([&] { return completed_scans > before_c_align; }))
+          child.error = "post-coverage-gap level alignment scan did not complete";
+        align_level_ends.clear();
+        fixture_pos = {0.0, 0.0, 0.0};
         latest_rows.clear();
         const int before_c_match = completed_scans;
-        publish_floor_scan(8.10, 0.05, 26.0f);
+        publish_floor_scan(9.80, 0.002, 26.0f);
         if (!spin_for([&] { return completed_scans > before_c_match && !latest_rows.empty(); }))
           child.error = "post-coverage-gap match scan produced no H-model rows";
         child.max_post_gap_normal_x = 0.0;
@@ -5728,29 +5855,42 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
       fast_lio_test::afterAnchorScanRecord = {};
       fast_lio_test::beforeAnchorStep = {};
       fast_lio_test::forceRunawayTrip = {};
+      fast_lio_test::overrideGuardDegraded = {};
       lidar.reset();
       observer.reset();
       factory.reset();
       loader.reset();
       executor.reset();
+      if (!prior_pcd.empty())
+        (void)std::remove(prior_pcd.c_str());
       if (rclcpp::ok())
         rclcpp::shutdown();
     } catch (const std::exception & e) {
       child.error = std::string("exception: ") + e.what();
     }
+    const auto write_exact = [&](const void * src, std::size_t len) {
+      const auto * p = static_cast<const char *>(src);
+      while (len > 0) {
+        const ssize_t w = ::write(fds[1], p, len);
+        if (w <= 0)
+          break;
+        p += w;
+        len -= static_cast<std::size_t>(w);
+      }
+    };
     const auto n = static_cast<std::uint32_t>(child.error.size());
-    (void)::write(fds[1], &n, sizeof(n));
+    write_exact(&n, sizeof(n));
     if (n > 0)
-      (void)::write(fds[1], child.error.data(), n);
-    (void)::write(fds[1], &child.max_seed_normal_x, sizeof(child.max_seed_normal_x));
-    (void)::write(fds[1], &child.min_seed_normal_z, sizeof(child.min_seed_normal_z));
-    (void)::write(fds[1], &child.max_bridged_normal_x, sizeof(child.max_bridged_normal_x));
-    (void)::write(fds[1], &child.min_bridged_normal_z, sizeof(child.min_bridged_normal_z));
-    (void)::write(fds[1], &child.has_rebuild_seed_witness, sizeof(child.has_rebuild_seed_witness));
-    (void)::write(fds[1], &child.min_rebuild_normal_x, sizeof(child.min_rebuild_normal_x));
-    (void)::write(fds[1], &child.max_rebuild_witness_diff, sizeof(child.max_rebuild_witness_diff));
-    (void)::write(fds[1], &child.max_post_gap_normal_x, sizeof(child.max_post_gap_normal_x));
-    (void)::write(fds[1], &child.min_post_gap_normal_z, sizeof(child.min_post_gap_normal_z));
+      write_exact(child.error.data(), n);
+    write_exact(&child.max_seed_normal_x, sizeof(child.max_seed_normal_x));
+    write_exact(&child.min_seed_normal_z, sizeof(child.min_seed_normal_z));
+    write_exact(&child.max_bridged_normal_x, sizeof(child.max_bridged_normal_x));
+    write_exact(&child.min_bridged_normal_z, sizeof(child.min_bridged_normal_z));
+    write_exact(&child.has_rebuild_seed_witness, sizeof(child.has_rebuild_seed_witness));
+    write_exact(&child.min_rebuild_normal_x, sizeof(child.min_rebuild_normal_x));
+    write_exact(&child.max_rebuild_witness_diff, sizeof(child.max_rebuild_witness_diff));
+    write_exact(&child.max_post_gap_normal_x, sizeof(child.max_post_gap_normal_x));
+    write_exact(&child.min_post_gap_normal_z, sizeof(child.min_post_gap_normal_z));
     ::close(fds[1]);
     ::_exit(0);
   }

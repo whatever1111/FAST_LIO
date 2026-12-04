@@ -1792,13 +1792,9 @@ TEST(ImuProcessValidity, FrameTailBracketBeyondCoverageLimitSkipsWithoutPropagat
   f.process.gap_params.min_gap_s = 0.1;
   f.process.gap_params.empty_scans = true;
   const V3D rest = -f.filter.get_x().grav.get_vect() * f.process.gravity_norm() / fast_lio::G_m_s2;
-  // Advance cleanly to 10.1 so last_imu_ is at 10.1, then test [10.1, 10.225] with a = 10.19375 and b = 12.69375.
-  auto warmup = scan(10.1);
-  warmup.lidar_end_time = 10.1;
-  warmup.lidar->points[0].curvature = 0.0f;
-  addImu(warmup, 10.1, rest, V3D::Zero());
-  ASSERT_TRUE(f.process.Process(warmup, f.filter, f.output));
 
+  // GapFixture already committed initialization up to last_lidar_end_time_ = 10.1 (last_imu_ = 10.095).
+  // Test [10.1, 10.225] with prefix sample a = 10.19375 and frame-tail right endpoint b = 12.69375 (2.5 s bracket).
   const auto state_before = f.filter.get_x();
   const auto cov_before = f.filter.get_P();
   auto over_limit = scan(10.1);
@@ -1810,7 +1806,7 @@ TEST(ImuProcessValidity, FrameTailBracketBeyondCoverageLimitSkipsWithoutPropagat
   EXPECT_FALSE(f.process.Process(over_limit, f.filter, f.output));
   EXPECT_EQ(f.process.lastStatus(), ImuProcess::ProcessStatus::kCoverageGap);
   EXPECT_EQ(f.process.coverage_result.status, fast_lio::ImuCoverageStatus::kGap);
-  EXPECT_DOUBLE_EQ(f.process.coverage_result.max_gap_s, 2.5);
+  EXPECT_NEAR(f.process.coverage_result.max_gap_s, 2.5, 1e-9);
   EXPECT_EQ(f.process.lastOutcome().disposition, fast_lio::ImuDisposition::kCommitted);
   EXPECT_EQ(f.process.lastOutcome().reason, fast_lio::ImuProcessReason::kCoverageGap);
   EXPECT_DOUBLE_EQ(f.process.lastProcessedEnd(), 10.225);

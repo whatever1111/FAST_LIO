@@ -1,11 +1,13 @@
 # frontend contract golden: parameter/defaults
-# fork_sha: 997270653173dfbfb60e9946406de600018dff58
+# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case defaults
 config overrides-only
-overrides 14
+overrides 16
+override lidar_noise.angle_sigma_deg type=double value=0.050029999999999998
+override lidar_noise.range_sigma_m type=double value=0.014999999999999999
 override mapping.extrinsic_R type=double_array value=[1,0,0,0,1,0,0,0,1]
 override mapping.extrinsic_T type=double_array value=[0,0,0]
 override stream_contract.imu.burst type=integer value=1000
@@ -21,33 +23,33 @@ override stream_contract.wheel_twist_cov.burst type=integer value=250
 override stream_contract.wheel_twist_cov.lateness_ms type=double value=0
 override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
 outcome constructed
-event.v1 declare_front declared=102 names_sha256=5d49e9c62055cd12fa09d48cc6ad097a22c7884c43b2aae9c757e9825a2d64e9
-event.v1 typed_outputs declared=106 names_sha256=dfa1225d30c0f84c1de9bc54abd99bb62a0dd155d0c0e87483d0aa2ded650d70
-event.v1 declare_back declared=181 names_sha256=55aead27d536f55256ded6939bf43bc4e3970ec48dda1076eefe4399505b91f5
-event.v1 lost_recovery_loaded declared=181 names_sha256=55aead27d536f55256ded6939bf43bc4e3970ec48dda1076eefe4399505b91f5
-event.v1 read_policies declared=181 names_sha256=55aead27d536f55256ded6939bf43bc4e3970ec48dda1076eefe4399505b91f5
+event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
+event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb
+event.v1 declare_back declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 lost_recovery_loaded declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 read_policies declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
 log INFO laser_mapping "stationary anchor: confirm_scans=3 max_scan_gap_ns=300000000; recovery budget: total_ns=0 stable_ns=1000000000 (platform policy off)"
-event.v1 anchor_gap_resolved declared=181 names_sha256=55aead27d536f55256ded6939bf43bc4e3970ec48dda1076eefe4399505b91f5
+event.v1 anchor_gap_resolved declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
 log INFO laser_mapping "[IVOX] map backend = iVox (res=0.50 nearby=26 voxel_cap=50 max_voxels=5000000)"
-event.v1 map_backend declared=184 names_sha256=edbfeb490c3dd86d341433344bf2263245ba5917113a8878d8b6b576cafc0d44
+event.v1 map_backend declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
 log INFO laser_mapping "p_pre->lidar_type 1"
-event.v1 read_inputs declared=184 names_sha256=edbfeb490c3dd86d341433344bf2263245ba5917113a8878d8b6b576cafc0d44
+event.v1 read_inputs declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
 log WARN laser_mapping "IMU tilt reference unavailable: scan window must be positive"
-event.v1 filter_init declared=184 names_sha256=edbfeb490c3dd86d341433344bf2263245ba5917113a8878d8b6b576cafc0d44
+event.v1 filter_init declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
 log INFO laser_mapping "stream imu: KeepLast(1000) = B 1000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Standard IMU mode: topic=/livox/imu/sequenced"
 log INFO laser_mapping "stream wheel_twist: KeepLast(2000) = B 2000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Wheel twist subscribed: topic=/lio/twist/sequenced scale=1.000 (fusion off, parked hold off)"
-event.v1 subscriptions declared=190 names_sha256=4f074a092467559040a0384775a0f166c1841248dc2abba00d9338d18be4f0c4
-event.v1 cloud_publishers declared=190 names_sha256=4f074a092467559040a0384775a0f166c1841248dc2abba00d9338d18be4f0c4
-event.v1 odometry_publishers declared=194 names_sha256=1bf4884efdc8f08ade6ba1675288d8ce4a696e45db5f6ef37f8d002fecc15713
-event.v1 scan_timer declared=194 names_sha256=1bf4884efdc8f08ade6ba1675288d8ce4a696e45db5f6ef37f8d002fecc15713
-event.v1 map_timer declared=194 names_sha256=1bf4884efdc8f08ade6ba1675288d8ce4a696e45db5f6ef37f8d002fecc15713
+event.v1 subscriptions declared=189 names_sha256=bc964ed6057773a5ce77a4bc5d9b8870740a5679c1ce3ad1bb73b283cbbefa35
+event.v1 cloud_publishers declared=189 names_sha256=bc964ed6057773a5ce77a4bc5d9b8870740a5679c1ce3ad1bb73b283cbbefa35
+event.v1 odometry_publishers declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
+event.v1 scan_timer declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
+event.v1 map_timer declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
 log INFO laser_mapping "[ASYNC_MAP] off-thread ikd-tree Add enabled (FLIO_ASYNC_MAP!=0)."
-event.v1 config_id declared=194 names_sha256=1bf4884efdc8f08ade6ba1675288d8ce4a696e45db5f6ef37f8d002fecc15713
+event.v1 config_id declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
 log INFO laser_mapping "Node init finished."
-event.v1 constructed declared=194 names_sha256=1bf4884efdc8f08ade6ba1675288d8ce4a696e45db5f6ef37f8d002fecc15713
-parameters 194
+event.v1 constructed declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
+parameters 193
 param common.imu_bias_topic type=string value="/fixposition/fpa/imubias" read_only=0 descriptor_type=4
 param common.imu_input_type type=string value="sensor_msgs" read_only=0 descriptor_type=4
 param common.imu_time_offset type=double value=0 read_only=0 descriptor_type=3
@@ -81,15 +83,12 @@ param filter_size_map type=double value=0.5 read_only=0 descriptor_type=3
 param filter_size_surf type=double value=0.5 read_only=0 descriptor_type=3
 param gravity_align_accel_tol type=double value=0.050000000000000003 read_only=0 descriptor_type=3
 param gravity_align_en type=bool value=false read_only=0 descriptor_type=1
-param gravity_align_grav_cap_deg type=double value=3 read_only=0 descriptor_type=3
-param gravity_align_grav_leak type=double value=1 read_only=0 descriptor_type=3
 param gravity_align_gyro_tol type=double value=0.34999999999999998 read_only=0 descriptor_type=3
 param gravity_align_leg_edge_window_s type=double value=0.20000000000000001 read_only=0 descriptor_type=3
 param gravity_align_leg_lever_arm type=double_array value=[0,0,0] read_only=0 descriptor_type=8
 param gravity_align_leg_vel_sigma type=double value=0.14999999999999999 read_only=0 descriptor_type=3
 param gravity_align_lin_accel_comp type=bool value=false read_only=0 descriptor_type=1
 param gravity_align_mag_ref type=double value=0 read_only=0 descriptor_type=3
-param gravity_align_noise_moving type=double value=0.044999999999999998 read_only=0 descriptor_type=3
 param gravity_align_noise_static type=double value=0.0080000000000000002 read_only=0 descriptor_type=3
 param gravity_align_vel_sigma_scale type=double value=0 read_only=0 descriptor_type=3
 param gravity_align_window_s type=double value=0 read_only=0 descriptor_type=3
@@ -135,6 +134,8 @@ param lidar_consider_rp_min_info type=double value=0 read_only=0 descriptor_type
 param lidar_consider_rp_post_release_s type=double value=0 read_only=0 descriptor_type=3
 param lidar_consider_rp_while_engulfed type=bool value=true read_only=0 descriptor_type=1
 param lidar_consider_rp_z_weak_min type=double value=1.1000000000000001 read_only=0 descriptor_type=3
+param lidar_noise.angle_sigma_deg type=double value=0.050029999999999998 read_only=1 descriptor_type=3
+param lidar_noise.range_sigma_m type=double value=0.014999999999999999 read_only=1 descriptor_type=3
 param lost_recovery_en type=bool value=false read_only=1 descriptor_type=1
 param lost_recovery_stable_sec type=double value=2 read_only=1 descriptor_type=3
 param map_file_path type=string value="" read_only=0 descriptor_type=4
@@ -250,7 +251,7 @@ set filter_size_map type=string value="0.4" -> rejected "Wrong parameter type, p
 after_set filter_size_map type=double value=0.40000000000000002
 set frontend_contract.undeclared type=integer value=1 -> rejected "parameter 'frontend_contract.undeclared' cannot be set because it was not declared"
 after_set frontend_contract.undeclared undeclared
-effective.v1.count 255
+effective.v1.count 254
 effective.v1 common.imu_bias_topic string[24] "/fixposition/fpa/imubias"
 effective.v1 common.imu_input_type string[11] "sensor_msgs"
 effective.v1 common.imu_time_offset float64 0x0000000000000000
@@ -354,15 +355,12 @@ effective.v1 filter_size_map float64 0x3fe0000000000000
 effective.v1 filter_size_surf float64 0x3fe0000000000000
 effective.v1 gravity_align_accel_tol float64 0x3fa999999999999a
 effective.v1 gravity_align_en bool 0
-effective.v1 gravity_align_grav_cap_deg float64 0x4008000000000000
-effective.v1 gravity_align_grav_leak float64 0x3ff0000000000000
 effective.v1 gravity_align_gyro_tol float64 0x3fd6666666666666
 effective.v1 gravity_align_leg_edge_window_s float64 0x3fc999999999999a
 effective.v1 gravity_align_leg_lever_arm float64[3] [0x0000000000000000,0x0000000000000000,0x0000000000000000]
 effective.v1 gravity_align_leg_vel_sigma float64 0x3fc3333333333333
 effective.v1 gravity_align_lin_accel_comp bool 0
 effective.v1 gravity_align_mag_ref float64 0x0000000000000000
-effective.v1 gravity_align_noise_moving float64 0x3fa70a3d70a3d70a
 effective.v1 gravity_align_noise_static float64 0x3f80624dd2f1a9fc
 effective.v1 gravity_align_vel_sigma_scale float64 0x0000000000000000
 effective.v1 gravity_align_window_s float64 0x0000000000000000
@@ -408,6 +406,8 @@ effective.v1 lidar_consider_rp_min_info float64 0x0000000000000000
 effective.v1 lidar_consider_rp_post_release_s float64 0x0000000000000000
 effective.v1 lidar_consider_rp_while_engulfed bool 1
 effective.v1 lidar_consider_rp_z_weak_min float64 0x3ff199999999999a
+effective.v1 lidar_noise.angle_sigma_deg float64 0x3fa99d883ba3443d
+effective.v1 lidar_noise.range_sigma_m float64 0x3f8eb851eb851eb8
 effective.v1 lost_recovery_en bool 0
 effective.v1 lost_recovery_stable_sec float64 0x4000000000000000
 effective.v1 map_file_path string[0] ""

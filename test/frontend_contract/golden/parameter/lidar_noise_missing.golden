@@ -1,0 +1,26 @@
+# frontend contract golden: parameter/lidar_noise_missing
+# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
+# arch: x86_64
+# ros_distro: humble
+# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+case lidar_noise_missing
+config overrides-only
+overrides 14
+override mapping.extrinsic_R type=double_array value=[1,0,0,0,1,0,0,0,1]
+override mapping.extrinsic_T type=double_array value=[0,0,0]
+override stream_contract.imu.burst type=integer value=1000
+override stream_contract.imu.lateness_ms type=double value=0
+override stream_contract.imu.rate_max_hz type=double value=1
+override stream_contract.lidar.burst type=integer value=5
+override stream_contract.lidar.lateness_ms type=double value=0
+override stream_contract.lidar.rate_max_hz type=double value=1
+override stream_contract.wheel_twist.burst type=integer value=2000
+override stream_contract.wheel_twist.lateness_ms type=double value=0
+override stream_contract.wheel_twist.rate_max_hz type=double value=1
+override stream_contract.wheel_twist_cov.burst type=integer value=250
+override stream_contract.wheel_twist_cov.lateness_ms type=double value=0
+override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
+outcome threw std::invalid_argument: "missing physical provenance: lidar_noise.range_sigma_m"
+event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
+event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb
+log FATAL laser_mapping "missing physical provenance: lidar_noise.range_sigma_m"

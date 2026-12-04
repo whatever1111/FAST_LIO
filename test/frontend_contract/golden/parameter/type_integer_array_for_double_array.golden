@@ -1,11 +1,13 @@
 # frontend contract golden: parameter/type_integer_array_for_double_array
-# fork_sha: d3a197e0c03598bfb5a077a8876e12dd3b4edb84
+# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
 # arch: x86_64
 # ros_distro: humble
 # build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case type_integer_array_for_double_array
 config overrides-only
-overrides 14
+overrides 16
+override lidar_noise.angle_sigma_deg type=double value=0.050029999999999998
+override lidar_noise.range_sigma_m type=double value=0.014999999999999999
 override mapping.extrinsic_R type=double_array value=[1,0,0,0,1,0,0,0,1]
 override mapping.extrinsic_T type=integer_array value=[0,0,0]
 override stream_contract.imu.burst type=integer value=1000
@@ -21,5 +23,5 @@ override stream_contract.wheel_twist_cov.burst type=integer value=250
 override stream_contract.wheel_twist_cov.lateness_ms type=double value=0
 override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
 outcome threw rclcpp::exceptions::InvalidParameterTypeException: "parameter 'mapping.extrinsic_T' has invalid type: Wrong parameter type, parameter {mapping.extrinsic_T} is of type {double_array}, setting it to {integer_array} is not allowed."
-event.v1 declare_front declared=102 names_sha256=5d49e9c62055cd12fa09d48cc6ad097a22c7884c43b2aae9c757e9825a2d64e9
-event.v1 typed_outputs declared=106 names_sha256=dfa1225d30c0f84c1de9bc54abd99bb62a0dd155d0c0e87483d0aa2ded650d70
+event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
+event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb

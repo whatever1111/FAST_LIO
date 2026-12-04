@@ -101,6 +101,12 @@ public:
 
   // Check capacity before cloning a new physical slot into storage.
   PinError checkNewPhysicalSlotCapacity(ConsumerRole role) const noexcept;
+  /// Capacity check accounting for foreign single-instance role handles that a granted pin will reclaim.
+  PinError checkCapacityAfterForeignRoleReclaim(const ConsumerId & consumer,
+                                                ConsumerRole role,
+                                                const ClockStamp & targetStamp,
+                                                std::uint64_t currentExportEpoch) const noexcept;
+  bool hasActiveSlotAtStamp(const ClockStamp & targetStamp, std::uint64_t currentExportEpoch) const noexcept;
 
   // Register a newly allocated storage slot and create its first handle.
   PinOutcome registerNewPhysicalPin(const ConsumerId & consumer,
@@ -125,6 +131,9 @@ public:
 
   /// An active handle of this role that another consumer holds; null when there is none.
   const PinHandleEntry * findForeignRoleHandle(ConsumerRole role, const ConsumerId & consumer) const noexcept;
+  const PinHandleEntry * findForeignRoleHandleExceptStamp(ConsumerRole role,
+                                                          const ConsumerId & consumer,
+                                                          const ClockStamp & keepStamp) const noexcept;
   /// The instance of the base that occupies a storage slot; 0 when none does.
   std::uint64_t pinInstanceAtSlot(std::uint16_t storageSlot) const noexcept;
 
@@ -469,7 +478,8 @@ public:
   PinOutcome pinBase(const ConsumerId & consumer,
                      ConsumerRole role,
                      const ClockStamp & targetStamp,
-                     const ObservationId & callerObsId);
+                     const ObservationId & callerObsId,
+                     bool reclaimSingleInstanceRole = false);
 
   ReleaseStatus releaseBase(const ConsumerId & consumer, std::uint64_t handleId) noexcept;
   /// Releases every base another consumer still holds under a single-instance role; the count released.
@@ -531,7 +541,11 @@ private:
   PinOutcome pinFromLiveState(const ConsumerId & consumer,
                               ConsumerRole role,
                               const ClockStamp & targetStamp,
-                              const ObservationId & callerObsId);
+                              const ObservationId & callerObsId,
+                              bool reclaimSingleInstanceRole = false);
+  std::size_t reclaimForeignRoleSlotsExceptStamp(ConsumerRole role,
+                                                 const ConsumerId & activeConsumer,
+                                                 const ClockStamp & keepStamp) noexcept;
   bool validateTransitionResets(const EpochTransition & transition) const noexcept;
   void finishEpochTransition(const EpochTransition & transition);
   bool applyRecoveryEpochTransition(const EpochTransition & transition);

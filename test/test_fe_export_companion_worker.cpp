@@ -572,6 +572,49 @@ TEST(CompanionWorkerTest, ATrackerSessionTakenOverNeitherPinsNorTakesTheRoleBack
   EXPECT_EQ(producer.toCurrent(takeover.pin.receipt.pinHandleId).evidence.availability, Availability::kAvailable);
 }
 
+// A past stamp inside the published checkpoint horizon whose fine IMU prefix has already rolled out of the
+// segment ring cannot be reconstructed: a new session asking for it neither releases the active session's
+// base nor marks the active session superseded.
+TEST(CompanionWorkerTest, AFailedPastPinOfANewSessionLeavesTheActiveSessionIntact)
+{
+  constexpr int kDenseSubstepsPerScan = 40;
+  constexpr std::int64_t kDenseSubstepNs = kScanNs / kDenseSubstepsPerScan;
+  constexpr int kDenseScans = 20;
+  Producer producer(false);
+  producer.scan(0);
+  for (int scan = 1; scan <= kDenseScans; ++scan) {
+    auto feed = producer.worker.acquireFeed(CompanionFeedKind::kScan);
+    fillScan(*feed, scan);
+    feed->imu.substeps.resize(kDenseSubstepsPerScan);
+    std::int64_t endNs = feed->imu.tStartNs;
+    for (ImuSubstepRecord & sub : feed->imu.substeps) {
+      endNs += kDenseSubstepNs;
+      sub.dtNs = kDenseSubstepNs;
+      sub.phiStep = Eigen::MatrixXd::Identity(kDim, kDim);
+      sub.qStep = Eigen::MatrixXd::Zero(kDim, kDim);
+      sub.bThetaStep.setZero(kDim, 0);
+      const EndpointSummary end = endpointAt(endNs);
+      sub.pEndOdom = end.pOdomBase;
+      sub.qEndOdom = end.qOdomBase;
+      sub.timeJacobianEndOdom = end.timeJacobianEndOdom;
+    }
+    producer.worker.submit(std::move(feed));
+  }
+  const CompanionRequest held = producer.pin(kTrackerConsumer, ConsumerRole::kYawTracker, scanStampNs(kDenseScans));
+  ASSERT_EQ(held.pin.error, PinError::kNone);
+
+  const std::int64_t evictedImuStampNs = producer.worker.status().oldestCheckpointNs + kInsideScanOffsetNs;
+  const CompanionRequest unbuilt =
+    producer.pin(kRestartedTrackerConsumer, ConsumerRole::kYawTracker, evictedImuStampNs);
+  EXPECT_EQ(unbuilt.pin.error, PinError::kTargetBeforeCheckpointHorizon);
+  EXPECT_EQ(producer.toCurrent(held.pin.receipt.pinHandleId).evidence.availability, Availability::kAvailable);
+
+  producer.scan(kDenseScans + 1);
+  const CompanionRequest nextHeld =
+    producer.pin(kTrackerConsumer, ConsumerRole::kYawTracker, scanStampNs(kDenseScans + 1));
+  EXPECT_EQ(nextHeld.pin.error, PinError::kNone);
+}
+
 TEST(CompanionWorkerTest, LostAndARebuiltMapEndTheEpochAndAreAnnouncedAtOnce)
 {
   Producer producer(false, false);

@@ -497,7 +497,8 @@ private:
         if (!request.latestCommitted) {
           stamp.ns = request.targetStampNs;
         }
-        if (!admitRoleSession(request.role, consumer, stamp, request.pin)) {
+        if (isSupersededRoleSession(request.role, consumer)) {
+          request.pin.error = fe::PinError::kConsumerSuperseded;
           break;
         }
         fe::ObservationId observation{};
@@ -505,7 +506,10 @@ private:
         for (std::size_t i = 0; i < sizeof(serial); ++i) {
           observation[i] = static_cast<std::uint8_t>((serial >> (i * 8U)) & 0xffU);
         }
-        request.pin = companion_.pinBase(consumer, request.role, stamp, observation);
+        request.pin = companion_.pinBase(consumer, request.role, stamp, observation, true);
+        if (request.pin.error == fe::PinError::kNone) {
+          commitRoleSession(request.role, consumer);
+        }
         break;
       }
       case CompanionRequestKind::kRelease:
@@ -532,32 +536,29 @@ private:
     fe::ConsumerId consumer{};
   };
 
-  // A single-instance role is served for one session at a time. A new session takes over what the one
-  // before still held, once its own request is one the companion could grant. A session taken over is
-  // remembered: a request of it that arrives late neither pins nor takes the role back.
-  bool admitRoleSession(fe::ConsumerRole role,
-                        const fe::ConsumerId & consumer,
-                        const fe::ClockStamp & stamp,
-                        fe::PinOutcome & refusal)
+  // A single-instance role is served for one session at a time. A new session takes over only when its
+  // pin is actually granted; a failed request neither releases the active base nor marks the active
+  // session superseded. A session once taken over cannot pin or take the role back on a late packet.
+  bool isSupersededRoleSession(fe::ConsumerRole role, const fe::ConsumerId & consumer) const noexcept
   {
     if (!fe::isSingleInstanceRole(role)) {
-      return true;
-    }
-    const auto same = [&role, &consumer](const RoleSession & session) {
-      return session.role == role && session.consumer == consumer;
-    };
-    refusal.error = std::any_of(superseded_.begin(), superseded_.end(), same) ? fe::PinError::kConsumerSuperseded
-                                                                              : companion_.checkPinPreconditions(stamp);
-    if (refusal.error != fe::PinError::kNone) {
       return false;
     }
+    return std::any_of(superseded_.begin(), superseded_.end(), [&role, &consumer](const RoleSession & session) {
+      return session.role == role && session.consumer == consumer;
+    });
+  }
+
+  void commitRoleSession(fe::ConsumerRole role, const fe::ConsumerId & consumer) noexcept
+  {
+    if (!fe::isSingleInstanceRole(role)) {
+      return;
+    }
     RoleSession & active = roleSessions_[role == fe::ConsumerRole::kYawTracker ? 0 : 1];
-    if (active.role == role && !same(active)) {
+    if (active.role == role && active.consumer != consumer) {
       superseded_[supersededCount_++ % superseded_.size()] = active;
     }
     active = RoleSession{role, consumer};
-    companion_.reclaimSingleInstanceRoleSlots(role, consumer);
-    return true;
   }
 
   // Guards the queue, the pool, the status and the flags below; with no worker thread also the companion.

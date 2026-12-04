@@ -189,6 +189,82 @@ inline PinError PinRegistry::checkNewPhysicalSlotCapacity(ConsumerRole role) con
   return PinError::kNone;
 }
 
+inline bool PinRegistry::hasActiveSlotAtStamp(const ClockStamp & targetStamp,
+                                              std::uint64_t currentExportEpoch) const noexcept
+{
+  for (const PinnedSlotEntry & phys : physicalSlots_) {
+    if (phys.active && phys.exportEpoch == currentExportEpoch && phys.stamp == targetStamp) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline PinError PinRegistry::checkCapacityAfterForeignRoleReclaim(const ConsumerId & consumer,
+                                                                  ConsumerRole role,
+                                                                  const ClockStamp & targetStamp,
+                                                                  std::uint64_t currentExportEpoch) const noexcept
+{
+  const bool reclaim = isSingleInstanceRole(role) && consumer != ConsumerId{};
+  std::size_t remHandles = 0;
+  for (const PinHandleEntry & h : handles_) {
+    if (!h.active) {
+      continue;
+    }
+    if (h.exportEpoch == currentExportEpoch && h.consumer == consumer && h.role == role && h.stamp == targetStamp) {
+      return PinError::kNone;
+    }
+    if (!(reclaim && h.role == role && h.consumer != consumer)) {
+      ++remHandles;
+    }
+  }
+  if (remHandles >= kMaxPinHandles) {
+    return PinError::kPinCapacityExceeded;
+  }
+  std::size_t remPhys = 0;
+  std::size_t remTrackerPhys = 0;
+  bool matchActiveStamp = false;
+  bool matchHasTrackerAfter = false;
+  for (std::size_t pIdx = 0; pIdx < physicalSlots_.size(); ++pIdx) {
+    const PinnedSlotEntry & phys = physicalSlots_[pIdx];
+    if (!phys.active) {
+      continue;
+    }
+    std::size_t refAfter = 0;
+    std::size_t trackerAfter = 0;
+    for (const PinHandleEntry & h : handles_) {
+      if (!h.active || h.physicalEntryIndex != pIdx || (reclaim && h.role == role && h.consumer != consumer)) {
+        continue;
+      }
+      ++refAfter;
+      if (h.role == ConsumerRole::kYawTracker) {
+        ++trackerAfter;
+      }
+    }
+    if (refAfter > 0U) {
+      ++remPhys;
+      if (trackerAfter > 0U) {
+        ++remTrackerPhys;
+      }
+    }
+    if (phys.exportEpoch == currentExportEpoch && phys.stamp == targetStamp) {
+      matchActiveStamp = true;
+      matchHasTrackerAfter = (trackerAfter > 0U);
+    }
+  }
+  if (matchActiveStamp) {
+    return (role == ConsumerRole::kYawTracker && !matchHasTrackerAfter && remTrackerPhys >= kMaxTrackerPinnedSlots)
+             ? PinError::kTrackerSlotQuotaExceeded
+             : PinError::kNone;
+  }
+  if (remPhys >= kMaxPinnedBases) {
+    return PinError::kPinCapacityExceeded;
+  }
+  return (role == ConsumerRole::kYawTracker && remTrackerPhys >= kMaxTrackerPinnedSlots)
+           ? PinError::kTrackerSlotQuotaExceeded
+           : PinError::kNone;
+}
+
 inline PinOutcome PinRegistry::registerNewPhysicalPin(const ConsumerId & consumer,
                                                       ConsumerRole role,
                                                       const ObservationId & callerObsId,
@@ -362,6 +438,18 @@ inline const PinHandleEntry * PinRegistry::findForeignRoleHandle(ConsumerRole ro
 {
   for (const PinHandleEntry & h : handles_) {
     if (h.active && h.role == role && h.consumer != consumer) {
+      return &h;
+    }
+  }
+  return nullptr;
+}
+
+inline const PinHandleEntry * PinRegistry::findForeignRoleHandleExceptStamp(ConsumerRole role,
+                                                                            const ConsumerId & consumer,
+                                                                            const ClockStamp & keepStamp) const noexcept
+{
+  for (const PinHandleEntry & h : handles_) {
+    if (h.active && h.role == role && h.consumer != consumer && !(h.stamp == keepStamp)) {
       return &h;
     }
   }
@@ -1626,27 +1714,46 @@ inline void FixedMapSkfCompanion::accumulateVirtualPinSharedNoise(std::uint16_t 
 inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
                                                 ConsumerRole role,
                                                 const ClockStamp & targetStamp,
-                                                const ObservationId & callerObsId)
+                                                const ObservationId & callerObsId,
+                                                bool reclaimSingleInstanceRole)
 {
   PinOutcome out;
   out.error = checkPinPreconditions(targetStamp);
   if (out.error != PinError::kNone)
     return out;
 
-  // Check idempotency, obs conflict, or same-timestamp aliasing first.
-  if (pins_.tryResolveExistingOrAlias(consumer, role, targetStamp, callerObsId, exportEpoch_, storage_, out)) {
-    return out;
-  }
-
-  // Check capacity before allocating a new physical slot (never silently evict).
-  const PinError capErr = pins_.checkNewPhysicalSlotCapacity(role);
-  if (capErr != PinError::kNone) {
-    out.error = capErr;
-    return out;
+  const bool doReclaim = reclaimSingleInstanceRole && isSingleInstanceRole(role) && consumer != ConsumerId{};
+  if (!doReclaim) {
+    if (pins_.tryResolveExistingOrAlias(consumer, role, targetStamp, callerObsId, exportEpoch_, storage_, out)) {
+      return out;
+    }
+    const PinError capErr = pins_.checkNewPhysicalSlotCapacity(role);
+    if (capErr != PinError::kNone) {
+      out.error = capErr;
+      return out;
+    }
+  } else {
+    out.error = pins_.checkCapacityAfterForeignRoleReclaim(consumer, role, targetStamp, exportEpoch_);
+    if (out.error != PinError::kNone) {
+      return out;
+    }
+    if (pins_.hasActiveSlotAtStamp(targetStamp, exportEpoch_)) {
+      reclaimForeignRoleSlotsExceptStamp(role, consumer, targetStamp);
+      if (pins_.tryResolveExistingOrAlias(consumer, role, targetStamp, callerObsId, exportEpoch_, storage_, out)) {
+        if (out.error == PinError::kNone) {
+          reclaimSingleInstanceRoleSlots(role, consumer);
+          if (const PinnedSlotEntry * phys = pins_.lookupActiveHandleSlot(out.receipt.pinHandleId, exportEpoch_)) {
+            out.receipt.aliased = (phys->refCount > 1U);
+            out.receipt.refCount = phys->refCount;
+          }
+        }
+        return out;
+      }
+    }
   }
 
   if (liveStateStampNs_ == latestEndpoint_.stamp.ns && targetStamp.ns >= latestEndpoint_.stamp.ns) {
-    return pinFromLiveState(consumer, role, targetStamp, callerObsId);
+    return pinFromLiveState(consumer, role, targetStamp, callerObsId, doReclaim);
   }
   // The live state has moved past the stamp: rebuild the base at its checkpoint and repeat on it what
   // happened since.
@@ -1654,6 +1761,9 @@ inline PinOutcome FixedMapSkfCompanion::pinBase(const ConsumerId & consumer,
   if (!preparePastPin(targetStamp, plan) || !replayPastPin(targetStamp, plan)) {
     out.error = PinError::kTargetBeforeCheckpointHorizon;
     return out;
+  }
+  if (doReclaim) {
+    reclaimSingleInstanceRoleSlots(role, consumer);
   }
   return commitPastPin(consumer, role, targetStamp, callerObsId, plan);
 }
@@ -1787,7 +1897,8 @@ inline PinOutcome FixedMapSkfCompanion::commitPastPin(const ConsumerId & consume
 inline PinOutcome FixedMapSkfCompanion::pinFromLiveState(const ConsumerId & consumer,
                                                          ConsumerRole role,
                                                          const ClockStamp & targetStamp,
-                                                         const ObservationId & callerObsId)
+                                                         const ObservationId & callerObsId,
+                                                         bool reclaimSingleInstanceRole)
 {
   PinOutcome out;
   EndpointSummary pinEndpoint = latestEndpoint_;
@@ -1799,6 +1910,9 @@ inline PinOutcome FixedMapSkfCompanion::pinFromLiveState(const ConsumerId & cons
   if (!preparePinCloneMatrices(targetStamp, pinEndpoint, fClone, lClone, qExtra, reconOpt)) {
     out.error = PinError::kTargetBeforeCheckpointHorizon;
     return out;
+  }
+  if (reclaimSingleInstanceRole) {
+    reclaimSingleInstanceRoleSlots(role, consumer);
   }
 
   const bool isTracker = (role == ConsumerRole::kYawTracker);
@@ -1850,6 +1964,22 @@ inline ReleaseStatus FixedMapSkfCompanion::releaseBase(const ConsumerId & consum
     ckptRing_.dropPinnedCross(*retired);
   }
   return status;
+}
+
+inline std::size_t FixedMapSkfCompanion::reclaimForeignRoleSlotsExceptStamp(ConsumerRole role,
+                                                                            const ConsumerId & activeConsumer,
+                                                                            const ClockStamp & keepStamp) noexcept
+{
+  std::size_t released = 0;
+  if (!isSingleInstanceRole(role) || activeConsumer == ConsumerId{}) {
+    return released;
+  }
+  while (const PinHandleEntry * stale = pins_.findForeignRoleHandleExceptStamp(role, activeConsumer, keepStamp)) {
+    const ConsumerId owner = stale->consumer;
+    releaseBase(owner, stale->handleId);
+    ++released;
+  }
+  return released;
 }
 
 inline std::size_t FixedMapSkfCompanion::reclaimSingleInstanceRoleSlots(ConsumerRole role,

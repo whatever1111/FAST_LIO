@@ -35,6 +35,7 @@ inline constexpr std::size_t kRememberedRoleSessions = 16;
 enum class CompanionFeedKind : std::uint8_t
 {
   kScan,               // one published scan
+  kSeed,               // the map was seeded from the filter's state as the feed has it
   kRetired,            // write poses the map has dropped
   kMapReset,           // the map was rebuilt
   kRecoveryCommitted,  // a LOST recovery committed on the map it already has
@@ -56,6 +57,15 @@ struct CompanionFeed
   // Only a producer that witnesses every measurement update of the main filter feeds them.
   bool hasLidarUpdate = false;
   fe::LidarUpdateWitness lidarUpdate;
+  // What the main filter did to its covariance after that update, composed into one step P = A P A^T + Q;
+  // postTheta is its part in the live state's sensitivity to the parameters.
+  bool hasPostStep = false;
+  fe::LiveStateMatrix postTransition;
+  fe::LiveStateMatrix postNoise;
+  fe::LiveThetaMatrix postTheta;
+  // The scan seeded the map and its kSeed feed came before this one: the companion stands at the seed, and
+  // the scan brings only what the filter did after it.
+  bool afterSeed = false;
   // The health the front end published for this scan, and whether it matched against an installed prior map.
   bool lost = false;
   bool degraded = false;
@@ -63,6 +73,9 @@ struct CompanionFeed
   // The main filter's covariance changed during this scan by something other than its prediction steps
   // and its measurement update: the companion cannot follow that, and starts again from livePLl.
   bool forceRestart = false;
+  // The scan stands on a past pose of the filter it was set or pulled to (a parked anchor): no covariance
+  // relates that pose's error to the live state.
+  bool unwitnessedSource = false;
   bool mapWrite = false;
   fe::MapWriteWitness write;
   double dtSec = 0.0;
@@ -80,10 +93,14 @@ struct CompanionFeed
     kind = newKind;
     imu.substeps.clear();
     hasLidarUpdate = false;
+    lidarUpdate.unanchoredRows = false;
+    hasPostStep = false;
+    afterSeed = false;
     lost = false;
     degraded = false;
     priorMapActive = false;
     forceRestart = false;
+    unwitnessedSource = false;
     mapWrite = false;
     write.gammaAnchorToCurOverride.reset();
     write.revisitGateOverride.reset();
@@ -153,6 +170,42 @@ inline fe::ConsumerId companionConsumerId(std::uint64_t wireId) noexcept
   }
   return id;
 }
+
+class CompanionAsyncWorker;
+
+/// The scan thread's read access to the companion while it solves one scan's update. Until the lease ends
+/// no feed is carried out and no request is answered: both wait in the queue.
+class ScanBorrowLease
+{
+public:
+  ScanBorrowLease() = default;
+  ScanBorrowLease(const ScanBorrowLease &) = delete;
+  ScanBorrowLease & operator=(const ScanBorrowLease &) = delete;
+  ScanBorrowLease(ScanBorrowLease && other) noexcept
+      : worker_(std::exchange(other.worker_, nullptr)), followed_(other.followed_)
+  {}
+  ScanBorrowLease & operator=(ScanBorrowLease && other) noexcept
+  {
+    if (this != &other) {
+      release();
+      worker_ = std::exchange(other.worker_, nullptr);
+      followed_ = other.followed_;
+    }
+    return *this;
+  }
+  ~ScanBorrowLease() { release(); }
+
+  inline void release() noexcept;
+  /// The companion as every feed submitted so far left it. Null without a lease, and when the companion has
+  /// not followed the filter to here: before its first scan, or with a restart ahead of it.
+  inline const fe::FixedMapSkfCompanion * companion() const noexcept;
+
+private:
+  friend class CompanionAsyncWorker;
+  ScanBorrowLease(CompanionAsyncWorker * worker, bool followed) : worker_(worker), followed_(followed) {}
+  CompanionAsyncWorker * worker_ = nullptr;
+  bool followed_ = false;
+};
 
 class CompanionAsyncWorker
 {
@@ -261,11 +314,20 @@ public:
   void drainPendingBeforeNextScan()
   {
     std::unique_lock<std::mutex> lock(queue_mtx_);
+    idle_cv_.wait(lock, [this] { return !scanBorrowed_ && (!threaded_ || (count_ == 0 && !busy_)); });
     if (!threaded_) {
       drainInline(lock);
-      return;
     }
-    idle_cv_.wait(lock, [this] { return count_ == 0 && !busy_; });
+  }
+
+  /// Waits until everything queued so far has been carried out, then lends the companion to the caller.
+  /// One lease at a time; the scan thread ends it before it submits the scan.
+  ScanBorrowLease acquireScanBorrow()
+  {
+    std::unique_lock<std::mutex> lock(queue_mtx_);
+    idle_cv_.wait(lock, [this] { return count_ == 0 && !busy_ && !scanBorrowed_; });
+    scanBorrowed_ = true;
+    return ScanBorrowLease(this, companion_.isInitialized() && !restartPending_ && !feedDropped_);
   }
 
   CompanionStatus status()
@@ -279,11 +341,26 @@ public:
   const fe::FixedMapSkfCompanion & companion() const noexcept { return companion_; }
 
 private:
+  friend class ScanBorrowLease;
   struct Job
   {
     CompanionFeed * feed = nullptr;
     CompanionRequest * request = nullptr;
   };
+
+  // What queued up behind the lease is carried out now: by the worker thread, or with none running here.
+  void endScanBorrow()
+  {
+    std::unique_lock<std::mutex> lock(queue_mtx_);
+    scanBorrowed_ = false;
+    if (threaded_) {
+      lock.unlock();
+      work_cv_.notify_one();
+    } else {
+      drainInline(lock);
+    }
+    idle_cv_.notify_all();
+  }
 
   void push(const Job & job)
   {
@@ -299,12 +376,13 @@ private:
     return job;
   }
 
-  // Wakes the worker thread, or with none running carries the queue out here and releases the lock.
+  // Wakes the worker thread, or with none running carries the queue out here and releases the lock. While the
+  // companion is lent the job stays queued; the end of the lease carries it out.
   void dispatch(std::unique_lock<std::mutex> & lock)
   {
     if (threaded_) {
       work_cv_.notify_one();
-    } else {
+    } else if (!scanBorrowed_) {
       drainInline(lock);
     }
   }
@@ -327,7 +405,7 @@ private:
   {
     std::unique_lock<std::mutex> lock(queue_mtx_);
     for (;;) {
-      work_cv_.wait(lock, [this] { return stopping_ || count_ > 0; });
+      work_cv_.wait(lock, [this] { return !scanBorrowed_ && (stopping_ || count_ > 0); });
       if (count_ == 0) {
         return;
       }
@@ -402,6 +480,15 @@ private:
       case CompanionFeedKind::kScan:
         applyScan(feed);
         break;
+      case CompanionFeedKind::kSeed:
+        // The companion starts from the state the map was seeded from, and the seed is its first keyframe:
+        // every point of the new map has one from here on. What the front end knows of itself at the seed
+        // holds from the seed on: a base is not pinned to it over a prior map, or while LOST.
+        if (restartFrom(feed)) {
+          companion_.onMapWriteCommitted(feed.write);
+          followPublishedState(feed);
+        }
+        break;
       case CompanionFeedKind::kRetired:
         if (companion_.isInitialized()) {
           companion_.onWritePosesRetired(feed.retired);
@@ -431,14 +518,26 @@ private:
     companion_.onEpochTransition(change);
   }
 
+  // The filter's steps of the scan in the order it took them: the predictions, the measurement update, what
+  // followed it. A scan that seeded the map brings only the last: the companion started from the seed.
+  bool followFilter(const CompanionFeed & feed)
+  {
+    if (!feed.afterSeed && !(companion_.predictImu(feed.imu) &&
+                             (!feed.hasLidarUpdate || companion_.onLidarClusterUpdate(feed.lidarUpdate)))) {
+      return false;
+    }
+    return !feed.hasPostStep || companion_.onLiveJosephStep(feed.postTransition, feed.postNoise, feed.postTheta);
+  }
+
   void applyScan(CompanionFeed & feed)
   {
-    const bool follows = companion_.isInitialized() && !restartPending_ && !feed.forceRestart &&
-                         companion_.predictImu(feed.imu) &&
-                         (!feed.hasLidarUpdate || companion_.onLidarClusterUpdate(feed.lidarUpdate)) &&
+    const bool follows = companion_.isInitialized() && !restartPending_ && !feed.forceRestart && followFilter(feed) &&
                          companion_.onScanCommitted(feed.endpoint, feed.fBase, lBase_);
     if (!follows && !restartFrom(feed)) {
       return;
+    }
+    if (feed.unwitnessedSource) {
+      companion_.onUnwitnessedSource();
     }
     followPublishedState(feed);
     if (feed.mapWrite) {
@@ -468,8 +567,10 @@ private:
     companion_.reportScanDegraded(feed.degraded || (feed.hasLidarUpdate && feed.lidarUpdate.degraded));
   }
 
-  // The companion's history ends here and a new one starts from this scan: the first scan, the first
-  // after a rebuilt map or a hole in the feeds, or one the companion could not follow from the scan before.
+  // The companion's history ends here and a new one starts from this feed: the map's seed, the first scan,
+  // the first after a hole in the feeds, or a scan the companion could not follow from the scan before. A
+  // seed starts state and map together. A scan that restarts a running companion goes on from the filter's
+  // own history, which the companion has lost: the new epoch does not know what that state carries.
   bool restartFrom(const CompanionFeed & feed)
   {
     restartPending_ = false;
@@ -484,6 +585,7 @@ private:
     change.resetJL = noSensitivity;
     change.resetEndpoint = feed.endpoint;
     change.resetFBaseLive = feed.fBase;
+    change.unwitnessedHistory = feed.kind == CompanionFeedKind::kScan;
     return companion_.onEpochTransition(change);
   }
 
@@ -572,6 +674,7 @@ private:
   bool threaded_ = false;
   bool stopping_ = false;
   bool busy_ = false;
+  bool scanBorrowed_ = false;  // a ScanBorrowLease is out: the companion is the scan thread's to read
   bool feedDropped_ = false;
   bool droppedCoordinateEpochStep_ = false;
   std::vector<std::unique_ptr<CompanionFeed>> pool_;
@@ -591,5 +694,17 @@ private:
   std::array<RoleSession, kRememberedRoleSessions> superseded_{};
   std::size_t supersededCount_ = 0;
 };
+
+inline void ScanBorrowLease::release() noexcept
+{
+  if (CompanionAsyncWorker * worker = std::exchange(worker_, nullptr)) {
+    worker->endScanBorrow();
+  }
+}
+
+inline const fe::FixedMapSkfCompanion * ScanBorrowLease::companion() const noexcept
+{
+  return worker_ != nullptr && followed_ ? &worker_->companion_ : nullptr;
+}
 
 }  // namespace fast_lio

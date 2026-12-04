@@ -192,4 +192,29 @@ inline Eigen::Matrix<double, 3, 2> levellingGravityJacobian(const Eigen::Vector3
   return -(1.0 / grav_norm) * levellingUpJacobian(up_body, bias, gravity) * R_world_body.transpose() * s2_mx;
 }
 
+// ── What a levelling leaves in the attitude it set ───────────────────────────
+// An attitude turned until the vertical it predicts is the accelerometer mean's direction keeps what tilted that
+// mean: δθ = [up_body]× (b_a / G + e), with e the mean's own error in unit-vector units and δθ the right
+// perturbation of levellingAttitudeJacobian. Rotation about the vertical is not in it.
+
+/// The covariance of that tilt and its covariance with b_a.
+struct LevelledTilt
+{
+  Eigen::Matrix3d tilt;
+  Eigen::Matrix3d tilt_bias;
+};
+
+/// bias_variance is that of each axis of b_a, mean_variance that of each axis of e.
+inline LevelledTilt levelledTilt(const Eigen::Vector3d & up_body,
+                                 double bias_variance,
+                                 const Eigen::Vector3d & mean_variance,
+                                 double gravity)
+{
+  Eigen::Matrix3d cross;
+  cross << 0.0, -up_body.z(), up_body.y(), up_body.z(), 0.0, -up_body.x(), -up_body.y(), up_body.x(), 0.0;
+  Eigen::Matrix3d lean = Eigen::Matrix3d::Identity() * (bias_variance / (gravity * gravity));
+  lean.diagonal() += mean_variance;
+  return {cross * lean * cross.transpose(), cross * (bias_variance / gravity)};
+}
+
 }  // namespace fast_lio

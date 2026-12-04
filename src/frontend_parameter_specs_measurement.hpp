@@ -30,5 +30,9 @@ struct MeasurementParameterSpecs
   const ParameterSpec<bool> nn_refresh_gate_en{"nn_refresh_gate_en", false, false};
   const ParameterSpec<double> nn_refresh_min_shift{"nn_refresh_min_shift", 0.0, 0.0};
   const ParameterSpec<double> nn_refresh_ref_range{"nn_refresh_ref_range", 20.0, 20.0};
+  // The lidar's stated 1-sigma noise, which sets the variance of every row. The declared 0 is "not stated": the
+  // constructor refuses it.
+  const DeclaredValueSpec<double> lidar_noise_range_sigma_m{"lidar_noise.range_sigma_m", 0.0, true};
+  const DeclaredValueSpec<double> lidar_noise_angle_sigma_deg{"lidar_noise.angle_sigma_deg", 0.0, true};
 };
 }  // namespace fast_lio

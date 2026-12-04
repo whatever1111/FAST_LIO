@@ -42,6 +42,8 @@ protected:
       rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0})};
     const auto contract = fast_lio_test::streamContractForTest();
     overrides.insert(overrides.end(), contract.begin(), contract.end());
+    const auto noise = fast_lio_test::fixtureLidarNoiseForTest();
+    overrides.insert(overrides.end(), noise.begin(), noise.end());
     options.parameter_overrides(overrides);
     if (requested < 0) {
       // The refusal has to name the parameter an operator must fix, not just fail.

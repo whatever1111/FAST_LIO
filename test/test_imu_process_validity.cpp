@@ -1784,9 +1784,9 @@ TEST(ImuProcessValidity, EmptyScanBridgeUsesTheIntervalAcrossTheScanEnd)
 
 TEST(ImuProcessValidity, FrameTailBracketBeyondCoverageLimitSkipsWithoutPropagatingState)
 {
-  // F1 (#465): prefix samples {10.0, 10.09375} inside [10.0, 10.125] satisfy prefix coverage, while the lookahead
-  // right-endpoint sample at 12.59375 forms a 2.5 s > max_gap_s (2.0 s) bracket and must reject as kCoverageGap
-  // without mutating state, covariance, or deskewed output.
+  // F1 (#465): the last initialisation sample at 10.095 and the scan's own at 10.19375 cover the prefix of
+  // [10.1, 10.225], while the lookahead right-endpoint sample at 12.69375 forms a 2.5 s > max_gap_s (2.0 s) bracket
+  // and must reject as kCoverageGap without mutating state, covariance, or deskewed output.
   GapFixture f(true);
   f.process.coverage_params = {2.0, 0.1};
   f.process.gap_params.min_gap_s = 0.1;

@@ -953,6 +953,7 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
   retiredSlotsScratch_.reserve(static_cast<std::size_t>(storage_.totalSlotCapacity()));
   slotHasUnknownStochastic_.assign(static_cast<std::size_t>(storage_.totalSlotCapacity()), 0);
   liveHasUnknownStochastic_ = false;
+  thetaHistoryUnknown_ = false;
   liveRevision_ = 1;
 
   health_ = FrontendHealth::kHealthy;
@@ -1214,17 +1215,37 @@ inline bool FixedMapSkfCompanion::onLidarClusterUpdate(const LidarUpdateWitness 
   // Monotonically latch pre-epoch contamination for the remainder of this export epoch.
   touchedPreEpochAnchor_ = touchedPreEpochAnchor_ || hitPreEpoch;
   // A nonzero gain on an anchor cloned from a tainted live state brings the unmodelled error back in,
-  // whatever happened to the live covariance since. No envelope is proven for it through the gain.
-  if (!liveHasUnknownStochastic_ && hitsUnknownStochasticAnchor(witness)) {
-    liveHasUnknownStochastic_ = true;
-    stochasticRelationship_ = SourceRelationship::kUnknown;
-    stochasticBound_ = BoundBlock{};
-    stochasticBound_.kind = BoundKind::kUnknown;
+  // whatever happened to the live covariance since. No envelope is proven for it through the gain. A row
+  // without a keyframe for its map point does the same.
+  if (!liveHasUnknownStochastic_ && (witness.unanchoredRows || hitsUnknownStochasticAnchor(witness))) {
+    onUnwitnessedSource();
   }
   // Keep health_ == kLost intact until an explicit recovery epoch transition commits.
   if (health_ != FrontendHealth::kLost) {
     health_ = witness.degraded ? FrontendHealth::kDegraded : FrontendHealth::kHealthy;
   }
+  return true;
+}
+
+inline void FixedMapSkfCompanion::onUnwitnessedSource() noexcept
+{
+  liveHasUnknownStochastic_ = true;
+  stochasticRelationship_ = SourceRelationship::kUnknown;
+  stochasticBound_ = BoundBlock{};
+  stochasticBound_.kind = BoundKind::kUnknown;
+}
+
+inline bool FixedMapSkfCompanion::onLiveJosephStep(const LiveStateMatrix & aPost,
+                                                   const LiveStateMatrix & qPost,
+                                                   const LiveThetaMatrix & bThetaPost)
+{
+  if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched() ||
+      !storage_.predict(aPost, qPost, bThetaPost)) {
+    return false;
+  }
+  // A base pinned at a past stamp runs through this step as it does through a prediction of no duration.
+  replayLog_.current()->recordPredict(liveStateStampNs_, liveStateStampNs_, false, aPost, qPost);
+  ++liveRevision_;
   return true;
 }
 
@@ -1460,6 +1481,12 @@ inline void FixedMapSkfCompanion::finishEpochTransition(const EpochTransition & 
     stochasticRelationship_ = SourceRelationship::kKnown;
     stochasticBound_ = BoundBlock{};
     stochasticBound_.kind = BoundKind::kUnknown;
+    // A replaced covariance clears what the companion knew of the state, not what the state carries: one that
+    // went on from an unwitnessed history is as unknown as before.
+    thetaHistoryUnknown_ = transition.unwitnessedHistory;
+    if (transition.unwitnessedHistory) {
+      onUnwitnessedSource();
+    }
   }
   if (transition.resetEndpoint.has_value()) {
     latestEndpoint_ = *transition.resetEndpoint;
@@ -2131,6 +2158,11 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::buildPairwiseEvidence(const Endp
   ev.sigmaStoch = sigmaStoch;
   ev.thetaCols = cfg_.thetaCols;
   ev.thetaLayout = cfg_.thetaLayout;
+  if (thetaHistoryUnknown_) {
+    for (ThetaColumnGroup & group : ev.thetaLayout) {
+      group.relationship = SourceRelationship::kUnknown;
+    }
+  }
   ev.jTheta = jTheta;
 
   if (validateRelativeEvidenceV2(ev) != ValidateStatus::kOk) {

@@ -372,6 +372,9 @@ struct LidarUpdateWitness
   Eigen::Matrix<double, kLiveUpdateDim, Eigen::Dynamic> cThetaTop18;
   SkfPackedUpperStorage::Matrix18d qKTop18 = SkfPackedUpperStorage::Matrix18d::Zero();
   bool degraded = false;
+  // A row matched a map point that no keyframe accounts for, and the gain took the point as exact: the
+  // update brings an error in that the covariance does not hold.
+  bool unanchoredRows = false;
 };
 
 struct MapWriteWitness
@@ -416,6 +419,10 @@ struct EpochTransition
   std::optional<EndpointSummary> resetEndpoint;
   std::optional<Eigen::MatrixXd> resetFBaseLive;
   std::optional<Eigen::MatrixXd> resetLBaseTheta;
+  // With resetPLl: the state the reset covariance describes went on from a history this companion did not
+  // follow to the end. The covariance is replaced; what the state carries of unmodelled error, and how it
+  // depends on the parameters, is not known, and the epoch that starts here says so of both.
+  bool unwitnessedHistory = false;
 };
 
 struct EpochHealthSnapshot
@@ -456,6 +463,15 @@ public:
   bool recordCausalImuSegment(const CausalImuSegment & segment);
   bool onTiltWindowClose(const TiltWindowCloseWitness & witness);
   bool onLidarClusterUpdate(const LidarUpdateWitness & witness);
+  /// What the main filter did to its covariance after its measurement update, at the live state's stamp, as
+  /// one linear step: P = A P A^T + Q. The keyframes' covariance with the live state follows A, and
+  /// bThetaPost is what the step adds to the live state's sensitivity to the parameters.
+  bool
+  onLiveJosephStep(const LiveStateMatrix & aPost, const LiveStateMatrix & qPost, const LiveThetaMatrix & bThetaPost);
+  /// The live state took in something whose error no covariance here relates to it: a past pose of the filter
+  /// it was set or pulled to. Every relative of the epoch says from here on that its stochastic part is not
+  /// known, and so does every keyframe cloned meanwhile.
+  void onUnwitnessedSource() noexcept;
   bool onScanCommitted(const EndpointSummary & committedEndpoint,
                        const Eigen::Ref<const Eigen::MatrixXd> & fBaseLive,
                        const Eigen::Ref<const Eigen::MatrixXd> & lBaseTheta);
@@ -508,6 +524,9 @@ public:
   std::int64_t pinHorizonFloorNs() const noexcept;
   const ClockStamp & latestCommittedStamp() const noexcept { return latestEndpoint_.stamp; }
   std::int64_t latestCommittedStampNs() const noexcept { return latestEndpoint_.stamp.ns; }
+  /// The stamp the live covariance stands at: the next scan's prediction steps start there.
+  std::int64_t liveStateStampNs() const noexcept { return liveStateStampNs_; }
+  const LiveStateMatrix & liveCovariance() const noexcept { return storage_.pLl(); }
   std::size_t replayHeapBytes() const noexcept { return replayLog_.heapBytes() + replay_.heapBytes(); }
 
 private:
@@ -588,6 +607,9 @@ private:
   // The Stage 1 walking tilt window puts an error into the live state that P_LL does not model. It stays
   // there until the live covariance is reset, and every spatial keyframe cloned meanwhile carries it too.
   bool liveHasUnknownStochastic_ = false;
+  // The epoch started from a state whose dependence on the parameters was not carried over
+  // (EpochTransition::unwitnessedHistory): its relatives name every parameter group as unknown.
+  bool thetaHistoryUnknown_ = false;
   std::vector<std::uint8_t> slotHasUnknownStochastic_;
   // Bumped whenever the live covariance or its mapping to the current endpoint changes. A committed-scan
   // pin cloned at the current revision is the same random variable as the current endpoint.

@@ -40,7 +40,9 @@
 #include <Eigen/Geometry>
 #include <Eigen/Sparse>
 
+#include <cassert>
 #include <cstdlib>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <omp.h>
 #include <stdexcept>
 #include <vector>
@@ -88,6 +90,12 @@ struct dyn_share_datastruct
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_v;
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_x;
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> R;
+  // A model that has reduced its rows to the normal equations of their plane clusters sets one of the two: over
+  // the pose, or over the pose and the lidar extrinsic. The update then solves from them and reads no row of h_x.
+  // keyframes are the keyframes the pose equations hit, in the order of their hit_slots; none when no row has one.
+  const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
+  const lio_slam_core::SaturatedLidarNormalEquations<12> * extrinsic_equations = nullptr;
+  const lio_slam_core::HitKeyframePrior * keyframes = nullptr;
 };
 
 // used for iterated error state EKF update
@@ -1653,6 +1661,7 @@ public:
     bool consider_small_branch = false;
 
     vectorized_state dx_new = vectorized_state::Zero();
+    bool opened = false;
     for (int i = -1; i < maximum_iter; i++) {
       dyn_share.valid = true;
       evaluate_dyn_share(x_, dyn_share);
@@ -1660,22 +1669,26 @@ public:
       if (!dyn_share.valid) {
         continue;
       }
+      opened = true;
       if (diagnostics != nullptr) {
         diagnostics->valid = true;
         diagnostics->iterations = i + 2;
       }
 
-// Matrix<scalar_type, Eigen::Dynamic, 1> h = h_dyn_share(x_, dyn_share);
+      const bool clustered = dyn_share.pose_equations != nullptr || dyn_share.extrinsic_equations != nullptr;
 #ifdef USE_sparse
       spMt h_x_ = dyn_share.h_x.sparseView();
 #else
-      Eigen::Matrix<scalar_type, Eigen::Dynamic, 12> h_x_ = dyn_share.h_x;
+      Eigen::Matrix<scalar_type, Eigen::Dynamic, 12> h_x_;
+      if (!clustered)
+        h_x_ = dyn_share.h_x;
 #endif
       double solve_start = omp_get_wtime();
-      dof_Measurement = h_x_.rows();
+      dof_Measurement = dyn_share.h_x.rows();
       if (diagnostics != nullptr) {
         diagnostics->measurement_dim = dof_Measurement;
         diagnostics->residual_norm = dyn_share.h.norm();
+        // A reference figure by the configured scalar R: a clustered update weighs its rows by their clusters.
         diagnostics->weighted_residual_squared = dyn_share.h.squaredNorm() / R;
       }
       vectorized_state dx;
@@ -1725,44 +1738,12 @@ public:
           P_.template block<1, 2>(i, idx) = (P_.template block<1, 2>(i, idx)) * res_temp_S2.transpose();
         }
       }
-      // Matrix<scalar_type, n, Eigen::Dynamic> K_;
-      // Matrix<scalar_type, n, 1> K_h;
-      // Matrix<scalar_type, n, n> K_x;
-
-      /*
-      if(n > dof_Measurement)
-      {
-              K_= P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose()/R + Eigen::Matrix<double, Dynamic,
-      Dynamic>::Identity(dof_Measurement, dof_Measurement)).inverse()/R;
-      }
-      else
-      {
-              K_= (h_x_.transpose() * h_x_ + (P_/R).inverse()).inverse()*h_x_.transpose();
-      }
-      */
-
-      if (n > dof_Measurement) {
-        // #ifdef USE_sparse
-        // Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> K_temp = h_x * P_ * h_x.transpose();
-        // spMt R_temp = h_v * R_ * h_v.transpose();
-        // K_temp += R_temp;
+      if (clustered) {
+        solve_clustered_gain(dyn_share, tangent_transport(dx, x_propagated), K_h, K_x, diagnostics);
+      } else if (n > dof_Measurement) {
         Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur =
           Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n);
         h_x_cur.topLeftCorner(dof_Measurement, 12) = h_x_;
-        /*
-        h_x_cur.col(0) = h_x_.col(0);
-        h_x_cur.col(1) = h_x_.col(1);
-        h_x_cur.col(2) = h_x_.col(2);
-        h_x_cur.col(3) = h_x_.col(3);
-        h_x_cur.col(4) = h_x_.col(4);
-        h_x_cur.col(5) = h_x_.col(5);
-        h_x_cur.col(6) = h_x_.col(6);
-        h_x_cur.col(7) = h_x_.col(7);
-        h_x_cur.col(8) = h_x_.col(8);
-        h_x_cur.col(9) = h_x_.col(9);
-        h_x_cur.col(10) = h_x_.col(10);
-        h_x_cur.col(11) = h_x_.col(11);
-        */
 
         Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> K_ =
           P_ * h_x_cur.transpose() *
@@ -1776,9 +1757,6 @@ public:
           consider_KKt = K_ * K_.transpose();
           consider_small_branch = true;
         }
-        // #else
-        //	K_= P_ * h_x.transpose() * (h_x * P_ * h_x.transpose() + h_v * R * h_v.transpose()).inverse();
-        // #endif
       } else {
 #ifdef USE_sparse
         // Eigen::Matrix<scalar_type, n, n> b = Eigen::Matrix<scalar_type, n, n>::Identity();
@@ -1815,28 +1793,9 @@ public:
         */
 #else
         cov P_temp = (P_ / R).inverse();
-        // Eigen::Matrix<scalar_type, 12, Eigen::Dynamic> h_T = h_x_.transpose();
         Eigen::Matrix<scalar_type, 12, 12> HTH = h_x_.transpose() * h_x_;
         P_temp.template block<12, 12>(0, 0) += HTH;
-        /*
-        Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type, Eigen::Dynamic,
-        Eigen::Dynamic>::Zero(dof_Measurement, n);
-        //std::cout << "line 1767" << std::endl;
-        h_x_cur.col(0) = h_x_.col(0);
-        h_x_cur.col(1) = h_x_.col(1);
-        h_x_cur.col(2) = h_x_.col(2);
-        h_x_cur.col(3) = h_x_.col(3);
-        h_x_cur.col(4) = h_x_.col(4);
-        h_x_cur.col(5) = h_x_.col(5);
-        h_x_cur.col(6) = h_x_.col(6);
-        h_x_cur.col(7) = h_x_.col(7);
-        h_x_cur.col(8) = h_x_.col(8);
-        h_x_cur.col(9) = h_x_.col(9);
-        h_x_cur.col(10) = h_x_.col(10);
-        h_x_cur.col(11) = h_x_.col(11);
-        */
         cov P_inv = P_temp.inverse();
-        // std::cout << "line 1781" << std::endl;
         K_h = P_inv.template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
         if (diagnostics != nullptr) {
           const Eigen::Matrix<scalar_type, n, 12> gain_left = P_inv.template block<n, 12>(0, 0);
@@ -1845,25 +1804,21 @@ public:
             diagnostics->gain_row_norm(row) = std::sqrt(std::max(scalar_type(0), gain_norm_squared));
           }
         }
-        // std::cout << "line 1780" << std::endl;
-        // cov HTH_cur = cov::Zero();
-        // HTH_cur. template block<12, 12>(0, 0) = HTH;
-        K_x.setZero();  // = cov::Zero();
+        K_x.setZero();
         K_x.template block<n, 12>(0, 0) = P_inv.template block<n, 12>(0, 0) * HTH;
         if (consider_rot_en_) {
           consider_G = P_inv.template block<n, 12>(0, 0);
           consider_HTH = HTH;
           consider_small_branch = false;
         }
-        // K_= (h_x_.transpose() * h_x_ + (P_/R).inverse()).inverse()*h_x_.transpose();
 #endif
       }
 
-      // K_x = K_ * h_x_;
       // Consider update (rp_consider.hpp): the gain rows of the considered rotation directions are projected out
-      // of the increment; K_x itself stays the full gain, the covariance below needs it that way.
+      // of the increment; K_x itself stays the full gain, the covariance below needs it that way. The clustered
+      // gain comes projected.
       Matrix<scalar_type, n, 1> dx_;
-      if (consider_rot_en_) {
+      if (consider_rot_en_ && !clustered) {
         Matrix<scalar_type, n, 1> K_h_c = K_h;
         Matrix<scalar_type, n, n> K_x_c = K_x;
         K_h_c.template block<3, 1>(consider_rot_index_, 0) =
@@ -1903,6 +1858,14 @@ public:
       }
 
       if (t > 1 || i == maximum_iter - 1) {
+        if (clustered) {
+          close_clustered_update(dyn_share, tangent_transport(dx_, x_propagated));
+          if (diagnostics != nullptr)
+            diagnostics->covariance_diag_after = P_.diagonal();
+          solve_time += omp_get_wtime() - solve_start;
+          return;
+        }
+        steps_exact_ = false;
         L_ = P_;
         // Consider update (rp_consider.hpp): the Joseph form of the projected gain, (I − M K H) P (I − M K H)ᵀ +
         // M K R Kᵀ M, evaluated on the covariance of this linearisation point before the tangent-space
@@ -2007,35 +1970,11 @@ public:
           }
         }
 
-        // if(n > dof_Measurement)
-        // {
-        // 	Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type,
-        // Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n); 	h_x_cur.topLeftCorner(dof_Measurement, 12) =
-        // h_x_;
-        // 	/*
-        // 	h_x_cur.col(0) = h_x_.col(0);
-        // 	h_x_cur.col(1) = h_x_.col(1);
-        // 	h_x_cur.col(2) = h_x_.col(2);
-        // 	h_x_cur.col(3) = h_x_.col(3);
-        // 	h_x_cur.col(4) = h_x_.col(4);
-        // 	h_x_cur.col(5) = h_x_.col(5);
-        // 	h_x_cur.col(6) = h_x_.col(6);
-        // 	h_x_cur.col(7) = h_x_.col(7);
-        // 	h_x_cur.col(8) = h_x_.col(8);
-        // 	h_x_cur.col(9) = h_x_.col(9);
-        // 	h_x_cur.col(10) = h_x_.col(10);
-        // 	h_x_cur.col(11) = h_x_.col(11);
-        // 	*/
-        // 	P_ = L_ - K_*h_x_cur * P_;
-        // }
-        // else
-        //{
         if (consider_rot_en_) {
           P_ = P_consider;
         } else {
           P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
         }
-        //}
         if (diagnostics != nullptr) {
           diagnostics->covariance_diag_after = P_.diagonal();
         }
@@ -2044,7 +1983,104 @@ public:
       }
       solve_time += omp_get_wtime() - solve_start;
     }
+    // Iterations that moved the covariance to their tangent and never closed leave it there.
+    if (opened)
+      steps_exact_ = false;
   }
+
+private:
+  // How the tangent at `from` boxplus dx differs from the tangent the correction dx was taken in: block diagonal,
+  // A(dx)^T on each rotation and Nx Mx on each direction, identity elsewhere. x_ is the state the correction led to.
+  cov tangent_transport(const vectorized_state & dx, state & from)
+  {
+    cov transport = cov::Identity();
+    for (const auto & entry : x_.SO3_state) {
+      const MTK::vect<3, scalar_type> rotation_delta = dx.template segment<3>(entry.first);
+      transport.template block<3, 3>(entry.first, entry.first) = MTK::A_matrix(rotation_delta).transpose();
+    }
+    for (const auto & entry : x_.S2_state) {
+      const MTK::vect<2, scalar_type> direction_delta = dx.template segment<2>(entry.first);
+      Eigen::Matrix<scalar_type, 2, 3> Nx;
+      Eigen::Matrix<scalar_type, 3, 2> Mx;
+      x_.S2_Nx_yy(Nx, entry.first);
+      from.S2_Mx(Mx, direction_delta, entry.first);
+      transport.template block<2, 2>(entry.first, entry.first) = Nx * Mx;
+    }
+    return transport;
+  }
+
+  // One iteration's gain from the model's clustered normal equations (cluster_woodbury_solver.hpp). transport
+  // carries the propagated tangent to this iteration's, as P_ already is; the keyframe blocks follow it here.
+  void solve_clustered_gain(const dyn_share_datastruct<scalar_type> & data,
+                            const cov & transport,
+                            vectorized_state & K_h,
+                            cov & K_x,
+                            UpdateDiagnostics * diagnostics)
+  {
+    assert(!consider_rot_en_ || consider_rot_index_ == 3);
+    update_transport_ = transport;
+    const Eigen::Matrix<scalar_type, 3, 3> * keep = consider_rot_en_ ? &consider_rot_keep_ : nullptr;
+    if (data.pose_equations != nullptr) {
+      lio_slam_core::CollectiveAnchorBlocks<n> anchor;
+      if (data.keyframes != nullptr && !data.keyframes->gamma.empty())
+        anchor = lio_slam_core::computeCollectiveAnchorBlocks(*data.keyframes, *data.pose_equations, transport);
+      lio_slam_core::solveCollectiveGain(P_, anchor, *data.pose_equations, keep, pose_update_);
+      take_clustered_gain(pose_update_, K_h, K_x, diagnostics);
+    } else {
+      lio_slam_core::solveCollectiveGain(
+        P_, lio_slam_core::CollectiveAnchorBlocks<n>(), *data.extrinsic_equations, keep, extrinsic_update_);
+      take_clustered_gain(extrinsic_update_, K_h, K_x, diagnostics);
+    }
+  }
+
+  template<int ActiveDim>
+  void take_clustered_gain(const lio_slam_core::CollectiveSkfUpdate<ActiveDim, n> & update,
+                           vectorized_state & K_h,
+                           cov & K_x,
+                           UpdateDiagnostics * diagnostics)
+  {
+    K_h = update.kh;
+    K_x.setZero();
+    K_x.template leftCols<ActiveDim>() = update.kActive;
+    // K R K^T = L G L^T: a gain row's norm in units of the measurement's standard deviation.
+    if (diagnostics != nullptr)
+      diagnostics->gain_row_norm =
+        update.kActive.cwiseProduct(update.L).rowwise().sum().cwiseMax(scalar_type(0)).cwiseSqrt();
+  }
+
+  // Closes the clustered update at the correction it converged on. reset carries the last iteration's tangent
+  // to the corrected state's. P_ becomes the Joseph-form posterior of the gain. The pose update keeps the step
+  // as a witness over the propagated tangent: a covariance that held the same prior and the same keyframe
+  // blocks takes the same step with it.
+  void close_clustered_update(const dyn_share_datastruct<scalar_type> & data, const cov & reset)
+  {
+    if (data.pose_equations != nullptr) {
+      const bool anchored = data.keyframes != nullptr && !data.keyframes->gamma.empty();
+      lio_slam_core::closeCollectiveWitness(
+        *data.pose_equations, anchored ? data.keyframes->gamma : no_keyframes_.gamma, reset, pose_update_);
+      if (anchored)
+        transported_anchor_.noalias() = update_transport_ * data.keyframes->liveAnchor;
+      P_ = lio_slam_core::collectivePosterior(
+        P_, transported_anchor_, anchored ? data.keyframes->anchor : no_keyframes_.anchor, pose_update_);
+      pose_update_.aTop18 = (pose_update_.aTop18 * update_transport_).eval();
+    } else {
+      lio_slam_core::closeCollectiveWitness(*data.extrinsic_equations, no_keyframes_.gamma, reset, extrinsic_update_);
+      P_ = lio_slam_core::collectivePosterior(P_, transported_anchor_, no_keyframes_.anchor, extrinsic_update_);
+    }
+    // No witness holds a step taken before the update, a second update, nor one that moved the extrinsic.
+    steps_exact_ = linearStepsUntouched() && data.pose_equations != nullptr;
+    lidar_closed_ = true;
+    startLinearSteps();
+  }
+
+  void startLinearSteps()
+  {
+    step_transition_.setIdentity();
+    step_noise_.setZero();
+    steps_pending_ = false;
+  }
+
+public:
 
   // Non-iterated EKF update with full-width H matrix (for velocity/external observations).
   // H: (m x n) Jacobian over full state, r: (m x 1) residual, R_diag: (m x 1) diagonal noise variances.
@@ -2078,32 +2114,79 @@ public:
         diagnostics->correction_projection_row_norm(row) = correction_projection.row(row).norm();
       }
     }
-    const cov conditioned = (cov::Identity() - K * H) * P_;
     state x_before = x_;
     x_.boxplus(dx);
 
-    // The conditional covariance still uses the pre-injection error coordinates. Move every
-    // block (including cross-covariances) into the tangent space at the new nominal state.
-    cov reset = cov::Identity();
-    for (const auto & entry : x_.SO3_state) {
-      const int idx = entry.first;
-      const MTK::vect<3, scalar_type> rotation_delta = dx.template segment<3>(idx);
-      reset.template block<3, 3>(idx, idx) = MTK::A_matrix(rotation_delta).transpose();
-    }
-    for (const auto & entry : x_.S2_state) {
-      const int idx = entry.first;
-      const MTK::vect<2, scalar_type> direction_delta = dx.template segment<2>(idx);
-      Eigen::Matrix<scalar_type, 2, 3> Nx;
-      Eigen::Matrix<scalar_type, 3, 2> Mx;
-      x_.S2_Nx_yy(Nx, idx);
-      x_before.S2_Mx(Mx, direction_delta, idx);
-      reset.template block<2, 2>(idx, idx) = Nx * Mx;
-    }
-    P_ = reset * conditioned * reset.transpose();
+    // The conditional covariance still uses the pre-injection error coordinates. The reset moves every block
+    // (including cross-covariances) into the tangent space at the new nominal state. In Joseph form the update
+    // is one linear step.
+    const cov reset = tangent_transport(dx, x_before);
+    const Eigen::Matrix<scalar_type, n, Eigen::Dynamic> reset_gain = reset * K;
+    applyLinearStep(reset - reset_gain * H, reset_gain * R_diag.asDiagonal() * reset_gain.transpose());
     if (diagnostics != nullptr) {
       diagnostics->covariance_diag_after = P_.diagonal();
     }
   }
+
+  /// A covariance step that is linear in the error state: P = A P A^T + Q. The steps of a scan compose into one,
+  /// for a covariance that follows this filter's (takeLinearSteps).
+  void applyLinearStep(const cov & transition, const cov & noise)
+  {
+    P_ = (transition * P_ * transition.transpose() + noise).eval();
+    step_noise_ = (transition * step_noise_ * transition.transpose() + noise).eval();
+    step_transition_ = (transition * step_transition_).eval();
+    steps_pending_ = true;
+  }
+
+  /// Remembers the covariance and the steps composed so far; restoreCovariance() returns to both.
+  void markCovariance()
+  {
+    mark_P_ = P_;
+    mark_transition_ = step_transition_;
+    mark_noise_ = step_noise_;
+    mark_pending_ = steps_pending_;
+    mark_exact_ = steps_exact_;
+  }
+  void restoreCovariance()
+  {
+    P_ = mark_P_;
+    step_transition_ = mark_transition_;
+    step_noise_ = mark_noise_;
+    steps_pending_ = mark_pending_;
+    steps_exact_ = mark_exact_;
+  }
+
+  /// What the covariance went through since the record was last taken or restarted. exact: nothing but the
+  /// predictions, then the clustered pose update if one closed (lidar_closed, clusteredPoseUpdate()), then the
+  /// composed step if any was taken (stepped). Anything else that changed the covariance makes it false:
+  /// change_P(), an update over h_x or over the extrinsic, a step taken before the lidar update.
+  struct LinearStepRecord
+  {
+    bool exact = false;
+    bool lidar_closed = false;
+    bool stepped = false;
+  };
+  /// Hands out the step composed since the lidar update and starts the next record.
+  LinearStepRecord takeLinearSteps(cov & transition, cov & noise)
+  {
+    transition = step_transition_;
+    noise = step_noise_;
+    const LinearStepRecord record{steps_exact_, lidar_closed_, steps_pending_};
+    restartLinearSteps();
+    return record;
+  }
+  /// The next record starts from the covariance as it is now.
+  void restartLinearSteps()
+  {
+    steps_exact_ = true;
+    lidar_closed_ = false;
+    startLinearSteps();
+  }
+  /// Whether the covariance is still what the last record left, carried by predictions only.
+  bool linearStepsUntouched() const { return steps_exact_ && !steps_pending_ && !lidar_closed_; }
+  /// The last clustered pose update over the propagated tangent: transition aTop18, the hit keyframes' columns
+  /// wTop18, the gain's noise qKTop18 and its gain after the reset, resetGain.
+  const lio_slam_core::CollectiveSkfUpdate<6, n> & clusteredPoseUpdate() const { return pose_update_; }
 
   void change_x(state & input_state)
   {
@@ -2115,7 +2198,11 @@ public:
     }
   }
 
-  void change_P(cov & input_cov) { P_ = input_cov; }
+  void change_P(cov & input_cov)
+  {
+    P_ = input_cov;
+    steps_exact_ = false;
+  }
 
   const state & get_x() const { return x_; }
   const cov & get_P() const { return P_; }
@@ -2171,6 +2258,24 @@ private:
   bool consider_rot_en_ = false;
   int consider_rot_index_ = -1;
   Eigen::Matrix<scalar_type, 3, 3> consider_rot_keep_ = Eigen::Matrix<scalar_type, 3, 3>::Identity();
+  // The clustered update: its workspace and witness, the transport of the iteration that solved the gain and the
+  // hit keyframes' covariance with the state carried by it.
+  lio_slam_core::CollectiveSkfUpdate<6, n> pose_update_;
+  lio_slam_core::CollectiveSkfUpdate<12, n> extrinsic_update_;
+  lio_slam_core::HitKeyframePrior no_keyframes_;
+  cov update_transport_ = cov::Identity();
+  Eigen::Matrix<scalar_type, n, Eigen::Dynamic> transported_anchor_;
+  // The linear steps composed since the lidar update, or since the last takeLinearSteps(), and the mark.
+  cov step_transition_ = cov::Identity();
+  cov step_noise_ = cov::Zero();
+  cov mark_P_ = cov::Identity();
+  cov mark_transition_ = cov::Identity();
+  cov mark_noise_ = cov::Zero();
+  bool steps_exact_ = false;
+  bool steps_pending_ = false;
+  bool lidar_closed_ = false;
+  bool mark_pending_ = false;
+  bool mark_exact_ = false;
   measurementModelContext_dyn_share * h_dyn_share_context_ = nullptr;
   void * h_context_ = nullptr;
 

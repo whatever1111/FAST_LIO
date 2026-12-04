@@ -37,6 +37,25 @@ TEST(ConsiderPolicy, DisabledNeverConsiders)
   EXPECT_FALSE(fast_lio::considerRollPitchThisScan(p, in));
 }
 
+TEST(ConsiderPolicy, ABodyAtRestConsidersWhileEnabledAndUnderTheCap)
+{
+  fast_lio::RollPitchConsiderParams p;
+  fast_lio::RollPitchConsiderInputs in;
+  in.body_static_now = true;
+  in.rp_info_prev = 5000.0;
+  in.z_weak_prev = 0.2;
+  EXPECT_FALSE(fast_lio::considerRollPitchThisScan(p, in));
+  p.enabled = true;
+  p.while_engulfed = false;
+  EXPECT_TRUE(fast_lio::considerRollPitchThisScan(p, in));
+  p.max_consider_s = 3.0;
+  in.consider_age_s = 3.1;
+  EXPECT_FALSE(fast_lio::considerRollPitchThisScan(p, in));
+  in.consider_age_s = 0.0;
+  in.body_static_now = false;
+  EXPECT_FALSE(fast_lio::considerRollPitchThisScan(p, in));
+}
+
 TEST(ConsiderPolicy, EachRuleFiresAloneAndNaNInputsDoNot)
 {
   const auto p = allRules();

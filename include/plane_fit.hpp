@@ -13,7 +13,8 @@ namespace fast_lio
 // The scatter-matrix eigen-decomposition behind an accepted fit: what the first-order
 // covariance of the fitted normal needs (normal_noise_floor.hpp). Eigenvalues ascend;
 // lambda0 is the out-of-plane one (the sum of squared residuals), e1 and e2 are the
-// in-plane eigenvectors of lambda1 and lambda2, count the number of points fitted.
+// in-plane eigenvectors of lambda1 and lambda2, count the number of points fitted and
+// center their mean, which the plane passes through.
 struct PlaneFitEigen
 {
   double lambda0 = 0.0;
@@ -22,6 +23,7 @@ struct PlaneFitEigen
   Eigen::Vector3d e1 = Eigen::Vector3d::Zero();
   Eigen::Vector3d e2 = Eigen::Vector3d::Zero();
   int count = 0;
+  Eigen::Vector3d center = Eigen::Vector3d::Zero();
 };
 
 // Orthogonal least-squares fit to exactly the first Count points. Fixed-size
@@ -96,6 +98,7 @@ bool fitPlane(const Points & points,
     eigen->e1 = solver.eigenvectors().col(1);
     eigen->e2 = solver.eigenvectors().col(2);
     eigen->count = Count;
+    eigen->center = center;
   }
   return true;
 }

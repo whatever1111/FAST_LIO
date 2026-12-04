@@ -32,6 +32,8 @@ STREAM_CONTRACT = {
     for stream, burst in (("imu", "1000"), ("wheel_twist", "2000"), ("lidar", "5"))
     for term, value in (("rate_max_hz", "1.0"), ("burst", burst), ("lateness_ms", "0.0"))
 }
+# What the subject refuses to start without: those, and the lidar's range and angle noise.
+STARTUP_CONTRACT = STREAM_CONTRACT | {"lidar_noise.range_sigma_m": "0.015", "lidar_noise.angle_sigma_deg": "0.05003"}
 
 
 def stamp_ns(stamp):
@@ -185,7 +187,7 @@ def test_real_scans_idle_duplicate_rollback_restart():
             "publish.frontend_clock_domain": domain,
             "mapping.extrinsic_T": "[0.0, 0.0, 0.0]",
             "mapping.extrinsic_R": "[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]",
-            **STREAM_CONTRACT,
+            **STARTUP_CONTRACT,
         }
         args = [str(binary), "--ros-args", "-r", f"__node:=scan_subject_{index}"]
         for key, value in parameters.items():

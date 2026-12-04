@@ -66,8 +66,6 @@ void FrontendParameters::declareOutputsAndMeasurement(rclcpp::Node & node)
   declareOnly(node, constraints.gravity_align_gyro_tol);
   declareOnly(node, constraints.gravity_align_window_s);
   declareOnly(node, constraints.gravity_align_mag_ref);
-  declareOnly(node, constraints.gravity_align_grav_leak);
-  declareOnly(node, constraints.gravity_align_grav_cap_deg);
   declareOnly(node, measurement.corr_innov_gate_k);
   declareOnly(node, measurement.corr_nn0_max);
   declareOnly(node, measurement.corr_gate_mad_scale);
@@ -87,7 +85,6 @@ void FrontendParameters::declareGravityToConsider(rclcpp::Node & node)
   declareOnly(node, constraints.gravity_align_lin_accel_comp);
   declareOnly(node, constraints.gravity_align_vel_sigma_scale);
   declareOnly(node, constraints.gravity_align_noise_static);
-  declareOnly(node, constraints.gravity_align_noise_moving);
   declareOnly(node, constraints.gravity_align_leg_vel_sigma);
   declareOnly(node, constraints.gravity_align_leg_edge_window_s);
   declareOnly(node, constraints.gravity_align_leg_lever_arm);
@@ -196,6 +193,18 @@ void FrontendParameters::declareCalibrationLedger(rclcpp::Node & node)
   ledger.trans_m = declareValue(node, output.fe_calibration_ledger_trans_m);
   ledger.rot_deg = declareValue(node, output.fe_calibration_ledger_rot_deg);
   ledger.tau_s = declareValue(node, output.fe_calibration_ledger_tau_s);
+  // The one place the lidar's noise is checked: a configuration that does not state it positive throws here, and
+  // the node does not start. The extrinsic's translation sigma is the ledger's, 0 without one.
+  const MeasurementParameterSpecs measurement{};
+  const double range_sigma_m = declareValue(node, measurement.lidar_noise_range_sigma_m);
+  const double angle_sigma_deg = declareValue(node, measurement.lidar_noise_angle_sigma_deg);
+  try {
+    values_.lidar_noise = lio_slam_core::deriveClusterVarianceFloorParams(
+      range_sigma_m, angle_sigma_deg, ledger.present ? ledger.trans_m : 0.0);
+  } catch (const std::invalid_argument & refusal) {
+    RCLCPP_FATAL(node.get_logger(), "%s", refusal.what());
+    throw;
+  }
 }
 
 void FrontendParameters::declareRunawayToPreprocess(rclcpp::Node & node)
@@ -355,8 +364,6 @@ void FrontendParameters::readConstraints(const rclcpp::Node & node)
   readInto(node, constraints.gravity_align_gyro_tol, values_.gravity_align_gyro_tol);
   readInto(node, constraints.gravity_align_window_s, values_.gravity_align_window_s);
   readInto(node, constraints.gravity_align_mag_ref, values_.gravity_align_mag_ref);
-  readInto(node, constraints.gravity_align_grav_leak, values_.gravity_align_grav_leak);
-  readInto(node, constraints.gravity_align_grav_cap_deg, values_.gravity_align_grav_cap_deg);
 }
 
 void FrontendParameters::readCorrespondence(const rclcpp::Node & node)
@@ -399,7 +406,6 @@ void FrontendParameters::readResetSigmasAndGravity(const rclcpp::Node & node, do
   readInto(node, constraints.gravity_align_lin_accel_comp, values_.gravity_align_lin_accel_comp);
   readInto(node, constraints.gravity_align_vel_sigma_scale, values_.gravity_align_vel_sigma_scale);
   readInto(node, constraints.gravity_align_noise_static, values_.gravity_align_noise_static);
-  readInto(node, constraints.gravity_align_noise_moving, values_.gravity_align_noise_moving);
   readInto(node, constraints.gravity_align_leg_vel_sigma, values_.gravity_align_leg_vel_sigma);
   readInto(node, constraints.gravity_align_leg_edge_window_s, values_.gravity_align_leg_edge_window_s);
   std::vector<double> gravity_align_leg_lever_arm_vec;

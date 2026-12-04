@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace
@@ -347,6 +348,49 @@ TEST(CompanionWorkerTest, TheBarrierReturnsOnceEveryQueuedScanIsCommitted)
   }
 }
 
+// The scan thread reads the companion under a lease while a scan and a request arrive. The request pins the
+// stamp of that scan, which exists only once the scan is carried out: answered under the lease it would be
+// refused.
+TEST(CompanionWorkerTest, ALeaseHoldsBackTheScanAndTheRequestThatArriveUnderIt)
+{
+  for (const bool threaded : {false, true}) {
+    Producer producer(threaded);
+    for (int scan = 0; scan <= kFirstPinScan; ++scan) {
+      producer.scan(scan);
+    }
+    fast_lio::ScanBorrowLease lease = producer.worker.acquireScanBorrow();
+    ASSERT_NE(lease.companion(), nullptr) << threaded;
+    EXPECT_EQ(lease.companion()->liveStateStampNs(), scanStampNs(kFirstPinScan)) << threaded;
+    const Eigen::MatrixXd lent = lease.companion()->liveCovariance();
+
+    producer.scan(kFirstPinScan + 1);
+    CompanionRequest pin;
+    std::thread consumer([&producer, &pin] {
+      pin = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(kFirstPinScan + 1));
+    });
+    EXPECT_EQ(producer.worker.status().completeThroughNs, scanStampNs(kFirstPinScan)) << threaded;
+    EXPECT_EQ(lease.companion()->liveStateStampNs(), scanStampNs(kFirstPinScan)) << threaded;
+    EXPECT_TRUE(sameBits(lease.companion()->liveCovariance(), lent)) << threaded;
+
+    lease.release();
+    EXPECT_EQ(lease.companion(), nullptr) << threaded;
+    consumer.join();
+    producer.worker.drainPendingBeforeNextScan();
+    EXPECT_FALSE(pin.rejected) << threaded;
+    EXPECT_EQ(pin.pin.error, PinError::kNone) << threaded;
+    EXPECT_EQ(pin.pin.receipt.endpoint.stamp.ns, scanStampNs(kFirstPinScan + 1)) << threaded;
+    EXPECT_EQ(producer.worker.status().completeThroughNs, scanStampNs(kFirstPinScan + 1)) << threaded;
+  }
+}
+
+// Before its first scan the companion has followed nothing, and a lease says so.
+TEST(CompanionWorkerTest, ALeaseOnACompanionThatFollowedNothingLendsNothing)
+{
+  Producer producer(true);
+  fast_lio::ScanBorrowLease lease = producer.worker.acquireScanBorrow();
+  EXPECT_EQ(lease.companion(), nullptr);
+}
+
 TEST(CompanionWorkerTest, ARestartedTrackerFindsItsPredecessorsBasesReleased)
 {
   Producer producer(true);
@@ -460,6 +504,40 @@ TEST(CompanionWorkerTest, AScanTheFilterWasInflatedInStartsAnEpochFromItsCovaria
   EXPECT_EQ(producer.worker.status().exportEpoch, 2U);
 }
 
+// A scan the companion could not follow starts an epoch on the filter's own history, which the companion has
+// lost: what is exported in that epoch says the relationship is unknown, until a seed starts state and map
+// together.
+TEST(CompanionWorkerTest, AnEpochStartedInsideTheFiltersHistoryIsOfUnknownRelationshipUntilASeed)
+{
+  Producer producer(false);
+  // From a base at the scan to the scan after it.
+  const auto relationshipFrom = [&producer](int scan) {
+    const CompanionRequest base = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(scan));
+    EXPECT_EQ(base.pin.error, PinError::kNone) << scan;
+    producer.scan(scan + 1);
+    const RelativeEvidenceV2 moved = producer.toCurrent(base.pin.receipt.pinHandleId).evidence;
+    EXPECT_EQ(moved.availability, Availability::kAvailable) << scan;
+    return moved.stochasticRelationship;
+  };
+  for (int scan = 0; scan <= kFirstPinScan; ++scan) {
+    producer.scan(scan);
+  }
+  EXPECT_EQ(relationshipFrom(kFirstPinScan), SourceRelationship::kKnown);
+
+  auto unfollowed = producer.worker.acquireFeed(CompanionFeedKind::kScan);
+  fillScan(*unfollowed, kFirstPinScan + 2);
+  unfollowed->forceRestart = true;
+  producer.worker.submit(std::move(unfollowed));
+  ASSERT_EQ(producer.worker.status().exportEpoch, 2U);
+  EXPECT_EQ(relationshipFrom(kFirstPinScan + 2), SourceRelationship::kUnknown);
+
+  auto seed = producer.worker.acquireFeed(CompanionFeedKind::kSeed);
+  fillScan(*seed, kFirstPinScan + 4);
+  producer.worker.submit(std::move(seed));
+  ASSERT_EQ(producer.worker.status().exportEpoch, 3U);
+  EXPECT_EQ(relationshipFrom(kFirstPinScan + 4), SourceRelationship::kKnown);
+}
+
 // The health the front end published with a scan is the health exported for it: a scan that reports LOST
 // and rebuilds its map is LOST although the companion starts anew from it, and a degraded scan is degraded.
 TEST(CompanionWorkerTest, TheHealthPublishedWithAScanIsTheHealthExported)
@@ -540,6 +618,24 @@ TEST(CompanionWorkerTest, WhileAPriorMapIsMatchedAgainstNothingIsPinnedOrExporte
             PinError::kNone);
 }
 
+// What the front end publishes of itself with the seed of its map holds from the seed on, before any scan
+// repeats it: no base is pinned to a seed over a prior map, or to one taken while LOST.
+TEST(CompanionWorkerTest, ASeedCarriesWhatTheFrontEndPublishedWithIt)
+{
+  const auto pinErrorAtSeed = [](bool priorMapActive, bool lost) {
+    Producer producer(false);
+    auto seed = producer.worker.acquireFeed(CompanionFeedKind::kSeed);
+    fillScan(*seed, 0);
+    seed->priorMapActive = priorMapActive;
+    seed->lost = lost;
+    producer.worker.submit(std::move(seed));
+    return producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(0)).pin.error;
+  };
+  EXPECT_EQ(pinErrorAtSeed(false, false), PinError::kNone);
+  EXPECT_EQ(pinErrorAtSeed(true, false), PinError::kPriorMapSourceUnknown);
+  EXPECT_EQ(pinErrorAtSeed(false, true), PinError::kFrontendLost);
+}
+
 // A tracker session that was taken over neither pins nor takes the role back when a request of it arrives
 // late, and a request the companion could not grant takes nothing over in the first place.
 TEST(CompanionWorkerTest, ATrackerSessionTakenOverNeitherPinsNorTakesTheRoleBack)
@@ -596,7 +692,7 @@ TEST(CompanionWorkerTest, AFailedPastPinOfANewSessionLeavesTheActiveSessionIntac
       const EndpointSummary end = endpointAt(endNs);
       sub.pEndOdom = end.pOdomBase;
       sub.qEndOdom = end.qOdomBase;
-      sub.timeJacobianEndOdom = end.timeJacobianEndOdom;
+      sub.timeJacobianEndOdom = end.timeJacobianOdom;
     }
     producer.worker.submit(std::move(feed));
   }

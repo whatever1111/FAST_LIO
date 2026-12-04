@@ -27,8 +27,10 @@ using NoiseJacobian = Eigen::Matrix<double, state_ikfom::DIM, 12>;
 constexpr int kRotRate = 3;
 constexpr int kExtrinsicRotRate = 6;
 constexpr int kGravityRate = 21;
-// Offset of the body rotation in the error-state (DOF) layout.
+// Offsets of the body rotation, the velocity and the gravity direction in the error-state (DOF) layout.
 constexpr int kRotError = 3;
+constexpr int kVelError = 12;
+constexpr int kGravityError = 21;
 
 // Central-difference step of the oracle and the bound on its error in P (truncation and rounding stay far below).
 constexpr double kStep = 1e-6;
@@ -227,7 +229,11 @@ TEST(PredictManifoldTransport, ImuModelTurnsTheCovarianceOfARotatingBody)
   input.acc = Eigen::Vector3d(0.3, -0.2, 9.9);
   constexpr double kDt = 0.005;  // one 200 Hz IMU interval
 
-  const Cov transition = numericalTransition(before, input, kDt, get_f);
+  Cov transition = numericalTransition(before, input, kDt, get_f);
+  // The filter holds the world vertical as a constant of the map frame: no error of the gravity direction
+  // reaches the velocity (df_dx), though the nominal step still reads gravity from the state.
+  ASSERT_GT((transition.block<3, 2>(kVelError, kGravityError).cwiseAbs().maxCoeff()), 1e-3);
+  transition.block<3, 2>(kVelError, kGravityError).setZero();
   // The rotation error turns by (gyro - bg) dt within one step; keep that turn far above the tolerance.
   ASSERT_GT((transition.block<3, 3>(kRotError, kRotError) - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(), 1e-3);
   const Cov expected = transition * prior * transition.transpose();

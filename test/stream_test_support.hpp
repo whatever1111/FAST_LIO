@@ -43,6 +43,14 @@ inline std::vector<rclcpp::Parameter> streamContractForTest()
   return out;
 }
 
+// The lidar's range and angle noise, which the node refuses to start without: a profile states its own sensor's,
+// and a node fixture gives these (the RS-Airy's, as the m20 profile states them).
+inline std::vector<rclcpp::Parameter> fixtureLidarNoiseForTest()
+{
+  return {rclcpp::Parameter("lidar_noise.range_sigma_m", 0.015),
+          rclcpp::Parameter("lidar_noise.angle_sigma_deg", 0.05003)};
+}
+
 inline void setPayload(fast_lio_interfaces::msg::ImuSample & envelope, const sensor_msgs::msg::Imu & payload)
 {
   envelope.imu = payload;

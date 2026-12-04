@@ -20,12 +20,9 @@ struct ConstraintParameterSpecs
   const ParameterSpec<double> gravity_align_gyro_tol{"gravity_align_gyro_tol", 0.35, 0.35};
   const ParameterSpec<double> gravity_align_window_s{"gravity_align_window_s", 0.0, 0.0};
   const ParameterSpec<double> gravity_align_mag_ref{"gravity_align_mag_ref", 0.0, 0.0};
-  const ParameterSpec<double> gravity_align_grav_leak{"gravity_align_grav_leak", 1.0, 1.0};
-  const ParameterSpec<double> gravity_align_grav_cap_deg{"gravity_align_grav_cap_deg", 3.0, 3.0};
   const ParameterSpec<bool> gravity_align_lin_accel_comp{"gravity_align_lin_accel_comp", false, false};
   const ParameterSpec<double> gravity_align_vel_sigma_scale{"gravity_align_vel_sigma_scale", 0.0, 0.0};
   const ParameterSpec<double> gravity_align_noise_static{"gravity_align_noise_static", 0.008, 0.008};
-  const ParameterSpec<double> gravity_align_noise_moving{"gravity_align_noise_moving", 0.045, 0.045};
   const ParameterSpec<double> gravity_align_leg_vel_sigma{"gravity_align_leg_vel_sigma", 0.15, 0.15};
   const ParameterSpec<double> gravity_align_leg_edge_window_s{"gravity_align_leg_edge_window_s", 0.2, 0.2};
   const ParameterSpec<std::vector<double>> gravity_align_leg_lever_arm{

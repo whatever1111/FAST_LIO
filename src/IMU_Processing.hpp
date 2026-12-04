@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "export_imu_substep.hpp"
+#include "gravity_align_kinematics.hpp"
 #include "imu_consumption_policy.hpp"
 #include "imu_coverage_policy.hpp"
 #include "imu_gap_prior.hpp"
@@ -448,7 +449,20 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
   init_P(9, 9) = init_P(10, 10) = init_P(11, 11) = 0.00001;
   init_P(15, 15) = init_P(16, 16) = init_P(17, 17) = 0.0001;
   init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = 0.001;
-  init_P(21, 21) = init_P(22, 22) = 0.00001;
+  // The world vertical is a constant of the map frame: gravity carries no uncertainty of its own, and what the
+  // start in motion left in it shows as roll and pitch, which the stationary alignment levels.
+  init_P(21, 21) = init_P(22, 22) = 0.0;
+  // Roll and pitch are what the accelerometer mean above levelled them to: its bias across the vertical stays in
+  // them, tied to the bias, and so does the mean's own error. The samples of a window in motion do not average
+  // out, so the mean is taken to be known no better than they spread. Nothing here measures the heading, which
+  // keeps the unit prior. A keyframe never revises the attitude it was written at, so a variance that is no
+  // statement about the attitude would stay in every map point written before the filter learnt better.
+  const V3D up = mean_acc.normalized();
+  const fast_lio::LevelledTilt levelled =
+    fast_lio::levelledTilt(up, init_P(18, 18), cov_acc / mean_acc.squaredNorm(), fast_lio::G_m_s2);
+  init_P.block<3, 3>(3, 3) = levelled.tilt + up * up.transpose();
+  init_P.block<3, 3>(3, 18) = levelled.tilt_bias;
+  init_P.block<3, 3>(18, 3) = levelled.tilt_bias.transpose();
   if (!fast_lio::finiteInitializationState(init_state) || !init_P.allFinite())
     return {fast_lio::ImuDisposition::kCommitted, fast_lio::ImuProcessReason::kInitializationInvalidState};
   kf_state.change_x(init_state);

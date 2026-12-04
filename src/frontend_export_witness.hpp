@@ -27,11 +27,33 @@ namespace lio_slam_core::fe_export_v2
 struct CompanionConfig;
 }
 
+namespace lio_slam_core
+{
+template<int ActiveDim, int LiveDim>
+struct CollectiveSkfUpdate;
+}
+
 namespace fast_lio
 {
 class FrontendMeasurement;
 class CompanionAsyncWorker;
+class ScanBorrowLease;
+struct CompanionFeed;
 enum class CompanionFeedKind : std::uint8_t;
+
+/// How the main filter's covariance moved over a published scan after its prediction steps, by the filter's
+/// own record (esekf::takeLinearSteps): the producer's companion takes the same steps.
+struct PublishedCovarianceSteps
+{
+  using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
+  // The record holds everything that changed the covariance. False: the companion starts again from the scan.
+  bool exact = false;
+  // The scan's clustered pose update, when one closed; the filter's own, read before its next update.
+  const lio_slam_core::CollectiveSkfUpdate<6, kExportFilterDim> * lidarUpdate = nullptr;
+  // What followed it composed into one step P = A P A^T + Q; null when nothing did.
+  const Covariance * postTransition = nullptr;
+  const Covariance * postNoise = nullptr;
+};
 
 /// The main filter at a published scan's end, for the export producer.
 struct PublishedFilterState
@@ -39,15 +61,22 @@ struct PublishedFilterState
   using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
   fe::ScanImuCompound * imuSteps = nullptr;  // the scan's prediction steps; the producer takes them over
   const Covariance * covariance = nullptr;
+  PublishedCovarianceSteps steps;
   Eigen::Quaterniond rotationOdom = Eigen::Quaterniond::Identity();
   Eigen::Vector3d velocityOdom = Eigen::Vector3d::Zero();
   Eigen::Vector3d angularVelocityBody = Eigen::Vector3d::Zero();
+  // The lidar in the IMU frame, as the filter holds it.
+  Eigen::Vector3d lidarPositionImu = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond lidarRotationImu = Eigen::Quaterniond::Identity();
   // The health the scan was published with, frozen before anything the scan itself reset.
   bool lost = false;
   bool degraded = false;
   bool priorMapActive = false;  // the scan matched against an installed prior map
   // The scan bridged an IMU gap and inflated the covariance for it, which no prediction step records.
   bool gapInflated = false;
+  // The scan was pinned to, or pulled toward, the pose of its parked anchor: a past state of the filter whose
+  // error the covariance does not relate to the present one.
+  bool unmodelledAnchor = false;
 };
 
 struct PublishedWitnessScan
@@ -65,21 +94,25 @@ struct PublishedWitnessScan
 /// What the Export Contract v2 producer is started with.
 struct ExportProducerSetup
 {
-  std::string clockDomain;
+  std::string clockDomain;  // empty: the profile names none, and nothing is exported
   // Nothing runs beside the scan thread: a stepped replay, whose export must not depend on thread timing.
   bool offlineStep = false;
   // The lidar extrinsic is held fixed at the profile's calibration ledger, whose digest this is (64 hex
   // digits): the export names its sensitivity to that calibration. Empty without a ledger or while the
   // extrinsic is estimated.
   std::string fixedExtrinsicLedgerDigest;
+  // The filter estimates the lidar extrinsic: its updates move states the companion does not hold.
+  bool extrinsicEstimated = false;
 };
 
 /// Whether the process runs as a stepped replay (FLIO_OFFLINE_STEP set and not "0").
 bool offlineStepRequested();
 
-/// The export companion's configuration for a setup. The front end does not hand the companion the main
-/// filter's measurement updates, so every relative it exports between two different states is marked as
-/// one whose covariance is not known. Throws std::invalid_argument for a digest that is not 64 hex digits.
+/// The export companion's configuration for a setup. With the lidar extrinsic held fixed the front end hands
+/// the companion every step of the main filter's covariance, and the companion's is the filter's. While the
+/// extrinsic is estimated it hands over the prediction steps only, and every relative exported between two
+/// different states is marked as one whose covariance is not known. Throws std::invalid_argument for a digest
+/// that is not 64 hex digits.
 fe::CompanionConfig exportCompanionConfig(const ExportProducerSetup & setup, const fe::B2CappedConfig & keyframes);
 
 class FrontendExportCompanionHost
@@ -88,8 +121,9 @@ public:
   FrontendExportCompanionHost();
   ~FrontendExportCompanionHost();
   void configure(double filterSizeMapM);
-  /// Starts the producer on the node: the companion, the status topic and the three services. After
-  /// configure(), once.
+  /// Starts the producer on the node: the companion, the status topic and the three services. A setup without
+  /// a clock domain has nothing to stamp an export in: its companion serves the scan update alone, and the node
+  /// gets no topic and no service. After configure(), once.
   void startProducer(rclcpp::Node & node, const ExportProducerSetup & setup);
   /// Columns of the producer's parameter layout; 0 without a producer.
   int producerThetaCols() const;
@@ -97,13 +131,29 @@ public:
   /// The front end committed a LOST recovery on the map it already has: a new export epoch over the same
   /// anchors, which continue into it. The map is not cleared, so a latched overflow stays latched.
   void onSameMapRecoveryCommitted(std::uint64_t newCoordinateEpoch);
-  void onSeedCommitted(std::uint64_t scanSeq,
+  /// The map was seeded from the pose given. With the filter's state as it is at that moment, a producer's
+  /// companion starts from it with the seed as its first keyframe; true then, and the filter's record of its
+  /// covariance steps restarts there.
+  bool onSeedCommitted(std::uint64_t scanSeq,
                        std::uint32_t mapGen,
                        double stampSec,
                        const Eigen::Vector3d & posOdom,
-                       const Eigen::Quaterniond & rotOdom);
+                       const Eigen::Quaterniond & rotOdom,
+                       const PublishedFilterState * filter = nullptr);
   void onRetired(const std::vector<WritePoseKey> & retired);
+  /// Lends the companion's keyframes to the measurement model for one scan's update, when the companion's
+  /// covariance is the filter's prior: it stands where imuSteps start and the filter says nothing but
+  /// predictions touched its covariance since (filterUntouched). Until endScanUpdate() the companion carries
+  /// out nothing.
+  void beginScanUpdate(FrontendMeasurement & measurement, const fe::ScanImuCompound & imuSteps, bool filterUntouched);
+  void endScanUpdate(FrontendMeasurement & measurement);
   void afterPublished(const FrontendMeasurement & measurement, PublishedWitnessScan scan, bool debug);
+#ifdef FASTLIO_TEST_HOOKS
+  /// Waits until the producer's companion has carried out everything fed to it. True when it holds the
+  /// filter's history up to there: its export epoch then, and the largest entry by which its live covariance
+  /// differs from the filter's.
+  bool inspectCompanion(const PublishedFilterState::Covariance & filter, std::uint64_t & exportEpoch, double & gap);
+#endif
   const fe::SpatialKeyframeManager & manager() const { return kfMgr_; }
   bool overflowLatched() const { return overflowLatched_; }
   std::uint64_t exportEpoch() const { return exportEpoch_; }
@@ -115,7 +165,14 @@ private:
   void followMapGeneration(std::uint32_t mapGen);
   int createAnchor(const fe::AnchorScanContext & ctx);
   void registerWrite(fe::AnchorDecision & decision, const PublishedWitnessScan & scan);
-  void feedProducer(const PublishedWitnessScan & scan, bool identifiedWrite);
+  void feedProducer(const FrontendMeasurement & measurement, const PublishedWitnessScan & scan, bool identifiedWrite);
+  void fillState(CompanionFeed & feed,
+                 double stampSec,
+                 const Eigen::Vector3d & posOdom,
+                 const PublishedFilterState & filter) const;
+  void fillFilterSteps(CompanionFeed & feed,
+                       const FrontendMeasurement & measurement,
+                       const PublishedFilterState & filter) const;
   void announceToProducer(CompanionFeedKind kind, bool incrementCoordinateEpoch);
   void logWitness(const PublishedWitnessScan & scan,
                   const fe::AnchorDecision & decision,
@@ -131,9 +188,13 @@ private:
   std::vector<fe::WritePoseKey> retiredCoreKeys_;
   std::vector<std::uint16_t> retiredSlots_;
   FrameAnchorBlocks frameBlocks_;
-  // The producer. The services reach the worker, so they go first.
+  // The producer. The services reach the worker, so they go first; the lease ends before the worker does.
   std::string clockDomain_;
   std::unique_ptr<CompanionAsyncWorker> worker_;
   std::unique_ptr<fast_lio_interfaces::FeExportRosServer> server_;
+  std::unique_ptr<ScanBorrowLease> scanBorrow_;
+  // The scan whose seed the companion started from: its published feed brings only what followed the seed.
+  std::uint64_t seededScanSeq_ = 0;
+  bool seededScan_ = false;
 };
 }  // namespace fast_lio

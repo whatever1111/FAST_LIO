@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <class_loader/class_loader.hpp>
 #include <cmath>
@@ -51,6 +52,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fast_lio_interfaces/fe_export_ros_server.hpp>
 #include <fast_lio_interfaces/lidar_custody_ros.hpp>
 #include <fast_lio_interfaces/msg/frontend_observation.hpp>
 #include <fast_lio_interfaces/msg/lidar_window.hpp>
@@ -463,6 +465,8 @@ Scenario baseParams(const std::string & name, bool trace)
     setParam(s, p);
   }
   for (const auto & p : fast_lio_test::streamContractForTest())
+    setParam(s, p);
+  for (const auto & p : fast_lio_test::fixtureLidarNoiseForTest())
     setParam(s, p);
   return s;
 }
@@ -3227,7 +3231,6 @@ Scenario pendingExport(double total)
   return s;
 }
 
-// The fixture's own translation variances are far below the inflation, so the two never overlap.
 bool degradedInflation(const Observation & o)
 {
   return o.odom_cov[21] >= kDegradedInflation && o.odom_cov[28] >= kDegradedInflation &&
@@ -5452,19 +5455,61 @@ TEST(AnchorLifecycleInputs, CustodyFailureDoesNotMaskLatchedInputEpochFault)
 
 namespace
 {
-struct TiltNodeResult
+// The three events of the gap run that end the tilt reference, in their order.
+enum TiltEvent : std::size_t
+{
+  kBridgedGap,
+  kRebuild,
+  kCoverageGap,
+  kTiltEvents
+};
+
+/// What a tilt run measured; plain data, read back through a pipe whole.
+struct TiltNodeReadings
+{
+  // The largest distance of a matched map normal from the vertical of the rotation its points were written with:
+  // the seed witness' for a seed, the filter's at the writing scan otherwise.
+  double max_seed_normal_diff = 1.0;
+  /// The same for the pending seed, from the vertical of the attitude the filter's inputs leave it in.
+  double max_seed_believed_diff = 1.0;
+  double max_bridged_normal_diff = 1.0;
+  bool has_rebuild_seed_witness = false;
+  double rebuild_witness_state_angle = 1.0;  ///< rad between the rebuild's seed witness and the filter's attitude
+  /// The rebuilt seed's normals from the vertical of the attitude the fixture set the filter to.
+  double max_rebuild_pitched_diff = 1.0;
+  double max_rebuild_witness_diff = 1.0;
+  // The tilt reference around each event: held before it, gone after it, and its angle from down once a second at
+  // rest has closed a window (rad).
+  bool tilt_held_before[kTiltEvents] = {false, false, false};
+  bool tilt_gone_after[kTiltEvents] = {false, false, false};
+  double tilt_reanchor_angle[kTiltEvents] = {1.0, 1.0, 1.0};
+};
+
+struct TiltNodeResult : TiltNodeReadings
 {
   std::string error;
-  double max_seed_normal_x = 1.0;
-  double min_seed_normal_z = 0.0;
-  double max_bridged_normal_x = 1.0;
-  double min_bridged_normal_z = 0.0;
-  bool has_rebuild_seed_witness = false;
-  double min_rebuild_normal_x = 0.0;
-  double max_rebuild_witness_diff = 1.0;
-  double max_post_gap_normal_x = 1.0;
-  double min_post_gap_normal_z = 0.0;
 };
+
+// Whether the tilt reference holds a vertical, and its angle from the level body's down (rad; pi without one).
+std::pair<bool, double> tiltReferenceFromDown()
+{
+  const fast_lio_test::TiltReferenceDown tilt = fast_lio_test::inspectTiltReferenceDown();
+  const Eigen::Vector3d down(tilt.down[0], tilt.down[1], tilt.down[2]);
+  const Eigen::Vector3d level(0.0, 0.0, -1.0);
+  return {tilt.initialised, tilt.initialised ? std::atan2(down.cross(level).norm(), down.dot(level)) : M_PI};
+}
+
+// The largest distance of the rows' normals from the vertical of `rotation`, signs dropped.
+double normalsFromVertical(const std::vector<fast_lio_test::HModelRow> & rows, const Eigen::Quaterniond & rotation)
+{
+  const Eigen::Vector3d up = (rotation * Eigen::Vector3d::UnitZ()).cwiseAbs();
+  double worst = 0.0;
+  for (const auto & r : rows) {
+    const Eigen::Vector3d n_abs(std::abs(r.normal[0]), std::abs(r.normal[1]), std::abs(r.normal[2]));
+    worst = std::max(worst, (n_abs - up).norm());
+  }
+  return worst;
+}
 
 TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
 {
@@ -5497,22 +5542,15 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
       auto factory = loader->createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
 
       std::vector<fast_lio_test::HModelRow> latest_rows;
+      int scan_records = 0;
       int completed_scans = 0;
       int seed_witness_count = 0;
       std::uint32_t latest_seed_gen = 0;
       Eigen::Quaterniond latest_seed_rot = Eigen::Quaterniond::Identity();
+      // The filter's attitude at the last scan that reported one: after its lidar update, or after its anchor step.
+      Eigen::Quaterniond filter_rot = Eigen::Quaterniond::Identity();
       int gap_scans = 0;
-      std::vector<double> align_level_ends;
-      std::array<double, 3> fixture_pos = {0.0, 0.0, 0.0};
       double rebuild_trip_end = -1.0;
-      double force_tilted_end = -1.0;
-      const auto matches_end = [](const std::vector<double> & ends, double end) {
-        for (const double target : ends) {
-          if (std::abs(end - target) < 0.02)
-            return true;
-        }
-        return false;
-      };
       const Eigen::Quaterniond rebuild_pitch_rot(Eigen::AngleAxisd(0.18, Eigen::Vector3d::UnitY()));
       fast_lio_test::afterHModelSelection = [&](const fast_lio_test::HModelSelection & sel) {
         if (!sel.rows.empty())
@@ -5523,39 +5561,38 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
         latest_seed_gen = gen;
         latest_seed_rot = rot;
       };
+      fast_lio_test::afterLidarUpdate = [&](double, const fast_lio_test::FilterSnapshot & s) {
+        filter_rot = Eigen::Quaterniond(s.rot_xyzw[3], s.rot_xyzw[0], s.rot_xyzw[1], s.rot_xyzw[2]);
+      };
       fast_lio_test::afterAnchorScanRecord = [&](const fast_lio::AnchorScanRecord & rec) {
+        ++scan_records;
         if (rec.outcome == fast_lio::AnchorScanOutcome::kImuCoverageGap)
           ++gap_scans;
+        if (rec.have_post)
+          filter_rot = Eigen::Quaterniond(rec.post_q[0], rec.post_q[1], rec.post_q[2], rec.post_q[3]);
         if (rec.published)
           ++completed_scans;
       };
+      // A second at rest closes one window of the tilt reference: its angle from down afterwards.
+      const auto note_tilt_gone = [&](TiltEvent event, bool held_before) {
+        child.tilt_held_before[event] = held_before;
+        child.tilt_gone_after[event] = !tiltReferenceFromDown().first;
+      };
+      const auto note_tilt_reanchored = [&](TiltEvent event) {
+        const auto tilt = tiltReferenceFromDown();
+        child.tilt_reanchor_angle[event] = tilt.first ? tilt.second : M_PI;
+      };
       fast_lio_test::beforeAnchorStep = [&](double end, fast_lio_test::AnchorFixtureState & fixture) {
-        if ((rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 0.02) ||
-            (force_tilted_end > 0.0 && std::abs(end - force_tilted_end) < 0.02)) {
+        if (rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3) {
           fixture.overwrite = true;
-          fixture.pos[0] = fixture_pos[0];
-          fixture.pos[1] = fixture_pos[1];
-          fixture.pos[2] = fixture_pos[2];
           fixture.rot_wxyz[0] = rebuild_pitch_rot.w();
           fixture.rot_wxyz[1] = rebuild_pitch_rot.x();
           fixture.rot_wxyz[2] = rebuild_pitch_rot.y();
           fixture.rot_wxyz[3] = rebuild_pitch_rot.z();
-        } else if (matches_end(align_level_ends, end)) {
-          fixture.overwrite = true;
-          fixture.pos[0] = fixture_pos[0];
-          fixture.pos[1] = fixture_pos[1];
-          fixture.pos[2] = fixture_pos[2];
-          fixture.rot_wxyz[0] = 1.0;
-          fixture.rot_wxyz[1] = 0.0;
-          fixture.rot_wxyz[2] = 0.0;
-          fixture.rot_wxyz[3] = 0.0;
         }
       };
       fast_lio_test::forceRunawayTrip = [&](double end) {
-        return rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 0.02;
-      };
-      fast_lio_test::overrideGuardDegraded = [&](double end) {
-        return matches_end(align_level_ends, end) ? 1 : 0;
+        return rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3;
       };
 
       Scenario cfg = baseParams("tilt_map_node", false);
@@ -5624,226 +5661,137 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
           imu.publish(msg);
         }
       };
-      const auto publish_floor_scan =
-        [&](double start_s, double dur_s = 0.05, float x_base = 2.0f, double wheel_vx = 0.0) {
-          geometry_msgs::msg::TwistStamped tw;
-          tw.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
-          tw.twist.linear.x = wheel_vx;
-          wheel.publish(tw);
+      const auto publish_floor_scan = [&](double start_s, double dur_s = 0.05, float x_base = 2.0f) {
+        geometry_msgs::msg::TwistStamped tw;
+        tw.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround((start_s + dur_s) * 1e9)));
+        wheel.publish(tw);
 
-          pcl::PointCloud<ouster_ros::Point> cloud;
-          cloud.resize(kScanPoints);
-          const auto len_ns = static_cast<std::uint64_t>(std::llround(dur_s * 1e9));
-          for (std::size_t i = 0; i < kScanPoints; ++i) {
-            auto & pt = cloud[i];
-            pt = ouster_ros::Point{};
-            const float col = static_cast<float>(i % 50);
-            const float row = static_cast<float>(i / 50);
-            pt.x = x_base + col * 0.12f;
-            pt.y = -2.0f + row * 0.10f;
-            pt.z = -1.0f;
-            pt.intensity = 1.0f;
-            pt.t = static_cast<std::uint32_t>(i * len_ns / (kScanPoints - 1));
-          }
-          auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
-          pcl::toROSMsg(cloud, *msg);
-          msg->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
-          msg->header.frame_id = "lidar";
-          lidar->publish(std::move(msg));
-        };
+        pcl::PointCloud<ouster_ros::Point> cloud;
+        cloud.resize(kScanPoints);
+        const auto len_ns = static_cast<std::uint64_t>(std::llround(dur_s * 1e9));
+        for (std::size_t i = 0; i < kScanPoints; ++i) {
+          auto & pt = cloud[i];
+          pt = ouster_ros::Point{};
+          const float col = static_cast<float>(i % 50);
+          const float row = static_cast<float>(i / 50);
+          pt.x = x_base + col * 0.12f;
+          pt.y = -2.0f + row * 0.10f;
+          pt.z = -1.0f;
+          pt.intensity = 1.0f;
+          pt.t = static_cast<std::uint32_t>(i * len_ns / (kScanPoints - 1));
+        }
+        auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+        pcl::toROSMsg(cloud, *msg);
+        msg->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start_s * 1e9)));
+        msg->header.frame_id = "lidar";
+        lidar->publish(std::move(msg));
+      };
+      // The first wait that runs out names the run's error; nothing is waited for after it.
+      const auto wait_for = [&](auto && pred, const char * what) {
+        if (child.error.empty() && !spin_for(pred))
+          child.error = what;
+      };
+      // A stretch at rest, a scan at a time: the scan queue holds half a second of scans (max_scan_backlog_sec)
+      // and drops the oldest of a longer burst.
+      const auto rest_through = [&](double first_s, double last_s) {
+        for (double s = first_s; s <= last_s + 1e-6 && child.error.empty(); s += 0.10) {
+          const int before = scan_records;
+          publish_floor_scan(s);
+          wait_for([&] { return scan_records > before; }, "a scan at rest was not taken up");
+        }
+      };
+      // A scan of the floor patch at x_base, matched against the map: its rows are left in latest_rows.
+      const auto match_scan = [&](double start_s, float x_base, const char * what) {
+        latest_rows.clear();
+        const int before = completed_scans;
+        publish_floor_scan(start_s, 0.05, x_base);
+        wait_for([&] { return completed_scans > before && !latest_rows.empty(); }, what);
+      };
 
       if (child.error.empty() && reloc_pending_seed) {
-        // Scan 1.00: bootstrap; Scan 1.06: moving still-gate restart; Scan 1.12..1.165 (10 samples, symmetric +-0.6):
-        // degraded init complete (bg_y == 0.8, mean_acc == (0, 0, +g)).
-        publish_imu_range(0.95, 1.165, 0.8, true);
-        publish_floor_scan(1.00, 0.045);
-        publish_floor_scan(1.06, 0.045);
-        publish_floor_scan(1.12, 0.045);
-        if (!spin_for([&] {
-              const auto s = fast_lio_test::inspectImuInput();
-              return s.lidarQueued == 0 && s.filterEnd >= 1.16 && seed_witness_count == 0;
-            })) {
-          child.error = "unexpected pre-seed state during moving init";
-        }
-        if (child.error.empty()) {
-          // Over [1.165, 1.392] at wy = 0, main filter pitches -0.8 * 0.227 ~= -0.18 rad while ImuTiltReference stays
-          // 0 deg level. Short 2 ms scan avoids intra-scan UndistortPcl warp while testing transformMapSeed(false).
-          publish_imu_range(1.17, 1.40, 0.0, false);
-          publish_floor_scan(1.39, 0.002);
-          if (!spin_for([&] { return seed_witness_count >= 1; }))
-            child.error = "pending relocalization seed scan did not write initial map";
-        }
-        if (child.error.empty()) {
-          publish_imu_range(1.405, 1.50, 0.8, false);
-          align_level_ends = {1.422};
-          const int before_align = completed_scans;
-          publish_floor_scan(1.42, 0.002, 50.0f);
-          if (!spin_for([&] { return completed_scans > before_align; }))
-            child.error = "pre-match level alignment scan did not complete";
-          align_level_ends.clear();
-        }
-        if (child.error.empty()) {
-          latest_rows.clear();
-          const int before_match = completed_scans;
-          publish_floor_scan(1.45, 0.002, 2.0f);
-          if (!spin_for([&] { return completed_scans > before_match && !latest_rows.empty(); }))
-            child.error = "match scan against pending seed produced no H-model rows";
-          child.max_seed_normal_x = 0.0;
-          child.min_seed_normal_z = 1.0;
-          for (const auto & r : latest_rows) {
-            child.max_seed_normal_x = std::max<double>(child.max_seed_normal_x, std::abs(r.normal[0]));
-            child.min_seed_normal_z = std::min<double>(child.min_seed_normal_z, std::abs(r.normal[2]));
-          }
-        }
+        // The first scan only opens the stream and the second opens the initialisation window, which a scan in
+        // motion restarts; the third is past the still gate's timeout and initialises from its moving window, taking
+        // the 0.8 rad/s the body turns at for the gyro's bias.
+        publish_imu_range(0.95, 1.26, 0.8, true);
+        publish_floor_scan(1.00);
+        publish_floor_scan(1.10);
+        publish_floor_scan(1.20);
+        // The filter is past the third scan's start once it has consumed that scan.
+        wait_for([&] { return fast_lio_test::inspectImuInput().filterEnd > 1.20 && seed_witness_count == 0; },
+                 "unexpected pre-seed state during moving init");
+        // The gyro at rest from 1.26 to 1.46 is, against that bias, 0.8 rad/s x 0.2 s of pitch to the filter, which
+        // the accelerometer does not show. With the gyro back on the rate the filter holds for none, the seed at
+        // [1.50, 1.55] and the scan matched against it at [1.60, 1.65] are taken at that attitude.
+        const Eigen::Quaterniond believed_rot(Eigen::AngleAxisd(-0.8 * 0.2, Eigen::Vector3d::UnitY()));
+        publish_imu_range(1.265, 1.46, 0.0, false);
+        publish_imu_range(1.465, 1.56, 0.8, false);
+        publish_floor_scan(1.50);
+        wait_for([&] { return seed_witness_count >= 1; }, "pending relocalization seed scan did not write initial map");
+        publish_imu_range(1.565, 1.66, 0.8, false);
+        match_scan(1.60, 2.0f, "match scan against pending seed produced no H-model rows");
+        child.max_seed_believed_diff = normalsFromVertical(latest_rows, believed_rot);
+        child.max_seed_normal_diff = normalsFromVertical(latest_rows, latest_seed_rot);
       } else if (child.error.empty()) {
+        // The body stands level and at rest up to the rebuild, and the gyro reads no turn on either side of a gap:
+        // the filter leaves each gap at the attitude it entered with, which is the accelerometer's.
         // Initial level seed at [1.00..1.20].
         publish_imu_range(0.95, 1.26, 0.0, false);
-        publish_floor_scan(1.00, 0.002);
-        publish_floor_scan(1.10, 0.002);
-        publish_floor_scan(1.20, 0.002);
-        if (!spin_for([&] { return seed_witness_count >= 1; }))
-          child.error = "initial level seed did not write initial map";
+        publish_floor_scan(1.00);
+        publish_floor_scan(1.10);
+        publish_floor_scan(1.20);
+        wait_for([&] { return seed_witness_count >= 1; }, "initial level seed did not write initial map");
 
-        // (a) B01: Bridged 1.5 s gap (1.26 -> 2.76 with wy = 1.4 rad/s: 1.05 rad > 0.5 outlier gate if not invalidated
-        // on bridged gaps). Reset main filter to level on 2.752 so stationary recovery [2.85..3.95] accumulates zero
-        // velocity drift, tilt main filter to 0.18 rad on 3.952, insert x_base=14 at 4.00, align level at 4.05, and
-        // verify level normals at 4.10.
-        sensor_msgs::msg::Imu bridge_spike;
-        bridge_spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(2.76 * 1e9)));
-        bridge_spike.linear_acceleration.z = kGravity;
-        bridge_spike.angular_velocity.y = 1.4;
-        imu.publish(bridge_spike);
-        publish_imu_range(2.765, 4.15, 0.0, false);
-        align_level_ends = {2.752};
+        // (a) The IMU is silent from 1.26 to 2.76: longer than imu_gap_min_s and shorter than
+        // imu_coverage.max_gap_s, a gap the scan at [2.75, 2.80] bridges, and the end of the tilt reference. That
+        // scan sees the patch at x_base=14, floor no earlier scan wrote, before rest is proven
+        // (parked_map_write.hpp): the patch goes into the map, and the scan at [2.85, 2.90] finds it there at the
+        // filter's attitude of the scan that wrote it. The twelve scans at rest over [2.85, 4.00] hold a whole 1.0 s
+        // window and bring the tilt reference back onto down.
+        const bool held_before_bridge = tiltReferenceFromDown().first;
+        publish_imu_range(2.76, 4.01, 0.0, false);
         const int before_bridge = completed_scans;
-        publish_floor_scan(2.75, 0.002);
-        if (!spin_for([&] { return completed_scans > before_bridge; }))
-          child.error = "bridged gap scan did not complete";
-        align_level_ends.clear();
-        for (double s = 2.85; s <= 3.95 + 1e-6; s += 0.10) {
-          const int prev = completed_scans;
-          publish_floor_scan(s, 0.002);
-          if (!spin_for([&] { return completed_scans > prev; }))
-            child.error = "B01 stationary recovery scan did not complete";
-        }
-        fixture_pos = {1.0, 0.0, 0.0};
-        force_tilted_end = 4.002;
-        const int before_b01_insert = completed_scans;
-        publish_floor_scan(4.00, 0.002, 14.0f, 1.5);
-        if (!spin_for([&] { return completed_scans > before_b01_insert; }))
-          child.error = "B01 fresh patch insert scan did not complete";
-        force_tilted_end = -1.0;
-        align_level_ends = {4.052};
-        const int before_b01_align = completed_scans;
-        publish_floor_scan(4.05, 0.002, 50.0f);
-        if (!spin_for([&] { return completed_scans > before_b01_align; }))
-          child.error = "B01 level alignment scan did not complete";
-        align_level_ends.clear();
-        fixture_pos = {0.0, 0.0, 0.0};
-        latest_rows.clear();
-        const int before_b01_match = completed_scans;
-        publish_floor_scan(4.10, 0.002, 14.0f);
-        if (!spin_for([&] { return completed_scans > before_b01_match && !latest_rows.empty(); }))
-          child.error = "B01 fresh patch match scan produced no H-model rows";
-        child.max_bridged_normal_x = 0.0;
-        child.min_bridged_normal_z = 1.0;
-        for (const auto & r : latest_rows) {
-          child.max_bridged_normal_x = std::max<double>(child.max_bridged_normal_x, std::abs(r.normal[0]));
-          child.min_bridged_normal_z = std::min<double>(child.min_bridged_normal_z, std::abs(r.normal[2]));
-        }
+        publish_floor_scan(2.75, 0.05, 14.0f);
+        wait_for([&] { return completed_scans > before_bridge; }, "bridged gap scan did not complete");
+        note_tilt_gone(kBridgedGap, held_before_bridge);
+        const Eigen::Quaterniond bridged_write_rot = filter_rot;
+        match_scan(2.85, 14.0f, "the scan after the bridged gap found no rows on the patch that gap's scan wrote");
+        child.max_bridged_normal_diff = normalsFromVertical(latest_rows, bridged_write_rot);
+        rest_through(2.95, 3.95);
+        note_tilt_reanchored(kBridgedGap);
 
-        // (b) B02: Non-prior rebuildLocalMap("RUNAWAY") at [4.20, 4.202] when main filter has 0.18 rad (~10.3 deg)
-        // pitch while pre-rebuild ImuTiltReference is 0 deg level. Both rebuilt map normals and exportWitness_ seed
-        // rotation (generation 0 -> 1) must reflect the same post-invalidation 0.18 rad attitude.
-        publish_imu_range(4.155, 4.30, 0.0, false);
+        // (b) The IMU is silent from 4.01 to 6.26, longer than imu_coverage.max_gap_s: the scan at [6.25, 6.30] is
+        // refused for it and the tilt reference ends again; the twelve scans at rest over [6.35, 7.50] bring it
+        // back. The body is proven at rest by now and writes nothing more to the map, so this gap is read on the
+        // tilt reference alone.
+        const bool held_before_gap = tiltReferenceFromDown().first;
+        publish_imu_range(6.26, 7.51, 0.0, false);
+        publish_floor_scan(6.25);
+        wait_for([&] { return gap_scans >= 1; }, "expected coverage gap scan");
+        note_tilt_gone(kCoverageGap, held_before_gap);
+        rest_through(6.35, 7.45);
+        note_tilt_reanchored(kCoverageGap);
+
+        // (c) A rebuild of the local map without a prior, at [7.55, 7.60], where the anchor-step hook sets the
+        // filter's attitude to a pitch of 0.18 rad on the level body: the rebuild ends the tilt reference, and the
+        // seed witness and the rebuilt map's normals carry the pitched attitude. No input put the filter there, so
+        // nothing follows but the twelve scans at rest over [7.75, 8.90], which bring the reference back onto down
+        // whatever the filter holds.
+        const bool held_before_rebuild = tiltReferenceFromDown().first;
+        publish_imu_range(7.515, 8.91, 0.0, false);
         const int seeds_before_rebuild = seed_witness_count;
-        rebuild_trip_end = 4.202;
+        rebuild_trip_end = 7.60;
         const int before_rebuild = completed_scans;
-        publish_floor_scan(4.20, 0.002, 2.0f);
-        if (!spin_for([&] { return completed_scans > before_rebuild; }))
-          child.error = "B02 rebuild scan did not complete";
+        publish_floor_scan(7.55);
+        wait_for([&] { return completed_scans > before_rebuild; }, "rebuild scan did not complete");
         rebuild_trip_end = -1.0;
-        child.has_rebuild_seed_witness = (seed_witness_count > seeds_before_rebuild && latest_seed_gen >= 1);
-        const Eigen::Vector3d witness_up = (latest_seed_rot * Eigen::Vector3d::UnitZ()).cwiseAbs();
-        align_level_ends = {4.252};
-        latest_rows.clear();
-        const int before_b02_match = completed_scans;
-        publish_floor_scan(4.25, 0.002, 2.0f);
-        if (!spin_for([&] { return completed_scans > before_b02_match && !latest_rows.empty(); }))
-          child.error = "B02 post-rebuild match scan produced no H-model rows";
-        align_level_ends.clear();
-        child.min_rebuild_normal_x = 1.0;
-        child.max_rebuild_witness_diff = 0.0;
-        for (const auto & r : latest_rows) {
-          const Eigen::Vector3d n_abs(std::abs(r.normal[0]), std::abs(r.normal[1]), std::abs(r.normal[2]));
-          child.min_rebuild_normal_x = std::min<double>(child.min_rebuild_normal_x, n_abs.x());
-          child.max_rebuild_witness_diff =
-            std::max<double>(child.max_rebuild_witness_diff, (n_abs - witness_up).norm());
-        }
-
-        // (c) #461 B1: Re-establish ImuTiltReference over [4.35..5.45], wind ImuTiltReference to +0.70 rad (> 0.5
-        // outlier gate) over [5.55..6.15], then trigger a coverage-rejected 2.25 s > 2.0 s gap at 8.45 (6.20 -> 8.45).
-        // Stationary level recovery [8.55..9.65] re-initializes ImuTiltReference to 0 deg level; insert x_base=26 at
-        // 9.70 while state_point.rot is 0.18 rad tilted, align level at 9.75, and verify level normals at 9.80.
-        publish_imu_range(4.305, 5.50, 0.0, false);
-        for (double s = 4.35; s <= 5.45 + 1e-6; s += 0.10) {
-          const int prev = completed_scans;
-          publish_floor_scan(s, 0.002);
-          if (!spin_for([&] { return completed_scans > prev; }))
-            child.error = "pre-gap tilt re-init scan did not complete";
-        }
-        publish_imu_range(5.505, 6.20, 1.0, false);
-        align_level_ends = {5.55, 5.65, 5.75, 5.85, 5.95, 6.05, 6.15};
-        for (double s = 5.55; s <= 6.15 + 1e-6; s += 0.10) {
-          const int prev = completed_scans;
-          publish_floor_scan(s, 0.002, 50.0f);
-          if (!spin_for([&] { return completed_scans > prev; }))
-            child.error = "pre-gap tilt windup scan did not complete";
-        }
-        align_level_ends.clear();
-
-        sensor_msgs::msg::Imu spike;
-        spike.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(8.45 * 1e9)));
-        spike.linear_acceleration.z = kGravity;
-        spike.angular_velocity.y = 0.5;
-        imu.publish(spike);
-        publish_imu_range(8.455, 9.85, 0.0, false);
-        publish_floor_scan(8.45, 0.002);
-        if (!spin_for([&] { return gap_scans >= 1; }))
-          child.error = "expected coverage gap scan";
-        align_level_ends = {8.55};
-        for (double s = 8.55; s <= 9.65 + 1e-6; s += 0.10) {
-          const int prev = completed_scans;
-          publish_floor_scan(s, 0.002);
-          if (!spin_for([&] { return completed_scans > prev; }))
-            child.error = "post-gap stationary recovery scan did not complete";
-        }
-        align_level_ends.clear();
-        fixture_pos = {2.0, 0.0, 0.0};
-        force_tilted_end = 9.702;
-        const int before_c_insert = completed_scans;
-        publish_floor_scan(9.70, 0.002, 26.0f, 1.5);
-        if (!spin_for([&] { return completed_scans > before_c_insert; }))
-          child.error = "post-coverage-gap insert scan did not complete";
-        force_tilted_end = -1.0;
-        align_level_ends = {9.752};
-        const int before_c_align = completed_scans;
-        publish_floor_scan(9.75, 0.002, 50.0f);
-        if (!spin_for([&] { return completed_scans > before_c_align; }))
-          child.error = "post-coverage-gap level alignment scan did not complete";
-        align_level_ends.clear();
-        fixture_pos = {0.0, 0.0, 0.0};
-        latest_rows.clear();
-        const int before_c_match = completed_scans;
-        publish_floor_scan(9.80, 0.002, 26.0f);
-        if (!spin_for([&] { return completed_scans > before_c_match && !latest_rows.empty(); }))
-          child.error = "post-coverage-gap match scan produced no H-model rows";
-        child.max_post_gap_normal_x = 0.0;
-        child.min_post_gap_normal_z = 1.0;
-        for (const auto & r : latest_rows) {
-          child.max_post_gap_normal_x = std::max<double>(child.max_post_gap_normal_x, std::abs(r.normal[0]));
-          child.min_post_gap_normal_z = std::min<double>(child.min_post_gap_normal_z, std::abs(r.normal[2]));
-        }
+        note_tilt_gone(kRebuild, held_before_rebuild);
+        child.has_rebuild_seed_witness = (seed_witness_count > seeds_before_rebuild && latest_seed_gen >= 2);
+        child.rebuild_witness_state_angle = latest_seed_rot.angularDistance(filter_rot);
+        match_scan(7.65, 2.0f, "post-rebuild match scan produced no H-model rows");
+        child.max_rebuild_pitched_diff = normalsFromVertical(latest_rows, rebuild_pitch_rot);
+        child.max_rebuild_witness_diff = normalsFromVertical(latest_rows, latest_seed_rot);
+        rest_through(7.75, 8.85);
+        note_tilt_reanchored(kRebuild);
       }
 
       if (subject)
@@ -5852,6 +5800,7 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
       subject.reset();
       fast_lio_test::afterHModelSelection = {};
       fast_lio_test::afterSeedWitness = {};
+      fast_lio_test::afterLidarUpdate = {};
       fast_lio_test::afterAnchorScanRecord = {};
       fast_lio_test::beforeAnchorStep = {};
       fast_lio_test::forceRunawayTrip = {};
@@ -5882,15 +5831,8 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
     write_exact(&n, sizeof(n));
     if (n > 0)
       write_exact(child.error.data(), n);
-    write_exact(&child.max_seed_normal_x, sizeof(child.max_seed_normal_x));
-    write_exact(&child.min_seed_normal_z, sizeof(child.min_seed_normal_z));
-    write_exact(&child.max_bridged_normal_x, sizeof(child.max_bridged_normal_x));
-    write_exact(&child.min_bridged_normal_z, sizeof(child.min_bridged_normal_z));
-    write_exact(&child.has_rebuild_seed_witness, sizeof(child.has_rebuild_seed_witness));
-    write_exact(&child.min_rebuild_normal_x, sizeof(child.min_rebuild_normal_x));
-    write_exact(&child.max_rebuild_witness_diff, sizeof(child.max_rebuild_witness_diff));
-    write_exact(&child.max_post_gap_normal_x, sizeof(child.max_post_gap_normal_x));
-    write_exact(&child.min_post_gap_normal_z, sizeof(child.min_post_gap_normal_z));
+    const TiltNodeReadings & readings = child;
+    write_exact(&readings, sizeof(readings));
     ::close(fds[1]);
     ::_exit(0);
   }
@@ -5911,18 +5853,9 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
     out.error = "short pipe read";
   else {
     out.error.resize(err_len);
-    if ((err_len > 0 && !read_exact(out.error.data(), err_len)) ||
-        !read_exact(&out.max_seed_normal_x, sizeof(out.max_seed_normal_x)) ||
-        !read_exact(&out.min_seed_normal_z, sizeof(out.min_seed_normal_z)) ||
-        !read_exact(&out.max_bridged_normal_x, sizeof(out.max_bridged_normal_x)) ||
-        !read_exact(&out.min_bridged_normal_z, sizeof(out.min_bridged_normal_z)) ||
-        !read_exact(&out.has_rebuild_seed_witness, sizeof(out.has_rebuild_seed_witness)) ||
-        !read_exact(&out.min_rebuild_normal_x, sizeof(out.min_rebuild_normal_x)) ||
-        !read_exact(&out.max_rebuild_witness_diff, sizeof(out.max_rebuild_witness_diff)) ||
-        !read_exact(&out.max_post_gap_normal_x, sizeof(out.max_post_gap_normal_x)) ||
-        !read_exact(&out.min_post_gap_normal_z, sizeof(out.min_post_gap_normal_z))) {
+    TiltNodeReadings & readings = out;
+    if ((err_len > 0 && !read_exact(out.error.data(), err_len)) || !read_exact(&readings, sizeof(readings)))
       out.error = "short pipe payload";
-    }
   }
   ::close(fds[0]);
   int status = 0;
@@ -5931,22 +5864,31 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
 }
 }  // namespace
 
+// The map takes every scan at the filter's own attitude. A pending seed and a rebuilt seed carry state_point.rot in
+// their normals and their witness where the accelerometer shows another vertical, and so does the floor the scan
+// that bridges a gap writes, where the body at rest leaves the two no room to differ. The tilt reference beside the
+// filter ends at a bridged gap, at a coverage gap and at the rebuild, and a second at rest brings it back onto down.
 TEST(AnchorLifecycleInputs, PendingRelocalizationSeedAndCoverageGapKeepTiltInsertionConsistent)
 {
+  ASSERT_TRUE(writePriorMap(priorMapPath()));
   const TiltNodeResult reloc = runTiltMapNodeChild(true);
   ASSERT_EQ(reloc.error, "");
-  EXPECT_LT(reloc.max_seed_normal_x, 0.02);
-  EXPECT_GT(reloc.min_seed_normal_z, 0.999);
+  EXPECT_LT(reloc.max_seed_believed_diff, 0.02);
+  EXPECT_LT(reloc.max_seed_normal_diff, 0.02);
 
   const TiltNodeResult gap = runTiltMapNodeChild(false);
   ASSERT_EQ(gap.error, "");
-  EXPECT_LT(gap.max_bridged_normal_x, 0.02);
-  EXPECT_GT(gap.min_bridged_normal_z, 0.999);
+  EXPECT_LT(gap.max_bridged_normal_diff, 0.02);
   EXPECT_TRUE(gap.has_rebuild_seed_witness);
-  EXPECT_GT(gap.min_rebuild_normal_x, 0.14);
+  EXPECT_LT(gap.rebuild_witness_state_angle, 1e-3);
+  EXPECT_LT(gap.max_rebuild_pitched_diff, 0.02);
   EXPECT_LT(gap.max_rebuild_witness_diff, 0.02);
-  EXPECT_LT(gap.max_post_gap_normal_x, 0.02);
-  EXPECT_GT(gap.min_post_gap_normal_z, 0.999);
+  for (const TiltEvent event : {kBridgedGap, kRebuild, kCoverageGap}) {
+    SCOPED_TRACE("tilt event " + std::to_string(event));
+    EXPECT_TRUE(gap.tilt_held_before[event]);
+    EXPECT_TRUE(gap.tilt_gone_after[event]);
+    EXPECT_LT(gap.tilt_reanchor_angle[event], 1e-3);
+  }
 }
 
 // Missing evidence, an expired/non-finite newest causal sample, or only another epoch inside the freshness window is
@@ -8804,4 +8746,538 @@ TEST(AnchorLifecycleLostRecovery, LostRecoveryDroppedScanMustEarnANewStableRun)
     EXPECT_EQ(after[1]->record.trust_post, fast_lio::RecoveryTrust::kUnanchored);
     expectEpochCommit(result, 2);
   }
+}
+
+// ---- The export companion beside the filter, from the sensors to a consumer's query ----------------------------
+
+namespace
+{
+using PinBase = fast_lio_interfaces::srv::PinFrontendBase;
+using ReleaseBase = fast_lio_interfaces::srv::ReleaseFrontendBase;
+using QueryRelative = fast_lio_interfaces::srv::QueryFrontendRelative;
+
+constexpr const char * kAgreementClockDomain = "fixture";
+constexpr std::uint64_t kAgreementConsumer = 4242;
+constexpr std::int64_t kAgreementFirstImuNs = 950000000;  // 200 Hz from here
+constexpr std::int64_t kAgreementImuPeriodNs = 5000000;
+constexpr double kAgreementFirstScan = 1.0;  // s: scan 0 starts here, one every 0.1 s, each 0.05 s long
+constexpr double kAgreementScanPeriod = 0.1;
+constexpr double kAgreementScanLength = 0.05;
+constexpr int kAgreementSeedScans = 3;
+constexpr int kAgreementScans = 61;  // the last one ends at 7.05 s
+// The body rests, runs up to 1.5 m/s in a second, cruises, brakes to a stop in a second and rests again. The run
+// starts between two scans, so that the first scan under way ends with the wheels above the static gate.
+constexpr double kAgreementAccel = 1.5;        // m/s^2
+constexpr double kAgreementDriveStart = 2.66;  // s
+constexpr double kAgreementBrakeStart = 4.60;  // s
+constexpr double kAgreementRamp = 1.0;         // s
+// Up to the first update attached to two keyframes the two covariances part by the rounding of their steps: below
+// 1e-13 where this was measured (x86_64, -O1), with room here for a build that contracts or orders them otherwise.
+constexpr double kAgreementCovarianceTolerance = 1e-12;
+// Rows of one voxel attached to two keyframes share their plane's error, and the update weighs the two keyframes
+// against each other by far more than it weighs them together: products of that gain's square with the
+// keyframes' covariance cancel to the posterior. The filter and the companion sum them in different orders and
+// part by the rounding of those products, anew on every such scan.
+constexpr double kAgreementSharedVoxelTolerance = 1e-9;
+
+double agreementAccelAt(double t)
+{
+  if (t >= kAgreementDriveStart && t < kAgreementDriveStart + kAgreementRamp)
+    return kAgreementAccel;
+  if (t >= kAgreementBrakeStart && t < kAgreementBrakeStart + kAgreementRamp)
+    return -kAgreementAccel;
+  return 0.0;
+}
+
+double agreementSpeedAt(double t)
+{
+  if (t < kAgreementDriveStart)
+    return 0.0;
+  if (t < kAgreementDriveStart + kAgreementRamp)
+    return kAgreementAccel * (t - kAgreementDriveStart);
+  if (t < kAgreementBrakeStart)
+    return kAgreementAccel * kAgreementRamp;
+  return std::max(0.0, kAgreementAccel * (kAgreementBrakeStart + kAgreementRamp - t));
+}
+
+/// What one run of the export fixture saw; plain data, read back through a pipe.
+struct ExportAgreementResult
+{
+  char error[200] = {};
+  int followed = 0;               ///< published scans at which the companion held the filter's history
+  int unfollowed = 0;             ///< published scans after the first of those at which it did not
+  int inexact = 0;                ///< followed scans, the first aside, whose record of the filter's steps had a hole
+  int restarts = 0;               ///< export epochs after the one the companion started in
+  double worst_gap = 0.0;         ///< largest covariance gap over the followed scans before the first shared one
+  double worst_gap_scan = 0.0;    ///< end of the scan it was seen at (s)
+  double worst_shared_gap = 0.0;  ///< the same from the first update attached to two keyframes on
+  double worst_shared_gap_scan = 0.0;  ///< end of the scan it was seen at (s)
+  double worst_keyframe_gain = 0.0;    ///< largest entry of an update's gain on its keyframes
+  int single_keyframe_under_way = 0;   ///< followed scans under way, with a step after the update, before that
+  int moving_two_keyframes = 0;        ///< scans under way whose pose update was attached to two keyframes or more
+  int considered = 0;                  ///< scans whose update left roll and pitch to the gyro
+  int levelled = 0;                    ///< stationary gravity alignments
+  int wheel_updates = 0;
+  int zero_velocity = 0;  ///< zero-velocity writes on a healthy scan at rest
+  int post_steps = 0;     ///< followed scans on which something moved the covariance after the lidar update
+  int asked = 0;          ///< relatives between two pinned bases the consumer asked for while the scans ran
+  int answered = 0;       ///< of those, the ones it was given
+  int known = 0;          ///< of those, the ones with a known stochastic relationship
+  int unanswered = 0;     ///< requests of the consumer no answer came to
+};
+
+void failAgreement(ExportAgreementResult & out, const std::string & what)
+{
+  if (out.error[0] == '\0')
+    std::snprintf(out.error, sizeof out.error, "%s", what.c_str());
+}
+
+// The callback group the front end answers its export's requests on.
+rclcpp::CallbackGroup::SharedPtr exportGroupOf(rclcpp::node_interfaces::NodeBaseInterface & node)
+{
+  rclcpp::CallbackGroup::SharedPtr found;
+  node.for_each_callback_group([&found](rclcpp::CallbackGroup::SharedPtr group) {
+    const auto pin = group->find_service_ptrs_if([](const rclcpp::ServiceBase::SharedPtr & service) {
+      return std::string(service->get_service_name()) == fast_lio_interfaces::kFeExportPinService;
+    });
+    if (pin)
+      found = group;
+  });
+  return found;
+}
+
+/// The front end with its export producer on, shown a floor from a body that rests, drives and rests, while a
+/// consumer on a thread of its own pins bases and asks for the relatives between them. Needs ROS initialised.
+class ExportAgreementRun
+{
+public:
+  ExportAgreementRun()
+  {
+    installHooks();
+    loader_ = std::make_unique<class_loader::ClassLoader>(FASTLIO_TEST_COMPONENT_PATH);
+    factory_ = loader_->createInstance<rclcpp_components::NodeFactory>(kLaserMappingFactory);
+    rclcpp::NodeOptions options;
+    options.use_intra_process_comms(false);
+    options.parameter_overrides(parameters());
+    subject_.emplace(factory_->create_node_instance(options));
+    rclcpp::NodeOptions plain;
+    plain.use_intra_process_comms(false);
+    observer_ = std::make_shared<rclcpp::Node>("export_agreement_observer", plain);
+    consumer_ = std::make_shared<rclcpp::Node>("export_agreement_consumer", plain);
+    imu_.emplace(*observer_, kImuTopic, kImuPublisherDepth);
+    wheel_.emplace(*observer_, kWheelTopic, kWheelPublisherDepth);
+    lidar_ = observer_->create_publisher<sensor_msgs::msg::PointCloud2>(kLidarTopic,
+                                                                        rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
+    pin_ = consumer_->create_client<PinBase>(fast_lio_interfaces::kFeExportPinService);
+    release_ = consumer_->create_client<ReleaseBase>(fast_lio_interfaces::kFeExportReleaseService);
+    query_ = consumer_->create_client<QueryRelative>(fast_lio_interfaces::kFeExportQueryService);
+    // The export's requests are answered on the consumer's thread, beside the scan thread, as a container with
+    // more than one thread answers them.
+    export_group_ = exportGroupOf(*subject_->get_node_base_interface());
+    if (!export_group_)
+      throw std::runtime_error("the front end offers no export");
+    consumer_executor_.add_callback_group(export_group_, subject_->get_node_base_interface());
+    consumer_executor_.add_node(consumer_);
+    executor_.add_node(subject_->get_node_base_interface());
+    executor_.add_node(observer_);
+  }
+  ExportAgreementRun(const ExportAgreementRun &) = delete;
+  ExportAgreementRun & operator=(const ExportAgreementRun &) = delete;
+
+  ~ExportAgreementRun()
+  {
+    stopConsumer();
+    consumer_executor_.remove_node(consumer_);
+    consumer_executor_.remove_callback_group(export_group_);
+    executor_.remove_node(subject_->get_node_base_interface());
+    executor_.remove_node(observer_);
+    export_group_.reset();
+    subject_.reset();
+    fast_lio_test::afterSeedWitness = {};
+    fast_lio_test::afterAnchorScanRecord = {};
+    fast_lio_test::afterHModelExit = {};
+    fast_lio_test::afterKalmanChannel = {};
+    fast_lio_test::afterExportCompanionScan = {};
+    fast_lio_test::correspondenceDumpDir.clear();
+  }
+
+  void drive(ExportAgreementResult & out)
+  {
+    if (!spinUntil([this] {
+          return imu_->get_subscription_count() == 1 && lidar_->get_subscription_count() == 1 &&
+                 wheel_->get_subscription_count() == 1;
+        }))
+      return failAgreement(out, "subscriptions never matched");
+    const auto patience = std::chrono::seconds(5);
+    if (!pin_->wait_for_service(patience) || !release_->wait_for_service(patience) ||
+        !query_->wait_for_service(patience))
+      return failAgreement(out, "the export's services never appeared");
+    consumer_thread_ = std::thread([this] { consume(); });
+    for (int scan = 0; scan < kAgreementScans && out.error[0] == '\0'; ++scan) {
+      if (!feed(scan))
+        failAgreement(out, "scan " + std::to_string(scan) + " was not carried out");
+    }
+    stopConsumer();
+    summarise(out);
+  }
+
+private:
+  static std::vector<rclcpp::Parameter> parameters()
+  {
+    Scenario cfg = baseParams("export_agreement_node", false);
+    for (const auto & parameter : {rclcpp::Parameter("publish.frontend_clock_domain", kAgreementClockDomain),
+                                   rclcpp::Parameter("gravity_align_en", true),
+                                   rclcpp::Parameter("gravity_align_window_s", 1.0),
+                                   rclcpp::Parameter("lidar_consider_rp_en", true),
+                                   rclcpp::Parameter("wheel_odom_en", true),
+                                   rclcpp::Parameter("diagnostics.kalman_channel_enable", true)})
+      setParam(cfg, parameter);
+    std::vector<rclcpp::Parameter> overrides;
+    for (const auto & entry : cfg.params)
+      overrides.push_back(entry.second);
+    return overrides;
+  }
+
+  // Everything below runs on the scan thread, which is the thread that spins executor_.
+  void installHooks()
+  {
+    fast_lio_test::correspondenceDumpDir = FASTLIO_ANCHOR_NODE_SCRATCH;
+    fast_lio_test::afterSeedWitness = [this](std::uint64_t, std::uint32_t, const Eigen::Quaterniond &) {
+      ++seeds_;
+    };
+    fast_lio_test::afterAnchorScanRecord = [this](const fast_lio::AnchorScanRecord & record) {
+      published_ += record.published ? 1 : 0;
+      zero_velocity_ += record.action == fast_lio::AnchorTraceAction::kZeroVelocity ? 1 : 0;
+    };
+    fast_lio_test::afterHModelExit = [this](const fast_lio_test::HModelExit & exit) {
+      if (exit.valid && exit.rp_consider)
+        considered_.insert(exit.scan_end);
+    };
+    fast_lio_test::afterKalmanChannel = [this](const char * channel, double) {
+      levelled_ += std::strcmp(channel, "gravity") == 0 ? 1 : 0;
+      wheel_updates_ += std::strcmp(channel, "wheel") == 0 ? 1 : 0;
+    };
+    fast_lio_test::afterExportCompanionScan = [this](const fast_lio_test::ExportCompanionScan & seen) {
+      scans_.push_back(seen);
+    };
+  }
+
+  template<typename Predicate>
+  bool spinUntil(Predicate && done, double seconds = 5.0)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (rclcpp::ok() && !done() && std::chrono::steady_clock::now() < deadline) {
+      executor_.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return done();
+  }
+
+  // Every IMU sample up to `until` that has not gone out yet: level, with the run's forward acceleration.
+  void publishImuThrough(double until)
+  {
+    for (; static_cast<double>(next_imu_ns_) * 1e-9 <= until + 1e-9; next_imu_ns_ += kAgreementImuPeriodNs) {
+      sensor_msgs::msg::Imu sample;
+      sample.header.stamp = rclcpp::Time(next_imu_ns_);
+      sample.linear_acceleration.x = agreementAccelAt(static_cast<double>(next_imu_ns_) * 1e-9);
+      sample.linear_acceleration.z = kGravity;
+      imu_->publish(sample);
+    }
+  }
+
+  // The run's wheel speed as the pair of samples the wheel update fits, the later one 10 ms before the scan ends.
+  void publishWheelBefore(double scan_end)
+  {
+    for (const double age : {0.03, 0.01}) {
+      geometry_msgs::msg::TwistStamped sample;
+      sample.header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround((scan_end - age) * 1e9)));
+      sample.twist.linear.x = agreementSpeedAt(scan_end - age);
+      wheel_->publish(sample);
+    }
+  }
+
+  // The floor a metre below the body, the same patch of it in the body frame on every scan.
+  void publishFloor(double start)
+  {
+    pcl::PointCloud<ouster_ros::Point> cloud;
+    cloud.resize(kScanPoints);
+    const auto length_ns = static_cast<std::uint64_t>(std::llround(kAgreementScanLength * 1e9));
+    for (std::size_t i = 0; i < kScanPoints; ++i) {
+      auto & point = cloud[i];
+      point = ouster_ros::Point{};
+      point.x = 2.0f + static_cast<float>(i % 50) * 0.12f;
+      point.y = -2.0f + static_cast<float>(i / 50) * 0.10f;
+      point.z = -1.0f;
+      point.intensity = 1.0f;
+      point.t = static_cast<std::uint32_t>(i * length_ns / (kScanPoints - 1));
+    }
+    auto message = std::make_unique<sensor_msgs::msg::PointCloud2>();
+    pcl::toROSMsg(cloud, *message);
+    message->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(start * 1e9)));
+    message->header.frame_id = "lidar";
+    lidar_->publish(std::move(message));
+  }
+
+  // One scan: its wheel samples and its points first and its IMU last, so that the front end takes the scan up
+  // with everything of it in hand. The first scans initialise the IMU and seed the map; every later one is
+  // published.
+  bool feed(int scan)
+  {
+    const double start = kAgreementFirstScan + scan * kAgreementScanPeriod;
+    const double end = start + kAgreementScanLength;
+    const int published_before = published_;
+    publishWheelBefore(end);
+    publishFloor(start);
+    spinUntil([] { return fast_lio_test::inspectImuInput().lidarQueued > 0; }, 1.0);
+    publishImuThrough(end + 0.01);
+    if (scan >= kAgreementSeedScans)
+      return spinUntil([&] { return published_ > published_before; });
+    spinUntil([] { return fast_lio_test::inspectImuInput().lidarQueued == 0; }, 1.0);
+    return scan + 1 < kAgreementSeedScans || spinUntil([this] { return seeds_ > 0; });
+  }
+
+  // One request and its answer on the consumer's thread; null when none came.
+  template<typename Service>
+  typename Service::Response::SharedPtr call(rclcpp::Client<Service> & client,
+                                             const typename Service::Request::SharedPtr & request)
+  {
+    auto pending = client.async_send_request(request);
+    if (consumer_executor_.spin_until_future_complete(pending, std::chrono::seconds(5)) !=
+        rclcpp::FutureReturnCode::SUCCESS) {
+      client.remove_pending_request(pending);
+      ++unanswered_;
+      return nullptr;
+    }
+    return pending.get();
+  }
+
+  void askBetween(std::uint64_t older, std::uint64_t newer)
+  {
+    auto request = std::make_shared<QueryRelative::Request>();
+    request->query_kind = QueryRelative::Request::QUERY_BETWEEN_PINS;
+    request->base_handle_a = older;
+    request->base_handle_b = newer;
+    request->clock_domain = kAgreementClockDomain;
+    const auto answer = call(*query_, request);
+    if (answer == nullptr)
+      return;
+    ++asked_;
+    if (answer->availability != QueryRelative::Response::AVAIL_AVAILABLE)
+      return;
+    ++answered_;
+    known_ += answer->stochastic_relationship ==
+                  static_cast<std::uint8_t>(lio_slam_core::fe_export_v2::SourceRelationship::kKnown)
+                ? 1
+                : 0;
+  }
+
+  void giveBack(std::uint64_t handle)
+  {
+    auto request = std::make_shared<ReleaseBase::Request>();
+    request->consumer_id = kAgreementConsumer;
+    request->base_handle_id = handle;
+    call(*release_, request);
+  }
+
+  // The consumer: a base at the latest committed scan, the relative to it from the base held before, and that one
+  // given back, again and again while the scans run. Before the companion has started every pin is refused.
+  void consume()
+  {
+    std::uint64_t held = 0;
+    std::int64_t held_stamp_ns = 0;
+    while (!stop_.load()) {
+      auto request = std::make_shared<PinBase::Request>();
+      request->consumer_id = kAgreementConsumer;
+      request->consumer_role = PinBase::Request::ROLE_BACKEND_KEYFRAME;
+      request->pin_mode = PinBase::Request::MODE_LATEST_COMMITTED;
+      request->clock_domain = kAgreementClockDomain;
+      const auto pinned = call(*pin_, request);
+      if (pinned != nullptr && pinned->ok) {
+        if (held != 0 && pinned->pinned_stamp_ns != held_stamp_ns)
+          askBetween(held, pinned->base_handle_id);
+        if (held != 0)
+          giveBack(held);
+        held = pinned->base_handle_id;
+        held_stamp_ns = pinned->pinned_stamp_ns;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+
+  void stopConsumer()
+  {
+    stop_.store(true);
+    if (consumer_thread_.joinable())
+      consumer_thread_.join();
+  }
+
+  // The scans the companion followed, from the first of them on, and what the run's hooks counted.
+  void summarise(ExportAgreementResult & out) const
+  {
+    std::uint64_t epoch = 0;
+    bool shared = false;
+    for (const auto & seen : scans_) {
+      if (!seen.following) {
+        out.unfollowed += out.followed > 0 ? 1 : 0;
+        continue;
+      }
+      if (out.followed++ == 0) {
+        epoch = seen.export_epoch;
+      } else {
+        out.inexact += seen.exact ? 0 : 1;
+      }
+      out.restarts += seen.export_epoch != epoch ? 1 : 0;
+      epoch = seen.export_epoch;
+      out.post_steps += seen.post_step ? 1 : 0;
+      const bool under_way = agreementSpeedAt(seen.scan_end) > 0.0;
+      out.moving_two_keyframes += under_way && seen.hit_keyframes >= 2 ? 1 : 0;
+      shared = shared || seen.hit_keyframes >= 2;
+      out.single_keyframe_under_way += !shared && under_way && seen.post_step ? 1 : 0;
+      double & worst = shared ? out.worst_shared_gap : out.worst_gap;
+      if (seen.covariance_gap >= worst) {
+        worst = seen.covariance_gap;
+        (shared ? out.worst_shared_gap_scan : out.worst_gap_scan) = seen.scan_end;
+      }
+      out.worst_keyframe_gain = std::max(out.worst_keyframe_gain, seen.keyframe_gain);
+    }
+    out.considered = static_cast<int>(considered_.size());
+    out.levelled = levelled_;
+    out.wheel_updates = wheel_updates_;
+    out.zero_velocity = zero_velocity_;
+    out.asked = asked_;
+    out.answered = answered_;
+    out.known = known_;
+    out.unanswered = unanswered_;
+    for (const auto & seen : scans_) {
+      std::fprintf(stderr,
+                   "[export-agreement] end %.2f following %d epoch %llu exact %d keyframes %d gain %.3e post %d "
+                   "gap %.3e\n",
+                   seen.scan_end,
+                   seen.following,
+                   static_cast<unsigned long long>(seen.export_epoch),
+                   seen.exact,
+                   seen.hit_keyframes,
+                   seen.keyframe_gain,
+                   seen.post_step,
+                   seen.covariance_gap);
+    }
+  }
+
+  std::unique_ptr<class_loader::ClassLoader> loader_;
+  std::shared_ptr<rclcpp_components::NodeFactory> factory_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  rclcpp::executors::SingleThreadedExecutor consumer_executor_;
+  std::optional<rclcpp_components::NodeInstanceWrapper> subject_;
+  rclcpp::Node::SharedPtr observer_;
+  rclcpp::Node::SharedPtr consumer_;
+  rclcpp::CallbackGroup::SharedPtr export_group_;
+  std::optional<fast_lio_test::FixtureStream<fast_lio_interfaces::msg::ImuSample>> imu_;
+  std::optional<fast_lio_test::FixtureStream<fast_lio_interfaces::msg::TwistSample>> wheel_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_;
+  rclcpp::Client<PinBase>::SharedPtr pin_;
+  rclcpp::Client<ReleaseBase>::SharedPtr release_;
+  rclcpp::Client<QueryRelative>::SharedPtr query_;
+  std::int64_t next_imu_ns_ = kAgreementFirstImuNs;
+  // The scan thread's.
+  int seeds_ = 0;
+  int published_ = 0;
+  int zero_velocity_ = 0;
+  int levelled_ = 0;
+  int wheel_updates_ = 0;
+  std::set<double> considered_;
+  std::vector<fast_lio_test::ExportCompanionScan> scans_;
+  // The consumer thread's, read once it has ended.
+  std::atomic<bool> stop_{false};
+  int asked_ = 0;
+  int answered_ = 0;
+  int known_ = 0;
+  int unanswered_ = 0;
+  std::thread consumer_thread_;
+};
+
+// The run in a child process, as the front end is one node per process.
+ExportAgreementResult runExportAgreementChild()
+{
+  ExportAgreementResult out;
+  int fds[2];
+  if (::pipe(fds) != 0) {
+    failAgreement(out, "pipe failed");
+    return out;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    failAgreement(out, "fork failed");
+    return out;
+  }
+  if (pid == 0) {
+    ::close(fds[0]);
+    ::alarm(kChildAlarmSeconds);
+    ExportAgreementResult child;
+    try {
+      setenv("FLIO_ASYNC_MAP", "0", 1);
+      unsetenv("FLIO_OFFLINE_STEP");
+      rclcpp::init(0, nullptr);
+      {
+        ExportAgreementRun run;
+        run.drive(child);
+      }
+      rclcpp::shutdown();
+    } catch (const std::exception & e) {
+      failAgreement(child, std::string("exception: ") + e.what());
+    }
+    (void)::write(fds[1], &child, sizeof child);
+    ::close(fds[1]);
+    ::_exit(0);
+  }
+  ::close(fds[1]);
+  ExportAgreementResult received;
+  std::size_t got = 0;
+  while (got < sizeof received) {
+    const ssize_t count = ::read(fds[0], reinterpret_cast<char *>(&received) + got, sizeof received - got);
+    if (count <= 0)
+      break;
+    got += static_cast<std::size_t>(count);
+  }
+  ::close(fds[0]);
+  int status = 0;
+  (void)::waitpid(pid, &status, 0);
+  if (got != sizeof received) {
+    failAgreement(out, "the child ended without a result, status " + std::to_string(status));
+    return out;
+  }
+  return received;
+}
+}  // namespace
+
+// The export companion takes every step the main filter takes. Over a body that rests, drives across keyframes and
+// rests again, with the wheel update, the zero-velocity write, the roll/pitch consider and the stationary gravity
+// alignment each taking their turn, its live covariance is the filter's own from the seed to the last scan: to
+// the rounding of the steps while an update is attached to one keyframe, the wheel update among them, and to the
+// rounding of the shared-voxel products from there on. Every relative a consumer is given meanwhile, on a thread
+// beside the scan thread, names a known stochastic relationship.
+TEST(AnchorLifecycleExport, TheCompanionCovarianceIsTheFiltersThroughEveryStepOfADrive)
+{
+  const ExportAgreementResult run = runExportAgreementChild();
+  ASSERT_STREQ(run.error, "");
+  EXPECT_GE(run.followed, kAgreementScans - kAgreementSeedScans);
+  EXPECT_EQ(run.unfollowed, 0);
+  EXPECT_EQ(run.inexact, 0);
+  EXPECT_EQ(run.restarts, 0);
+  EXPECT_LT(run.worst_gap, kAgreementCovarianceTolerance) << "at the scan ending " << run.worst_gap_scan;
+  EXPECT_GT(run.single_keyframe_under_way, 0) << "no wheel update before two keyframes were hit";
+  EXPECT_LT(run.worst_shared_gap, kAgreementSharedVoxelTolerance)
+    << "at the scan ending " << run.worst_shared_gap_scan << ", largest keyframe gain " << run.worst_keyframe_gain;
+  EXPECT_GT(run.moving_two_keyframes, 0);
+  EXPECT_GT(run.considered, 0);
+  EXPECT_GE(run.levelled, 2) << "one stationary gravity alignment per rest";
+  EXPECT_GT(run.wheel_updates, 0);
+  EXPECT_GT(run.zero_velocity, 0);
+  EXPECT_GT(run.post_steps, 0);
+  EXPECT_EQ(run.unanswered, 0);
+  EXPECT_GT(run.answered, 0) << "of " << run.asked;
+  EXPECT_EQ(run.known, run.answered);
 }

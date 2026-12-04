@@ -375,5 +375,32 @@ struct ImuInputSnapshot
   int scanCount;
 };
 ImuInputSnapshot inspectImuInput();
+/// The independent tilt reference as the last scan left it: whether it holds a vertical, and the body-frame
+/// direction of down at the end of that scan (unit). The scan thread owns it: read it between scans on the
+/// thread that runs them.
+struct TiltReferenceDown
+{
+  bool initialised;
+  double down[3];
+};
+TiltReferenceDown inspectTiltReferenceDown();
+
+// A Kalman channel changed the filter on the scan that ends at the time given: "propagation", "lidar", "gravity",
+// "planar" or "wheel". Called only with diagnostics.kalman_channel_enable.
+extern std::function<void(const char *, double)> afterKalmanChannel;
+
+// The export companion beside the filter, once a published scan has been fed to it and carried out.
+struct ExportCompanionScan
+{
+  double scan_end = 0.0;
+  bool following = false;          ///< the companion holds the filter's history up to here; false: nothing below is set
+  std::uint64_t export_epoch = 0;  ///< the companion's: it moves whenever the companion starts again
+  bool exact = false;              ///< the filter's record held every step of its covariance over the scan
+  int hit_keyframes = -1;          ///< keyframes the scan's clustered pose update was attached to; -1: none closed
+  bool post_step = false;          ///< something moved the covariance after that update
+  double covariance_gap = 0.0;     ///< largest |companion's live covariance - the filter's|, entry by entry
+  double keyframe_gain = 0.0;      ///< largest |entry| of that update's gain on the keyframes it was attached to
+};
+extern std::function<void(const ExportCompanionScan &)> afterExportCompanionScan;
 int reconfirmLastImuBatch();
 }  // namespace fast_lio_test

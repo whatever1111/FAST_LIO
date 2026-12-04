@@ -986,6 +986,8 @@ Scenario baseScenario(const std::string & name)
   }
   for (const auto & p : fast_lio_test::streamContractForTest())
     setParam(s, p);
+  for (const auto & p : fast_lio_test::fixtureLidarNoiseForTest())
+    setParam(s, p);
   return s;
 }
 

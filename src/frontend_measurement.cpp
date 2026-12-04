@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -20,12 +21,14 @@
 #include <omp.h>
 #include <robin_hood/robin_hood.h>
 #include <so3_math.h>
+#include <string>
 #include <vector>
 
 #include "cached_plane.hpp"
 #include "correspondence_compaction.hpp"
 #include "correspondence_gate.hpp"
 #include "degeneracy_policy.hpp"
+#include "export_imu_substep.hpp"
 #include "map_point_identity.hpp"
 #include "rp_consider.hpp"
 #include "spatial_keyframe_witness.hpp"
@@ -39,6 +42,14 @@ extern std::uint64_t lifecycle_scan_seq;
 
 namespace fast_lio_test
 {
+// Map point identity is always on. Its trace is not: only a run that asks with FLIO_MAP_POINT_IDENTITY=1 records
+// each call's identities.
+static bool identityTraceRequested()
+{
+  const char * value = std::getenv("FLIO_MAP_POINT_IDENTITY");
+  return value != nullptr && std::string(value) == "1";
+}
+
 // The H-model call in progress, right after compaction.
 static void reportHModelSelection(const fast_lio::MeasurementScratch & scratch,
                                   const fast_lio::MeasurementTelemetry & telemetry,
@@ -314,13 +325,11 @@ void compactRows(fast_lio::MeasurementScratch & scratch,
     scratch.laserCloudOri,
     scratch.corr_normvect,
     [&](std::size_t i) {
-      if (scratch.identity_status == fast_lio::MapIdentityStatus::kOk) {
-        if (firstSelected) {
-          scratch.selected_raw_indices.clear();
-          firstSelected = false;
-        }
-        scratch.selected_raw_indices.push_back(static_cast<std::uint32_t>(i));
+      if (firstSelected) {
+        scratch.selected_raw_indices.clear();
+        firstSelected = false;
       }
+      scratch.selected_raw_indices.push_back(static_cast<std::uint32_t>(i));
       scratch.total_residual += scratch.res_last[i];
       if (inputs.degeneracy_debug) {
         const PointType & pb = inputs.body.points[i];
@@ -687,7 +696,165 @@ void mergeWitnessPartitions(std::vector<WitnessPartition> & parts, FrameAnchorBl
                : singular       ? WitnessCollectStatus::kDegeneratePlaneEigenGap
                                 : WitnessCollectStatus::kOk;
 }
+
+// The plane a voxel's rows share, the fit of its first row: its uncertainty from that fit's own scatter and the
+// lidar's stated noise.
+lio_slam_core::ClusterPlaneUncertainty clusterPlane(const PlaneFitEigen & fit,
+                                                    const lio_slam_core::PhysicalPointNoiseParams & noise)
+{
+  Eigen::Matrix3d axes;
+  axes << fit.e1.cross(fit.e2), fit.e1, fit.e2;
+  return lio_slam_core::computeClusterPlaneUncertaintyFromScatter(
+    fit.center, static_cast<std::size_t>(fit.count), {fit.lambda0, fit.lambda1, fit.lambda2}, axes, noise);
+}
+
+// The keyframe a row is attached to, as the borrowed companion numbers its keyframes: the one that wrote the
+// nearest of the map points its plane is fitted to that a keyframe holds; kNoAnchorSlot when every one of them
+// is of the prior map. Every point of the fit moves the plane, so one that is neither of the prior map nor held
+// by a keyframe sets unanchored, whichever keyframe the row is attached to. Neighbours of one write share a
+// verdict and are looked up once.
+std::uint16_t rowKeyframe(const MeasurementScratch & scratch,
+                          std::uint32_t point,
+                          const fe::FixedMapSkfCompanion * companion,
+                          bool & unanchored)
+{
+  if (scratch.identity_status != MapIdentityStatus::kOk) {
+    unanchored = true;
+    return lio_slam_core::kNoAnchorSlot;
+  }
+  std::uint16_t slot = lio_slam_core::kNoAnchorSlot;
+  const MapPointIdentity * looked_up = nullptr;
+  const auto & support = scratch.Nearest_Identities[point];
+  for (std::size_t j = 0; j < NUM_MATCH_POINTS; ++j) {
+    const MapPointIdentity & id = support[j];
+    if (id.origin == MapPointOrigin::kPrior)
+      continue;
+    if (looked_up != nullptr && looked_up->frame_seq == id.frame_seq && looked_up->generation == id.generation &&
+        looked_up->origin == id.origin)
+      continue;
+    looked_up = &id;
+    const auto key = writePoseOf(id);
+    const auto * batch = companion != nullptr && key
+                           ? companion->keyframeManager().lookupWriteBatchShortCov(
+                               {key->frame_seq, key->generation, static_cast<std::uint8_t>(key->origin)})
+                           : nullptr;
+    if (batch == nullptr || !companion->storage().isSlotActive(batch->anchorSlot))
+      unanchored = true;
+    else if (slot == lio_slam_core::kNoAnchorSlot)
+      slot = batch->anchorSlot;
+  }
+  return slot;
+}
+
+// The filter's rows as the clustered solver takes them. A row's variance is its ray's: the stated range and
+// angle noise at the row's range and incidence, the extrinsic's translation sigma and the roughness of its
+// cluster's plane. The ray starts at the lidar; the incidence is against the row's own plane.
+template<int Dim>
+void fillClusterRows(const MeasurementScratch & scratch,
+                     const lio_slam_core::PhysicalPointNoiseParams & noise,
+                     const fe::FixedMapSkfCompanion * companion,
+                     const state_ikfom & s,
+                     const esekfom::dyn_share_datastruct<double> & data,
+                     MeasurementClusters & clusters,
+                     std::vector<lio_slam_core::ClusterLidarRow<Dim>> & rows)
+{
+  const M3D rot = s.rot.toRotationMatrix();
+  const M3D lidar_rot = s.offset_R_L_I.toRotationMatrix();
+  clusters.cluster_of.clear();
+  clusters.planes.clear();
+  clusters.unanchored_rows = false;
+  for (std::size_t r = 0; r < rows.size(); ++r) {
+    const std::uint32_t point = scratch.selected_raw_indices[r];
+    const PlaneFitEigen & fit = *scratch.plane_cache[point].eigen();
+    const PointType & lidar_point = scratch.laserCloudOri.points[r];
+    const V3D ray = lidar_rot * V3D(lidar_point.x, lidar_point.y, lidar_point.z);
+    const double range = ray.norm();
+    auto & row = rows[r];
+    row.h = data.h_x.template block<1, Dim>(static_cast<Eigen::Index>(r), 0).transpose();
+    row.residual = data.h(static_cast<Eigen::Index>(r));
+    row.point = rot * (ray + s.offset_T_L_I) + s.pos;
+    const auto [cluster, first] =
+      clusters.cluster_of.try_emplace(lio_slam_core::voxelClusterKeyFromPoint(fit.center), clusters.planes.size());
+    if (first)
+      clusters.planes.push_back(clusterPlane(fit, noise));
+    row.cluster = cluster->second;
+    // A fit is oriented by its own intercept, so two fits of one surface can face opposite ways. The cluster's
+    // plane error enters every row of the cluster along the cluster's normal: a row facing the other way is
+    // turned to it, residual and Jacobian together.
+    if (row.h.template head<3>().dot(clusters.planes[row.cluster].normal) < 0.0) {
+      row.h = -row.h;
+      row.residual = -row.residual;
+    }
+    const V3D normal = row.h.template head<3>();
+    const double sin_incidence = range > 0.0 ? (rot * ray).cross(normal).norm() / range : 0.0;
+    row.diagonalVariance =
+      lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, clusters.planes[row.cluster], noise);
+    row.slot = rowKeyframe(scratch, point, companion, clusters.unanchored_rows);
+  }
+}
+
+// The hit keyframes' blocks as the filter's update takes them. A keyframe's slot holds the pose error of its
+// write in the odometry frame; gamma carries it rigidly to the scan's pose in the filter's own coordinates, the
+// rotation error in the body frame. The companion's live rows are the filter's without the lidar extrinsic.
+void readHitKeyframes(const fe::FixedMapSkfCompanion & companion,
+                      const fe::LiveStateMatrix & scan_transition,
+                      const state_ikfom & s,
+                      const std::vector<std::uint16_t> & slots,
+                      lio_slam_core::HitKeyframePrior & prior)
+{
+  const auto & storage = companion.storage();
+  const auto hits = static_cast<Eigen::Index>(slots.size());
+  const M3D to_body = s.rot.toRotationMatrix().transpose();
+  prior.gamma.resize(slots.size());
+  prior.liveAnchor.setZero(state_ikfom::DOF, fe::kPoseTangentDim * hits);
+  prior.anchor.resize(fe::kPoseTangentDim * hits, fe::kPoseTangentDim * hits);
+  Eigen::Matrix<double, fe::kLiveUpdateDim, fe::kPoseTangentDim> live;
+  for (Eigen::Index r = 0; r < hits; ++r) {
+    const std::uint16_t slot = slots[static_cast<std::size_t>(r)];
+    const V3D arm = s.pos - companion.keyframeManager().anchorRecord(slot)->positionOdom;
+    fe::Matrix6d & gamma = prior.gamma[static_cast<std::size_t>(r)];
+    gamma.setIdentity();
+    gamma.block<3, 3>(0, 3) << 0.0, arm.z(), -arm.y(), -arm.z(), 0.0, arm.x(), arm.y(), -arm.x(), 0.0;
+    gamma.block<3, 3>(3, 3) = to_body;
+    live.noalias() = scan_transition * storage.pLb().block<fe::kLiveUpdateDim, fe::kPoseTangentDim>(
+                                         0, fe::SkfPackedUpperStorage::poseOffset(slot));
+    for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
+      prior.liveAnchor.block<1, fe::kPoseTangentDim>(kExportLiveFromFilter[row], fe::kPoseTangentDim * r) =
+        live.row(static_cast<Eigen::Index>(row));
+    for (Eigen::Index c = 0; c < hits; ++c)
+      prior.anchor.block<fe::kPoseTangentDim, fe::kPoseTangentDim>(fe::kPoseTangentDim * r, fe::kPoseTangentDim * c) =
+        storage.getBbBlock(slot, slots[static_cast<std::size_t>(c)]);
+  }
+}
 }  // namespace
+
+// One of the two solvers reduces the rows, as the configuration estimates the lidar extrinsic or not. Only the
+// pose equations name keyframes: the companion holds no extrinsic for them to correlate with.
+void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
+                                           esekfom::dyn_share_datastruct<double> & data,
+                                           int rows)
+{
+  const auto count = static_cast<std::size_t>(rows);
+  clusters_.linearization_rot = Eigen::Quaterniond(state.rot.coeffs());
+  if (params_.extrinsic_est_en) {
+    clusters_.extrinsic_rows.resize(count);
+    fillClusterRows(scratch_, params_.lidar_noise, nullptr, state, data, clusters_, clusters_.extrinsic_rows);
+    data.extrinsic_equations = &std::get<MeasurementClusters::ExtrinsicSolver>(clusters_.solver)
+                                  .solve(clusters_.extrinsic_rows, clusters_.planes);
+    return;
+  }
+  clusters_.pose_rows.resize(count);
+  fillClusterRows(scratch_, params_.lidar_noise, clusters_.companion, state, data, clusters_, clusters_.pose_rows);
+  clusters_.pose_equations =
+    &std::get<MeasurementClusters::PoseSolver>(clusters_.solver).solve(clusters_.pose_rows, clusters_.planes);
+  data.pose_equations = clusters_.pose_equations;
+  data.keyframes = nullptr;
+  if (clusters_.pose_equations->hit_slots.empty())
+    return;
+  readHitKeyframes(
+    *clusters_.companion, clusters_.scan_transition, state, clusters_.pose_equations->hit_slots, clusters_.keyframes);
+  data.keyframes = &clusters_.keyframes;
+}
 
 void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframeManager & manager,
                                                        FrameAnchorBlocks & out) const
@@ -763,6 +930,15 @@ bool fast_lio::FrontendMeasurement::prepareScan(std::size_t count, int & point_c
     scratch_.gate_var.resize(count);
     scratch_.gate_nn0.resize(count);
   }
+  if (clusters_.capacity < count) {
+    // The solver's workspace is sized at construction; doubling keeps a growing scan from rebuilding it often.
+    clusters_.capacity = std::max(count, 2 * clusters_.capacity);
+    if (params_.extrinsic_est_en)
+      clusters_.solver.emplace<MeasurementClusters::ExtrinsicSolver>(clusters_.capacity, clusters_.capacity);
+    else
+      clusters_.solver.emplace<MeasurementClusters::PoseSolver>(clusters_.capacity, clusters_.capacity);
+    clusters_.pose_equations = nullptr;
+  }
   return true;
 }
 
@@ -776,8 +952,7 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   Eigen::Matrix<double, 6, 6> gate_P6 = Eigen::Matrix<double, 6, 6>::Zero();
   const bool gate_on = gatePrior(telemetry_, params_, inputs, gate_P6);
   prepareIdentities(scratch_, inputs);
-  if (scratch_.identity_status == MapIdentityStatus::kOk)
-    scratch_.selected_raw_indices.reserve(static_cast<std::size_t>(inputs.point_count));
+  scratch_.selected_raw_indices.reserve(static_cast<std::size_t>(inputs.point_count));
   matchPoints(scratch_, params_, inputs, state, searching, gate_on, gate_P6);
   applyGate(scratch_, telemetry_, params_, inputs, gate_on);
   compactRows(scratch_, telemetry_, inputs, outputs);
@@ -788,7 +963,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
       static_cast<std::size_t>(inputs.point_count), inputs.scan_end_time, outputs.effective_rows);
   if (fast_lio_test::afterHModelSelection)
     fast_lio_test::reportHModelSelection(scratch_, telemetry_, inputs, outputs, data.converge, searching);
-  if (scratch_.identity_status == fast_lio::MapIdentityStatus::kOk && fast_lio_test::afterHModelIdentities) {
+  if (scratch_.identity_status == fast_lio::MapIdentityStatus::kOk && fast_lio_test::afterHModelIdentities &&
+      fast_lio_test::identityTraceRequested()) {
     for (std::size_t i = 0; i < scratch_.Nearest_Points.size(); ++i)
       assert(scratch_.Nearest_Identities[i].size() == scratch_.Nearest_Points[i].size());
     fast_lio_test::afterHModelIdentities(inputs.scan_end_time,
@@ -822,11 +998,12 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   double solve_start_ = omp_get_wtime();
 
   /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
-  data.h_x = Eigen::MatrixXd::Zero(outputs.effective_rows, 12);  // 23
+  data.h_x.resize(outputs.effective_rows, kPoseAndExtrinsicDim);
   data.h.resize(outputs.effective_rows);
   V3D up_body = V3D::Zero();
   observeRollPitch(scratch_, telemetry_, outputs, state, up_body);
   buildRows(scratch_, params_, outputs, state, data);
+  reduceToClusters(state, data, outputs.effective_rows);
   if (params_.degeneracy_spectrum_trace) {
     traceSpectrum(params_, spectrum_clock_, inputs, outputs, data);
   }

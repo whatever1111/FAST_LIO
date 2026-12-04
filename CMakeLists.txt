@@ -78,6 +78,9 @@ find_package(livox_ros_driver2 REQUIRED)
 find_package(fixposition_driver_msgs REQUIRED)
 find_package(shm_msgs REQUIRED)
 find_package(fast_lio_interfaces REQUIRED)
+# The filter and the parameters take the clustered update's kernel from the interface package's headers
+# (fe_export_v2/cluster_*.hpp): every target here compiles against this tree's copy, ahead of an installed one.
+include_directories(BEFORE "${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include")
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(rosidl_default_generators REQUIRED)
 

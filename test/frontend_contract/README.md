@@ -59,27 +59,34 @@ with their counts.
   the fork commit, the architecture, the ROS distribution and the compile options a golden was generated with; the
   comparison reads them and compares the rest. The parameter `defaults` golden holds the whole parameter table
   and effective configuration; every other parameter golden holds only the lines of either that differ from it.
-- `m20_laser_mapping.yaml`: the M20 profile's front-end parameters as the parent repository merges them, with LOST
-  recovery on; the fixture cannot read the parent repository. It is a test input of the parameter fixture, not a
-  contract on the parent's configuration. Provenance: LIO-SLAM commit `849299d59cddebb94048e1d01bb308557d38d0f5`,
-  `config/fast_lio.base.yaml` (sha256 `06304727793dc7e85e32c421a8b9b7fdf3cec9fc6ca0867da3c24af16a7aa644`) merged
-  with `config/profiles/m20/fast_lio.yaml` (sha256
-  `acc340c2346b0c979b47e31656310e05288a1e3c0a33b9e233d08f4334f6f10b`) by
-  `python3 tools/offline_params.py --config-root config --profile m20 --out <dir>` (its `laser_mapping.yaml`, sha256
-  `28c12ac8cd52373eb9fba8f1d9a8925c4d9469313e3f23b035586884d539a6f7`). One line is added to that file:
-  `lost_recovery_en: true` after `reanchor_recovery_entry_view`, the value the M20 profile takes for LOST recovery;
-  sha256 `00445c3f27e3c69179e0199c616cd0b9902bfc4bc51590641169dd0b5663e5bf`.
-- `giant_allpoint_laser_mapping.yaml`, `giant_laser_mapping.yaml`, `giant_hesai_fp_laser_mapping.yaml`,
-  `m20_bodyimu_laser_mapping.yaml`: the parent repository's other merged profiles, made by the same command with
-  `--profile <name>` at LIO-SLAM commit `849299d59cddebb94048e1d01bb308557d38d0f5` from `config/fast_lio.base.yaml`
-  (sha256 above) and `config/profiles/<name>/fast_lio.yaml`; each file is that run's `laser_mapping.yaml`, unchanged.
+- `m20_laser_mapping.yaml`, `m20_bodyimu_laser_mapping.yaml`, `giant_hesai_fp_laser_mapping.yaml`: the front-end
+  parameters of the parent repository's profiles that state their lidar's noise (`lidar_noise.*`), as the parent
+  merges them; the fixture cannot read the parent repository. They are test inputs of the parameter fixture, not a
+  contract on the parent's configuration. Each file is the `laser_mapping.yaml` of
+  `python3 tools/offline_params.py --config-root config --profile <name> --out <dir>`, unchanged, run on the
+  parent's tree as of the commit that takes this fork commit (its parent: LIO-SLAM
+  `a4b4d3e7bf31ba25714c8d6e6759cccdf0871448`), from `config/fast_lio.base.yaml` (sha256
+  `1b074019152315c05b127ec66f0cef3690b1cf878500b8593c6642546ad5804b`) and the profile's files:
+
+  | profile | `fast_lio.yaml` sha256 | `interfaces.yaml` sha256 | merged file sha256 |
+  | --- | --- | --- | --- |
+  | `m20` | `0c0aa96bcd5885915a2be95a8ef4fcd162e26f356282c73d108beb47e860ab34` | `b2b6f1fa7b5f484979dfadd3aaa6e606503e3937c80f7406fb799c03888ee6a8` | `d86b72c7e9c76857572dd70ffc4d88152c12f43ff53a4a1d4977167708178d59` |
+  | `m20_bodyimu` | `eeb30cda020e4c80cb20618b0328676c4823014451ab5ed982fdb73fec3dacec` | `1e8099ae8e137fe83143246eeb30aff1cf18c6b521c3f61ab07c8b07f9964249` | `40eb9a189f0bcbe4cc750eb895b7c35db90d1ddb7ee1581554c5972e86c2ca01` |
+  | `giant_hesai_fp` | `8638e434308d8c9b9034b8a8a683575c4478834f68ab469ad932489a2d622dd0` | `76174f993739d5a34d9bcdeca4acebdb365b8b1204142a12ca6c942061750dc6` | `b169785be7dbce160818e77163b28d2c40d3d65d5af738d65320248271c7ef70` |
+
+  The M20 file also takes the profile's calibration ledger (`fe_calibration_ledger.*`), which the same command
+  reads from the parent's `calibration/` directory.
+- `giant_allpoint_laser_mapping.yaml`, `giant_laser_mapping.yaml`: two merged profiles that state no lidar noise,
+  kept as they were made by the same command at LIO-SLAM commit `849299d59cddebb94048e1d01bb308557d38d0f5` from
+  `config/fast_lio.base.yaml` (sha256 `06304727793dc7e85e32c421a8b9b7fdf3cec9fc6ca0867da3c24af16a7aa644`) and
+  `config/profiles/<name>/fast_lio.yaml`. The node refuses to start without the lidar's noise, so their cases, like
+  those of this fork's own `config/giant.yaml` and `config/xsw_hesai.yaml`, add the node fixtures' values
+  (`fixtureLidarNoiseForTest`).
 
   | profile | `fast_lio.yaml` sha256 | merged file sha256 |
   | --- | --- | --- |
   | `giant_allpoint` | `2868fa9a1907e198d2d1a8c6c6a145e2b3c2cf3887f5aa383dd6788002448257` | `f461a66ef3fb4c9b1f5d25f290af7cc84c4538171b1d4c462967dc215521d5ad` |
   | `giant` | `c4975a4893f08018a1576c4366cf68f4436616ab3a1cb0b7934093ab131dc0e1` | `3d988bbbf0b91116ccab783c14ea49fe1a0110c5ba8da88f0ecafc8dedd43311` |
-  | `giant_hesai_fp` | `082ef82c5677d4269a07535229633db6f328a74199a0340da4dc979e419dcd1a` | `404e8101fc7481faa5e7964688d4b75329693dcd73896e0dd6c25c914592e600` |
-  | `m20_bodyimu` | `854f72c8e04a4c51de6be08e35fb7f893c46b1dd5cf143699f57d7b375146e7c` | `a1dbe30368193e6ebf2d95a5ef528c2527a7ce98ed5e6083f7ca6b13dcff3f2d` |
 
 ## The goldens apply to x86_64 only
 

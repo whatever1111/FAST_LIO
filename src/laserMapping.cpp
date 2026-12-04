@@ -120,7 +120,6 @@
 #include "frontend_observation.hpp"
 #include "frontend_parameters_ros.hpp"
 #include "gravity_align_kinematics.hpp"
-#include "gravity_levelled_insertion.hpp"
 #include "imu_backlog_policy.hpp"
 #include "imu_gap_prior.hpp"
 #include "lidar_custody_input.hpp"
@@ -520,16 +519,20 @@ esekfom::esekf<state_ikfom, 12, input_ikfom> kf;
 // The sigma of a discarded velocity (engulfment release, hole clamp, runaway/parked) is in FrontendParams.
 double zupt_vel_reset_sigma = 0.0;  // m/s; a velocity zeroed on static evidence (ZUPT, parked hold)
 int vel_cov_resets = 0;
+// The reset is one linear step of the covariance, P = A P Aᵀ + Q with A dropping the velocity and Q its new
+// variance: the filter composes it with the scan's other steps (esekf::applyLinearStep).
 inline void resetVelocityCovariance(double sigma_v)
 {
-  if (!(sigma_v > 0.0)) {
+  if (!std::isfinite(sigma_v) || !(sigma_v > 0.0)) {
     return;
   }
-  auto P = kf.get_P();
-  if (fast_lio::resetVelocityBlock(P, sigma_v)) {
-    kf.change_P(P);
-    ++vel_cov_resets;
-  }
+  using Cov = esekfom::esekf<state_ikfom, 12, input_ikfom>::cov;
+  Cov keep = Cov::Identity();
+  Cov assigned = Cov::Zero();
+  keep.diagonal().segment<3>(fast_lio::kStateVelIndex).setZero();
+  assigned.diagonal().segment<3>(fast_lio::kStateVelIndex).setConstant(sigma_v * sigma_v);
+  kf.applyLinearStep(keep, assigned);
+  ++vel_cov_resets;
 }
 state_ikfom state_point;
 vect3 pos_lid;
@@ -569,13 +572,11 @@ void pointBodyToWorld_ikfom(const PointType * const pi, PointType * const po, st
   po->intensity = pi->intensity;
 }
 
-static Eigen::Quaterniond mapInsertionRotation(bool prior_map_installed)
+// A scan is written into the map with the pose the filter holds: the keyframe the write is booked against and the
+// points it leaves in the map then share one rotation, with or without a prior map.
+static Eigen::Quaterniond mapInsertionRotation(bool /*prior_map_installed*/)
 {
-#ifdef USE_IVOX
-  prior_map_installed = prior_map_installed || ikdtree.pinnedVoxels() > 0;
-#endif
-  return fast_lio::insertionRotationFromImuTilt(
-    state_point.rot, p_imu->tiltReference(), prior_map_installed, lidar_end_time);
+  return Eigen::Quaterniond(state_point.rot.coeffs());
 }
 
 void pointBodyToWorld(const PointType * const pi, PointType * const po, const Eigen::Quaterniond & insert_rot)
@@ -1404,6 +1405,37 @@ sampleGravityLegEdge(const fast_lio::FrontendParams & p, bool body_static, bool 
   return edge;
 }
 
+// One scan's part of the levelling window: its accelerometer samples under the gyro tolerance, summed, and the
+// leg velocity at both ends of its IMU span, from which the window's mean linear acceleration is taken. The
+// filter is per sample: one gyro spike must not disqualify the scan.
+static GravWinAgg
+levellingWindowScan(const fast_lio::FrontendParams & p, const GravityLegEdgeSamples & leg_edge, const V3D & gyro_bias)
+{
+  GravWinAgg agg{lidar_end_time, Eigen::Vector3d::Zero(), 0, 0.0};
+  const bool edge_valid = p.gravity_align_lin_accel_comp && leg_edge.valid;
+  const V3D v_edge = p.gravity_align_lin_accel_comp ? leg_edge.velocity(p, gyro_bias) : V3D(V3D::Zero());
+  const double var_edge = p.gravity_align_lin_accel_comp ? leg_edge.variance : 0.0;
+  agg.edge.t_start = gravity_align_prev_t;
+  agg.edge.t_end = lidar_end_time;
+  agg.edge.v_start = gravity_align_prev_v_body;
+  agg.edge.v_end = v_edge;
+  agg.edge.var_start = gravity_align_prev_var;
+  agg.edge.var_end = var_edge;
+  agg.edge.velocity_overwritten = !edge_valid || !gravity_align_prev_edge_valid || gravity_align_prev_t < 0.0;
+  gravity_align_prev_t = lidar_end_time;
+  gravity_align_prev_v_body = v_edge;
+  gravity_align_prev_var = var_edge;
+  gravity_align_prev_edge_valid = edge_valid;
+  for (const auto & imu : Measures.imu) {
+    const V3D rate(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
+    if (rate.norm() > p.gravity_align_gyro_tol)
+      continue;
+    agg.sum += V3D(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
+    agg.n++;
+  }
+  return agg;
+}
+
 static void closeImuTiltWindow(const fast_lio::FrontendParams & p, const GravityLegEdgeSamples & edge, bool body_static)
 {
   p_imu->closeTiltWindow(
@@ -2193,7 +2225,8 @@ void expireAnchorRecovery(std::int64_t now_ns)
 // about to change; the pin runs on degraded scans and the prior on healthy ones, so a scan has at most one. When a
 // later event of the same scan ends the anchor (the runaway watchdog resetting the map, or declaring the front end
 // lost), takeBackAnchorWrite() restores that state: the map is rebuilt around, and the scan publishes, what it
-// would have had with no usable anchor at the anchor step.
+// would have had with no usable anchor at the anchor step. The filter keeps the covariance of that moment
+// itself, with its record of the scan's steps up to there (esekf::markCovariance).
 struct AnchorWrite
 {
   enum class Writer : std::uint8_t
@@ -2204,7 +2237,6 @@ struct AnchorWrite
   };
   Writer writer = Writer::kNone;
   state_ikfom x;
-  esekfom::esekf<state_ikfom, 12, input_ikfom>::cov P;
 };
 AnchorWrite anchor_write;
 
@@ -2212,7 +2244,7 @@ void noteAnchorWrite(AnchorWrite::Writer writer)
 {
   anchor_write.writer = writer;
   anchor_write.x = kf.get_x();
-  anchor_write.P = kf.get_P();
+  kf.markCovariance();
 }
 
 // Zero-only: parked on a degraded scan with no anchor of this episode to hold to. The velocity is all the static
@@ -2237,7 +2269,7 @@ void takeBackAnchorWrite()
     return;
   anchor_write.writer = AnchorWrite::Writer::kNone;
   kf.change_x(anchor_write.x);
-  kf.change_P(anchor_write.P);
+  kf.restoreCovariance();
   if (anchor_scan_record_open) {
     anchor_scan_record.anchor_used = 0;
     anchor_scan_record.have_target = false;
@@ -2808,6 +2840,8 @@ std::function<void(std::uint8_t, std::int64_t, const std::array<std::uint8_t, 32
 std::function<void(double, int, double, int, double, std::size_t)> afterRecoveryViewMatch;
 std::function<void(double, bool)> afterMapInsertion;
 std::function<void(double, bool, const Eigen::MatrixXd &, const Eigen::VectorXd &)> afterHModelMatrices;
+std::function<void(const char *, double)> afterKalmanChannel;
+std::function<void(const ExportCompanionScan &)> afterExportCompanionScan;
 std::function<void(double, const FilterSnapshot &)> afterLidarUpdate;
 std::function<void(std::uint64_t, std::size_t, std::size_t, std::uint64_t, bool)> afterEmptyImuWindow;
 std::function<bool(std::array<std::uint8_t, 16> &)> overrideFrontendInstance;
@@ -2856,11 +2890,18 @@ ImuInputSnapshot inspectImuInput()
           counts.rejectedImu,
           counts.faultDiscardedLidar,
           counts.faultDiscardedImu,
-          imu_fifo_transaction.faulted(),
+          input_epoch_guard.faulted() || imu_fifo_transaction.faulted(),
           flio_map_frozen,
           flio_degraded_odom,
           p_imu->lastProcessedEnd(),
           scan_count};
+}
+
+TiltReferenceDown inspectTiltReferenceDown()
+{
+  const auto & tilt = p_imu->tiltReference();
+  const Eigen::Vector3d down = tilt.downBodyAt(p_imu->lastProcessedEnd());
+  return {tilt.initialised(), {down.x(), down.y(), down.z()}};
 }
 
 int reconfirmLastImuBatch()
@@ -3059,20 +3100,14 @@ fast_lio::AdmissionCount admissionDelayedPending(fast_lio::TimeAdmissionAccounti
 }
 
 // The map's process-level switches, read once before the backend is initialised.
-void readMapEnvironment(const rclcpp::Logger & logger)
+void readMapEnvironment()
 {
   const char * am = getenv("FLIO_ASYNC_MAP");
   if (am && std::string(am) == "0")
     async_map_en = false;
-  const char * identity = getenv("FLIO_MAP_POINT_IDENTITY");
-  const bool requested = identity != nullptr && std::string(identity) == "1";
-  if (identity != nullptr && !requested && identity[0] != '\0' && std::string(identity) != "0")
-    RCLCPP_WARN(logger, "[MAP-ID] FLIO_MAP_POINT_IDENTITY=%s ignored: only 1 turns map point identity on", identity);
-  const fast_lio::MapIdentityStatus status = fast_lio::enableMapPointIdentity(ikdtree, requested);
-  if (requested && status == fast_lio::MapIdentityStatus::kOk)
-    RCLCPP_INFO(logger, "[MAP-ID] map point identity on (FLIO_MAP_POINT_IDENTITY=1)");
-  else if (requested)
-    RCLCPP_ERROR(logger, "[MAP-ID] FLIO_MAP_POINT_IDENTITY=1 but this map backend cannot provide point identity");
+  // Every map point names the scan that wrote it wherever the backend can: the lidar update takes each row's
+  // keyframe from that name.
+  fast_lio::enableMapPointIdentity(ikdtree, true);
 }
 
 // The recovery callback and the worker-ordering fixture use this exact boundary.
@@ -3863,7 +3898,7 @@ public:
     params_.readFeatureInputs(*this, p_pre->point_filter_num, runtime_pos_log);
     p_imu->runtime_log_en = runtime_pos_log;                // mirror to ImuProcess so Log/imu.txt is written
     ikd_profile = (getenv("FLIO_IKD_PROFILE") != nullptr);  // [ikd-profile] opt-in via env
-    readMapEnvironment(this->get_logger());
+    readMapEnvironment();
 #ifdef USE_IVOX
     {  // option B: iVox map backend (its parameters and their notes: frontend_parameter_specs_map.hpp)
       const fast_lio::IvoxDeclaredValues ivox = params_.declareIvox(*this);
@@ -4146,6 +4181,10 @@ private:
                           const V3D & prediction,
                           const fast_lio::WheelStep * wheel = nullptr)
   {
+#ifdef FASTLIO_TEST_HOOKS
+    if (fast_lio_test::afterKalmanChannel)
+      fast_lio_test::afterKalmanChannel(channel, lidar_end_time);
+#endif
     if (!params_.values().kalman_channel_diag_en || !fout_kalman.is_open())
       return;
 
@@ -4665,6 +4704,8 @@ private:
     record.value("nn_refresh_gate_en", params_.values().nn_refresh_gate_en);
     record.value("nn_refresh_min_shift", params_.values().nn_refresh_min_shift);
     record.value("nn_refresh_ref_range", params_.values().nn_refresh_ref_range);
+    record.value("lidar_noise.range_sigma_m", params_.values().lidar_noise.sigma_r_m);
+    record.value("lidar_noise.angle_sigma_deg", params_.values().lidar_noise.alpha_bin_rad * (180.0 / M_PI));
   }
   void effectiveInputForTest(fast_lio_test::EffectiveRecorder & record)
   {
@@ -4691,12 +4732,9 @@ private:
     record.value("gravity_align_gyro_tol", params_.values().gravity_align_gyro_tol);
     record.value("gravity_align_window_s", params_.values().gravity_align_window_s);
     record.value("gravity_align_mag_ref", params_.values().gravity_align_mag_ref);
-    record.value("gravity_align_grav_leak", params_.values().gravity_align_grav_leak);
-    record.value("gravity_align_grav_cap_deg", params_.values().gravity_align_grav_cap_deg);
     record.value("gravity_align_lin_accel_comp", params_.values().gravity_align_lin_accel_comp);
     record.value("gravity_align_vel_sigma_scale", params_.values().gravity_align_vel_sigma_scale);
     record.value("gravity_align_noise_static", params_.values().gravity_align_noise_static);
-    record.value("gravity_align_noise_moving", params_.values().gravity_align_noise_moving);
     record.value("gravity_align_leg_vel_sigma", params_.values().gravity_align_leg_vel_sigma);
     record.value("gravity_align_leg_edge_window_s", params_.values().gravity_align_leg_edge_window_s);
     record.value("wheel_odom_en", params_.values().wheel_odom_en);
@@ -5590,8 +5628,12 @@ private:
     return true;
   }
 
+  // The tilt reference is a diagnostic beside the filter: nothing of the estimate or the map reads it. Its
+  // sigma while moving and after a start in motion are its own constants, no parameter of the filter's.
   void configureImuTiltReference(const fast_lio::FrontendStartup & startup)
   {
+    constexpr double kDiagTiltMovingSigma = 0.045;
+    constexpr double kDiagTiltMotionInitSigma = 5.0 * M_PI / 180.0;
     const auto & p = params_.values();
     fast_lio::ImuTiltReferenceParams tilt;
     if (!(p.gravity_align_window_s > 0.0)) {
@@ -5601,8 +5643,8 @@ private:
       tilt.gyr_cov = startup.gyr_cov;
       tilt.b_gyr_cov = startup.b_gyr_cov;
       tilt.noise_static = p.gravity_align_noise_static;
-      tilt.noise_moving = p.gravity_align_noise_moving;
-      tilt.motion_init_sigma = p.gravity_align_grav_cap_deg * (M_PI / 180.0);
+      tilt.noise_moving = kDiagTiltMovingSigma;
+      tilt.motion_init_sigma = kDiagTiltMotionInitSigma;
       tilt.accel_tol = p.gravity_align_accel_tol;
       tilt.gravity_m_s2 = fast_lio::G_m_s2;
       tilt.mag_ref = p.gravity_align_mag_ref;
@@ -5764,19 +5806,35 @@ private:
   }
 
   // The Export Contract v2 producer stamps in the front end's clock domain; a profile that names none exports
-  // nothing. A fixed lidar extrinsic is the calibration ledger's, and the export says so.
+  // nothing. Its companion still runs while the lidar extrinsic is fixed, for the scan update that reads the
+  // map's keyframes from it; with the extrinsic estimated nothing would read it. A fixed lidar extrinsic is the
+  // calibration ledger's, and the export says so.
   void startExportProducer()
   {
-    if (frontend_clock_domain.empty())
-      return;
     const fast_lio::FrontendParams & p = params_.values();
+    if (frontend_clock_domain.empty() && p.extrinsic_est_en)
+      return;
     fast_lio::ExportProducerSetup setup;
     setup.clockDomain = frontend_clock_domain;
     setup.offlineStep = fast_lio::offlineStepRequested();
     if (p.fe_calibration_ledger.present && !p.extrinsic_est_en)
       setup.fixedExtrinsicLedgerDigest = p.fe_calibration_ledger.ref_tag;
+    setup.extrinsicEstimated = p.extrinsic_est_en;
     exportWitness_.startProducer(*this, setup);
     p_imu->export_theta_cols = exportWitness_.producerThetaCols();
+  }
+
+  // The main filter's state as the export producer takes it, at a seed or at a published scan.
+  fast_lio::PublishedFilterState exportFilterState() const
+  {
+    fast_lio::PublishedFilterState filter;
+    filter.covariance = &kf.get_P();
+    filter.rotationOdom = state_point.rot;
+    filter.velocityOdom = state_point.vel;
+    filter.angularVelocityBody = p_imu->lastDeskewAngularVelocity();
+    filter.lidarPositionImu = state_point.offset_T_L_I;
+    filter.lidarRotationImu = state_point.offset_R_L_I;
+    return filter;
   }
 
   void recordSeedWitness(std::uint64_t seq, bool priorInstalled, bool admitted = true)
@@ -5788,8 +5846,12 @@ private:
     if (fast_lio::mapPointIdentityStatus(ikdtree) == fast_lio::MapIdentityStatus::kOk &&
         fast_lio::mapBackendHoldsPoints(ikdtree)) {
       const auto mapGen = *fast_lio::mapGeneration(ikdtree);
-      exportWitness_.onSeedCommitted(
-        seq, mapGen, lidar_end_time, state_point.pos, mapInsertionRotation(priorInstalled));
+      fast_lio::PublishedFilterState filter = exportFilterState();
+      filter.lost = currentAnchorHealth().lost;
+      filter.priorMapActive = priorInstalled;
+      if (exportWitness_.onSeedCommitted(
+            seq, mapGen, lidar_end_time, state_point.pos, mapInsertionRotation(priorInstalled), &filter))
+        kf.restartLinearSteps();
 #ifdef FASTLIO_TEST_HOOKS
       if (fast_lio_test::afterSeedWitness) {
         const auto * batch = exportWitness_.manager().lookupWriteBatchShortCov(
@@ -5837,16 +5899,135 @@ private:
     scan.mapWrite = mapWrite;
     scan.reanchorDegraded = reanchorDegraded;
     scan.odomFlags = final.reference.legacyFlags;
+    // The filter's record of the scan's covariance steps goes with the scan; the next record starts here.
+    fast_lio::PublishedCovarianceSteps::Covariance postTransition;
+    fast_lio::PublishedCovarianceSteps::Covariance postNoise;
+    const auto record = kf.takeLinearSteps(postTransition, postNoise);
+    scan.filter = exportFilterState();
     scan.filter.imuSteps = &p_imu->exportSubsteps();
-    scan.filter.covariance = &kf.get_P();
-    scan.filter.rotationOdom = state_point.rot;
-    scan.filter.velocityOdom = state_point.vel;
-    scan.filter.angularVelocityBody = p_imu->lastDeskewAngularVelocity();
+    scan.filter.steps.exact = record.exact;
+    if (record.lidar_closed)
+      scan.filter.steps.lidarUpdate = &kf.clusteredPoseUpdate();
+    if (record.stepped) {
+      scan.filter.steps.postTransition = &postTransition;
+      scan.filter.steps.postNoise = &postNoise;
+    }
     scan.filter.lost = final.health.lost;
     scan.filter.degraded = final.health.effective_degraded;
     scan.filter.priorMapActive = prior_map_installed_;
     scan.filter.gapInflated = p_imu->gap_summary.gaps > 0;
+    scan.filter.unmodelledAnchor = anchor_write.writer != AnchorWrite::Writer::kNone;  // one that was not taken back
     exportWitness_.afterPublished(measurement_, scan, degeneracy_debug);
+#ifdef FASTLIO_TEST_HOOKS
+    if (fast_lio_test::afterExportCompanionScan) {
+      fast_lio_test::ExportCompanionScan seen;
+      seen.scan_end = lidar_end_time;
+      seen.exact = record.exact;
+      seen.hit_keyframes = record.lidar_closed ? static_cast<int>(measurement_.poseEquations()->hit_slots.size()) : -1;
+      seen.post_step = record.stepped;
+      if (seen.hit_keyframes > 0)
+        seen.keyframe_gain = kf.clusteredPoseUpdate().wTop18.cwiseAbs().maxCoeff();
+      seen.following = exportWitness_.inspectCompanion(kf.get_P(), seen.export_epoch, seen.covariance_gap);
+      fast_lio_test::afterExportCompanionScan(seen);
+    }
+#endif
+  }
+
+  // The stationary gravity alignment. At rest the mean specific force is the vertical, and one full window of
+  // it levels roll and pitch; a window that levelled is spent, so no sample is used twice. A scan that moves,
+  // or one that bridged an IMU gap, ends the window. The gates: enough of the window covered, the mean's
+  // magnitude that of gravity (gravity_align_mag_ref when set: the IMU-init estimate is biased by a start in
+  // motion), a leg velocity at both edges where the linear-acceleration compensation is on and the leg stream
+  // lives, and a measured vertical within 30 degrees of the filter's.
+  void runStationaryGravityAlign(const fast_lio::FrontendParams & p,
+                                 bool body_static_now,
+                                 const GravityLegEdgeSamples & leg_edge)
+  {
+    const state_ikfom st = kf.get_x();
+    const bool windowed = p.gravity_align_window_s > 0.0;
+    if (windowed)
+      grav_win.push_back(levellingWindowScan(p, leg_edge, st.bg));
+    if (!body_static_now || p_imu->gap_summary.gaps > 0) {
+      grav_win.clear();
+      return;
+    }
+    V3D f_meas = V3D::Zero();
+    int win_n = 0;
+    double t_old = lidar_end_time;
+    fast_lio::LinearAccelerationTerm lin_term;
+    if (windowed) {
+      while (grav_win.front().t < lidar_end_time - p.gravity_align_window_s || grav_win.size() > 100)
+        grav_win.pop_front();
+      for (const auto & scan : grav_win) {
+        if (scan.n == 0)
+          continue;
+        f_meas += scan.sum;
+        win_n += scan.n;
+        t_old = std::min(t_old, scan.t);
+      }
+      if (p.gravity_align_lin_accel_comp)
+        lin_term = fast_lio::linearAccelerationTerm(
+          grav_win.front().edge, grav_win.back().edge, fast_lio::G_m_s2, p.gravity_align_vel_sigma_scale);
+    } else {
+      const auto & last = *Measures.imu.back();
+      if (V3D(last.angular_velocity.x, last.angular_velocity.y, last.angular_velocity.z).norm() <=
+          p.gravity_align_gyro_tol) {
+        f_meas = V3D(last.linear_acceleration.x, last.linear_acceleration.y, last.linear_acceleration.z);
+        win_n = 1;
+      }
+    }
+    const double g_raw = p_imu->gravity_norm();  // gravity magnitude in the accelerometer's raw units
+    if (win_n > 0)
+      f_meas /= double(win_n);
+    if (lin_term.valid)
+      f_meas -= lin_term.accel * (g_raw / fast_lio::G_m_s2);
+    const double win_span = lidar_end_time - t_old + 0.1;
+    const double a_norm = f_meas.norm();
+    const double g_ref = p.gravity_align_mag_ref > 1e-3 ? p.gravity_align_mag_ref : g_raw;
+    const bool span_ok = !windowed || (win_span >= 0.7 * p.gravity_align_window_s && win_n >= 20);
+    const bool lin_ok = !p.gravity_align_lin_accel_comp || !windowed || lin_term.valid || !leg_edge.stream_alive;
+    if (!(g_ref > 1e-3 && win_n > 0 && a_norm > 1e-6 && span_ok && lin_ok &&
+          std::abs(a_norm - g_ref) <= p.gravity_align_accel_tol * g_ref))
+      return;
+    const V3D grav_w(st.grav[0], st.grav[1], st.grav[2]);
+    const V3D up_body = st.rot.toRotationMatrix().transpose() * (-grav_w.normalized());
+    const V3D measured_up = f_meas / a_norm;
+    if ((measured_up - up_body).norm() > 0.5)
+      return;
+    levelToMeasuredVertical(p, st, up_body, measured_up, lin_term);
+    grav_win.clear();
+  }
+
+  // The levelling update itself, on the attitude alone: the world vertical is fixed, and the accelerometer
+  // bias across it is inside the measurement's sigma, to which the compensation adds its own in quadrature.
+  // h(x) = Rᵀ·up_world with R = R̂·Exp(δθ), so ∂h/∂δθ = [up_body]×: heading lies in its null space.
+  void levelToMeasuredVertical(const fast_lio::FrontendParams & p,
+                               const state_ikfom & before,
+                               const V3D & up_body,
+                               const V3D & measured_up,
+                               const fast_lio::LinearAccelerationTerm & lin_term)
+  {
+    Eigen::Matrix<double, Eigen::Dynamic, 23> H;
+    H.setZero(3, 23);
+    H.block<3, 3>(0, 3) = fast_lio::levellingAttitudeJacobian(up_body, Zero3d, fast_lio::G_m_s2);
+    const double n2 = p.gravity_align_noise_static * p.gravity_align_noise_static +
+                      (lin_term.valid ? lin_term.sigma * lin_term.sigma : 0.0);
+    const Eigen::Vector3d R_diag(n2, n2, n2);
+    EkfUpdateDiagnostics diagnostics;
+    Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
+    if (p.kalman_channel_diag_en)
+      covarianceBefore = kf.get_P();
+    kf.update_simple(H, measured_up - up_body, R_diag, p.kalman_channel_diag_en ? &diagnostics : nullptr);
+    state_point = kf.get_x();
+    if (degeneracy_debug) {
+      const V3D deul = SO3ToEuler(state_point.rot) - SO3ToEuler(before.rot);
+      std::cerr << "[GALIGN] sig_eff=" << std::sqrt(n2)
+                << " tilt_deg=" << std::asin(std::min(1.0, up_body.cross(measured_up).norm())) * 57.2958
+                << " alin=" << (lin_term.valid ? lin_term.accel.norm() : 0.0) << " dRPY_deg=[" << deul.x() << ","
+                << deul.y() << "," << deul.z() << "] posZ=" << state_point.pos[2] << "m" << std::endl;
+    }
+    if (p.kalman_channel_diag_en)
+      writeKalmanChannel("gravity", before, state_point, covarianceBefore, diagnostics, measured_up, up_body);
   }
 
   void markPublishedRecord()
@@ -6352,10 +6533,15 @@ private:
       EkfUpdateDiagnostics lidarDiagnostics;
       // The update's prior covariance: the diagnostics write it, and a recovery's entry-view match takes it.
       const Eigen::Matrix<double, 23, 23> lidarCovarianceBefore = kf.get_P();
+      // The IMU's verdict on this scan: at rest the lidar update leaves roll and pitch to the stationary gravity
+      // alignment further down, which reads the same verdict.
+      const bool body_static_scan = body_is_static(Measures, lidar_end_time);
       {
-        // Consider roll/pitch on this scan? Decided from what the previous scan left (its roll/pitch information
-        // and z_weak), the guard's latch and the time since the last release (rp_consider.hpp).
+        // Consider roll/pitch on this scan? Decided from the body being at rest, from what the previous scan left
+        // (its roll/pitch information and z_weak), the guard's latch and the time since the last release
+        // (rp_consider.hpp).
         fast_lio::RollPitchConsiderInputs consider_in;
+        consider_in.body_static_now = body_static_scan;
         consider_in.engulf_latched = engulf_latched;
         consider_in.since_release_s = engulf_release_time > 0.0 ? lidar_end_time - engulf_release_time : -1.0;
         consider_in.rp_info_prev = measured.lidar_rot_obs_rp_min;
@@ -6405,8 +6591,12 @@ private:
                                rp_consider_indefinite);
         }
       }
+      // The update reads the keyframes behind the map from the export companion, which carries out nothing
+      // meanwhile.
+      exportWitness_.beginScanUpdate(measurement_, p_imu->exportSubsteps(), kf.linearStepsUntouched());
       kf.update_iterated_dyn_share_modified(
         LASER_POINT_COV, solve_H_time, p.kalman_channel_diag_en ? &lidarDiagnostics : nullptr);
+      exportWitness_.endScanUpdate(measurement_);
 #ifdef FASTLIO_TEST_HOOKS
       if (fast_lio_test::afterLidarUpdate)
         fast_lio_test::afterLidarUpdate(lidar_end_time, fast_lio_test::filterSnapshot());
@@ -6534,223 +6724,17 @@ private:
       const bool flio_in_degraded =
         guardVerdictForTest(consec_low_eff >= p.divergence_guard_streak || flio_vel_runaway || engulf_latched);
 
-      /*** A1 gravity-alignment leveling prior — the ROOT-CAUSE fix for the
-       *   iVox pitch-coupled world-Z drift. Supplies the ABSOLUTE pitch/roll
-       *   reference the body-vz planar constraint below structurally lacks.
-       *   Every scan that passes the gates below takes the update; the
-       *   doorway pitch twist integrates into Z on the walk after a guard
-       *   window as well as inside it (m20_0831 doorway pitch anatomy:
-       *   dZ_rate = −v·sin(pitch_err), r=0.94).
-       *   [L2] gravity_align_window_s > 0: the measurement is the
-       *        WINDOW-MEAN compensated specific force — gait linear
-       *        acceleration is near zero-mean over a stride, so the mean is a
-       *        clean gravity direction even while walking (measured on
-       *        m20_0831 /IMU: 0.13-0.56° median at 1.2 m/s vs 1.2-2.5°
-       *        per-sample).
-       *   The sigma is the measurement's own error (levellingSigma); the
-       *   Kalman gain, through the attitude covariance, decides how much of
-       *   it to take where the LiDAR is weak. A blind stretch with the body
-       *   moving withholds it: the acceleration is unobservable there.
-       *   Constrains roll/pitch ONLY: yaw lies in the measurement null space
-       *   (skew(g_body) sends a yaw-axis δθ to 0), so the LiDAR-excellent
-       *   heading is untouched. h(x)=Rᵀ·u_world, right-perturbation
-       *   R=R̂·Exp(δθ) ⇒ ∂h/∂δθ=skew(g_body), same form as planar/wheel. ***/
+      // The stationary gravity alignment levels roll and pitch from the accelerometer while the body rests; the
+      // independent tilt reference closes its own window over the same scan.
       const bool use_gravity_prior = p.gravity_align_en && !Measures.imu.empty();
       const bool main_uses_leg = use_gravity_prior && p.gravity_align_window_s > 0.0 && p.gravity_align_lin_accel_comp;
-      const bool body_static_now =
-        (use_gravity_prior || tilt_window.pending()) && body_is_static(Measures, lidar_end_time);
       const GravityLegEdgeSamples leg_edge = main_uses_leg || tilt_window.pending()
-                                               ? sampleGravityLegEdge(p, body_static_now, true)
+                                               ? sampleGravityLegEdge(p, body_static_scan, true)
                                                : GravityLegEdgeSamples{};
-      if (use_gravity_prior) {
-        const double g_raw = p_imu->gravity_norm();  // gravity magnitude, raw units
-        state_ikfom st = kf.get_x();
-        M3D Rw = st.rot.toRotationMatrix();
-        const V3D bg_now(st.bg[0], st.bg[1], st.bg[2]);
-        const V3D v_body_now = Rw.transpose() * st.vel;  // velocity in IMU frame
-        // [L2] per-scan aggregate of kinematically-compensated specific force
-        // (centripetal ω×v_body subtracted per sample — transport theorem; the
-        // scan-end velocity serves every sample, walking-speed error << gates).
-        if (p.gravity_align_window_s > 0.0) {
-          GravWinAgg agg{lidar_end_time, Eigen::Vector3d::Zero(), 0, 0.0};
-          // [v6] this scan's IMU span runs from the previous scan's end to this one's; the linear-acceleration
-          // term needs the body velocity the legs measure at both edges (without the compensation it reads none).
-          V3D v_edge = V3D::Zero();
-          double var_edge = 0.0;
-          bool edge_valid = false;
-          if (main_uses_leg) {
-            edge_valid = leg_edge.valid;
-            v_edge = leg_edge.velocity(p, bg_now);
-            var_edge = leg_edge.variance;
-          }
-          agg.edge.t_start = gravity_align_prev_t;
-          agg.edge.t_end = lidar_end_time;
-          agg.edge.v_start = gravity_align_prev_v_body;
-          agg.edge.v_end = v_edge;
-          agg.edge.var_start = gravity_align_prev_var;
-          agg.edge.var_end = var_edge;
-          agg.edge.velocity_overwritten = !edge_valid || !gravity_align_prev_edge_valid || gravity_align_prev_t < 0.0;
-          gravity_align_prev_t = lidar_end_time;
-          gravity_align_prev_v_body = v_edge;
-          gravity_align_prev_var = var_edge;
-          gravity_align_prev_edge_valid = edge_valid;
-          for (const auto & imu : Measures.imu) {
-            V3D a_i(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
-            V3D w_i(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
-            // per-SAMPLE gyro filter: one spike must not disqualify the scan
-            // (measured: scan-level max|ω| gating killed 18-23 % of scans).
-            if (w_i.norm() > p.gravity_align_gyro_tol) {
-              continue;
-            }
-            agg.sum += a_i - (w_i - bg_now).cross(v_body_now) * (g_raw / fast_lio::G_m_s2);
-            agg.n++;
-          }
-          grav_win.push_back(agg);
-          while (!grav_win.empty() &&
-                 (grav_win.front().t < lidar_end_time - p.gravity_align_window_s || grav_win.size() > 100)) {
-            grav_win.pop_front();
-          }
-        }
-        // Measurement vector: window mean ([L2]) or legacy last-sample.
-        V3D f_meas = V3D::Zero();
-        double win_span = 0.0;
-        int win_n = 0;
-        fast_lio::LinearAccelerationTerm lin_term;  // [v6] invalid unless the option is on and the window is clean
-        if (p.gravity_align_window_s > 0.0) {
-          double t_old = lidar_end_time;
-          for (const auto & a : grav_win) {
-            if (a.n == 0) {
-              continue;
-            }  // scan fully rejected by the per-sample gyro filter
-            f_meas += a.sum;
-            win_n += a.n;
-            t_old = std::min(t_old, a.t);
-          }
-          if (win_n > 0) {
-            f_meas /= double(win_n);
-          }
-          win_span = lidar_end_time - t_old + 0.1;
-          // [v6] window-mean linear acceleration from the leg-velocity edges: (v_b(end) − v_b(start))/span,
-          // raw accelerometer units like the ω×v term. An edge without a leg velocity has no derivative —
-          // the term is invalid and the prior is withheld below.
-          if (p.gravity_align_lin_accel_comp && !grav_win.empty()) {
-            lin_term = fast_lio::linearAccelerationTerm(
-              grav_win.front().edge, grav_win.back().edge, fast_lio::G_m_s2, p.gravity_align_vel_sigma_scale);
-            if (lin_term.valid) {
-              f_meas -= lin_term.accel * (g_raw / fast_lio::G_m_s2);
-            }
-          }
-        } else {
-          const auto & imu_last = Measures.imu.back();
-          V3D a_raw(imu_last->linear_acceleration.x, imu_last->linear_acceleration.y, imu_last->linear_acceleration.z);
-          V3D w_raw(imu_last->angular_velocity.x, imu_last->angular_velocity.y, imu_last->angular_velocity.z);
-          if (w_raw.norm() <= p.gravity_align_gyro_tol) {
-            f_meas = a_raw - (w_raw - bg_now).cross(v_body_now) * (g_raw / fast_lio::G_m_s2);
-            win_n = 1;
-            win_span = 1.0;
-          }
-        }
-        const double a_norm = f_meas.norm();
-        // Validity gates: enough window coverage (windowed mode), compensated
-        // magnitude ≈ gravity (rejects residual tangential accel). The anchor
-        // is gravity_align_mag_ref when set: the IMU-init g estimate is biased
-        // when the bag/robot starts IN MOTION (m20_0831: init while walking →
-        // the 5 % gate rejected nearly every honest window, 9/2569 engaged).
-        const double g_ref = p.gravity_align_mag_ref > 1e-3 ? p.gravity_align_mag_ref : g_raw;
-        const bool span_ok =
-          p.gravity_align_window_s <= 0.0 || (win_span >= 0.7 * p.gravity_align_window_s && win_n >= 20);
-        // [v6] with the compensation on, a window with no leg velocity at an edge cannot be levelled to.
-        // A platform with no leg stream at all keeps the legacy measurement (the stream, not an edge, is absent).
-        const bool leg_stream_alive = leg_edge.stream_alive;
-        const bool lin_ok =
-          !p.gravity_align_lin_accel_comp || p.gravity_align_window_s <= 0.0 || lin_term.valid || !leg_stream_alive;
-        // [v6] blind stretch with the body moving: the acceleration is unobservable, so is the vertical
-        const bool blind_moving = flio_in_degraded && !body_static_now;
-        if (degeneracy_debug && blind_moving) {
-          std::cerr << "[GALIGN] withheld: blind stretch, body moving" << std::endl;
-        }
-        if (degeneracy_debug && !lin_ok) {
-          std::cerr << "[GALIGN] withheld: no leg velocity at a window edge" << std::endl;
-        }
-        if (g_ref > 1e-3 && win_n > 0 && a_norm > 1e-6 && span_ok && lin_ok && !blind_moving &&
-            std::abs(a_norm - g_ref) <= p.gravity_align_accel_tol * g_ref) {
-          V3D grav_w(st.grav[0], st.grav[1], st.grav[2]);  // ≈ [0,0,-g], points DOWN
-          V3D u_world = -grav_w.normalized();              // world up (unit)
-          V3D g_body = Rw.transpose() * u_world;           // up in body (unit)
-          V3D m_body = f_meas / a_norm;                    // measured up in body (unit)
-          const V3D h_body = fast_lio::levellingPrediction(g_body, st.ba, fast_lio::G_m_s2);
-          V3D residual = m_body - h_body;  // z − h(x)
-          if (residual.norm() <= 0.5) {    // ~30° outlier gate (never inject a wild window)
-            Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
-            H.block<3, 3>(0, 3) = fast_lio::levellingAttitudeJacobian(g_body, st.ba, fast_lio::G_m_s2);
-            H.block<3, 3>(0, 18) = fast_lio::levellingBiasJacobian(g_body, fast_lio::G_m_s2);
-            // [v4] S2 gravity columns: chain-ruled through ∂h/∂u so attitude, bias and S2 share one H(x).
-            {
-              Eigen::Matrix<state_ikfom::scalar, 2, 1> dz0 = Eigen::Matrix<state_ikfom::scalar, 2, 1>::Zero();
-              Eigen::Matrix<state_ikfom::scalar, 3, 2> Mg;
-              st.S2_Mx(Mg, dz0, 21);
-              H.block<3, 2>(0, 21) =
-                fast_lio::levellingGravityJacobian(g_body, st.ba, fast_lio::G_m_s2, Rw, Mg, grav_w.norm());
-            }
-            // [v4] fading memory on the gravity block: with no process noise the
-            // grav variance collapses and even a correct H routes nothing into it.
-            // Gentle multiplicative leak (congruence row/col scaling — correlations
-            // and PSD preserved, no covariance shock) capped at the configured gravity sigma squared.
-            // 重力切空间方差上限为配置的重力 σ 的平方。
-            if (p.gravity_align_grav_leak > 1.0) {
-              const double kGravVarCap = std::pow(p.gravity_align_grav_cap_deg * M_PI / 180.0, 2);
-              auto Pg = kf.get_P();
-              const double lam = std::sqrt(p.gravity_align_grav_leak);
-              bool leaked = false;
-              for (int i = 21; i <= 22; i++) {
-                if (Pg(i, i) < kGravVarCap) {
-                  Pg.row(i) *= lam;
-                  Pg.col(i) *= lam;
-                  leaked = true;
-                }
-              }
-              if (leaked) {
-                kf.change_P(Pg);
-              }
-            }
-            const double sigma =
-              fast_lio::levellingSigma(body_static_now, p.gravity_align_noise_static, p.gravity_align_noise_moving);
-            // [v6] the compensation's own uncertainty widens the measurement (quadrature)
-            const double n2 = sigma * sigma + (lin_term.valid ? lin_term.sigma * lin_term.sigma : 0.0);
-            Eigen::Vector3d R_diag(n2, n2, n2);
-            EkfUpdateDiagnostics gravityDiagnostics;
-            Eigen::Matrix<double, 23, 23> gravityCovarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
-            if (p.kalman_channel_diag_en)
-              gravityCovarianceBefore = kf.get_P();
-            if (degeneracy_debug) {
-              V3D tilt = g_body.cross(m_body);  // axis*sin(angle), body frame
-              const double ang_deg = std::asin(std::min(1.0, tilt.norm())) * 57.2958;
-              V3D eul_before = SO3ToEuler(st.rot);  // degrees
-              kf.update_simple(H, residual, R_diag, p.kalman_channel_diag_en ? &gravityDiagnostics : nullptr);
-              state_point = kf.get_x();
-              V3D eul_after = SO3ToEuler(state_point.rot);
-              V3D deul = eul_after - eul_before;
-              std::cerr << "[GALIGN] z_weak=" << measured.pos_obs_z_weak << " degr=" << flio_in_degraded
-                        << " win_n=" << win_n << " span=" << win_span << " sigma=" << sigma
-                        << " sig_eff=" << std::sqrt(n2) << " gvar=" << kf.get_P()(21, 21) << " tilt_deg=" << ang_deg
-                        << " alin=" << (lin_term.valid ? lin_term.accel.norm() : 0.0) << " alin_deg="
-                        << (lin_term.valid ? fast_lio::leanOfAcceleration(lin_term.accel, fast_lio::G_m_s2) * 57.2958
-                                           : 0.0)
-                        << " dRPY_deg=[" << deul.x() << "," << deul.y() << "," << deul.z() << "]"
-                        << " posZ=" << state_point.pos[2] << "m" << std::endl;
-            } else {
-              kf.update_simple(H, residual, R_diag, p.kalman_channel_diag_en ? &gravityDiagnostics : nullptr);
-              state_point = kf.get_x();
-            }
-            if (p.kalman_channel_diag_en) {
-              writeKalmanChannel(
-                "gravity", st, state_point, gravityCovarianceBefore, gravityDiagnostics, m_body, h_body);
-            }
-          }  // outlier gate
-        }
-      }
+      if (use_gravity_prior)
+        runStationaryGravityAlign(p, body_static_scan, leg_edge);
 
-      tilt_window.close(leg_edge, body_static_now);
+      tilt_window.close(leg_edge, body_static_scan);
 
       /*** A'-2 planar-motion soft constraint: pseudo-measurement that the
        *   BODY-frame vertical velocity is ~0 (a ground-robot non-holonomic

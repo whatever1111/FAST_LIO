@@ -2,13 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
 #include <string>
 
 #include "gravity_align_kinematics.hpp"
-#include "gravity_levelled_insertion.hpp"
+#include "imu_tilt_reference.hpp"
 
 using fast_lio::ImuTiltLegEdge;
 using fast_lio::ImuTiltReference;
@@ -60,11 +59,6 @@ double angle(const Eigen::Vector3d & lhs, const Eigen::Vector3d & rhs)
   return std::atan2(lhs.cross(rhs).norm(), lhs.dot(rhs));
 }
 
-void expectSameRotation(const Eigen::Quaterniond & expected, const Eigen::Quaterniond & used)
-{
-  EXPECT_EQ(std::memcmp(expected.coeffs().data(), used.coeffs().data(), sizeof(double) * 4), 0);
-}
-
 LevellingWindowScan scan(double t_start, double t_end, const Eigen::Vector3d & v_start, const Eigen::Vector3d & v_end)
 {
   LevellingWindowScan s;
@@ -87,11 +81,7 @@ TEST(ImuTiltReference, LevelStationaryFor100SecondsPreservesQuaternionBytes)
     if (i % kImuHz == 0)
       tilt.closeWindow({}, true, i * kDt);
   }
-  const Eigen::Vector3d down = tilt.downBodyAt(100.0);
-  EXPECT_LE(angle(down, kDown), 1e-12);
-  Eigen::Quaterniond rot(Eigen::AngleAxisd(0.34, Eigen::Vector3d::UnitZ()));
-  rot.x() = -0.0;
-  expectSameRotation(rot, fast_lio::levelledInsertionRotation(rot, down));
+  EXPECT_LE(angle(tilt.downBodyAt(100.0), kDown), 1e-12);
 }
 
 TEST(ImuTiltReference, PurePitchRotatesTheEntireForceSumIntoTheEndFrame)
@@ -262,47 +252,6 @@ TEST(ImuTiltReference, HorizontalAccelerometerBiasKeepsItsPhysicalTiltFloor)
   EXPECT_LE(error, 1.1e-3);
 }
 
-TEST(ImuTiltReference, InsertionMatchesBodyDownAndChangesYawAtSecondOrder)
-{
-  const auto yaw = [](const Eigen::Quaterniond & q) {
-    const Eigen::Vector3d forward = q * Eigen::Vector3d::UnitX();
-    return std::atan2(forward.y(), forward.x());
-  };
-  const Eigen::Quaterniond heading(Eigen::AngleAxisd(0.66, Eigen::Vector3d::UnitZ()));
-  const Eigen::Vector3d tilt_axis = Eigen::Vector3d(1.0, -2.0, 0.0).normalized();
-  const Eigen::Vector3d reference_axis = Eigen::Vector3d(2.0, 1.0, 0.0).normalized();
-  double previous_heading_change = 0.0;
-  for (double theta : {0.06, 0.03}) {
-    const Eigen::Quaterniond rot = heading * Eigen::AngleAxisd(theta, tilt_axis);
-    const Eigen::Vector3d down = Eigen::AngleAxisd(-theta, reference_axis) * kDown;
-    const auto used = fast_lio::levelledInsertionRotation(rot, down);
-    EXPECT_LE(angle(used.conjugate() * kDown, down), 1e-12);
-    const double heading_change = std::abs(yaw(used) - yaw(rot));
-    ASSERT_GT(heading_change, 0.0);
-    if (previous_heading_change > 0.0) {
-      EXPECT_GT(heading_change / previous_heading_change, 0.24);
-      EXPECT_LT(heading_change / previous_heading_change, 0.26);
-    }
-    previous_heading_change = heading_change;
-  }
-}
-
-TEST(ImuTiltReference, PriorMapAndUnavailableReferencePreserveQuaternionBytes)
-{
-  Eigen::Quaterniond rot(Eigen::AngleAxisd(0.25, Eigen::Vector3d::UnitY()));
-  rot.x() = -0.0;
-  ImuTiltReference tilt;
-  expectSameRotation(rot, fast_lio::insertionRotationFromImuTilt(rot, tilt, false, 0.0));
-  auto params = tiltParams();
-  tilt.initialise(kAccel, kZero, true, params);
-  ASSERT_TRUE(tilt.initialised());
-  expectSameRotation(rot, fast_lio::insertionRotationFromImuTilt(rot, tilt, true, 0.0));
-  params.window_s = 0.0;
-  tilt.initialise(kAccel, kZero, true, params);
-  ASSERT_FALSE(tilt.initialised());
-  expectSameRotation(rot, fast_lio::insertionRotationFromImuTilt(rot, tilt, false, 0.0));
-}
-
 // The measured vertical is the direction of G·up + b_a; the bias column is its derivative at zero bias, and the
 // prediction its first-order expansion.
 TEST(GravityAlignKinematics, LevellingBiasColumnIsTheDerivativeOfTheBiasedVertical)
@@ -349,6 +298,41 @@ TEST(GravityAlignKinematics, BiasedVerticalAtTruthLeavesOnlySecondOrderResidual)
     if (bias == horizontal)
       EXPECT_GT(legacy_residual, 0.5 * horizontal_ratio);
   }
+}
+
+// A levelling turns the attitude until the vertical it predicts is the measured one, so the attitude keeps what
+// tilted the measurement. The tilt a biased mean leaves is the one levelledTilt() describes, and over that
+// covariance the same levelling measures nothing but the mean's own error: at rest in one attitude, tilt and
+// accelerometer bias are one unknown.
+TEST(GravityAlignKinematics, ALevelledAttitudeKeepsTheTiltOfItsBiasAndALevellingSeesNoneOfIt)
+{
+  const Eigen::Vector3d up = Eigen::Vector3d(0.25, -0.11, 0.96).normalized();
+  const Eigen::Vector3d bias(0.03, -0.02, 0.05);
+  // The levelled attitude's vertical is the measured one; Exp(tilt) carries it to the true attitude's.
+  const Eigen::Vector3d levelled_up = (kG * up + bias).normalized();
+  const Eigen::AngleAxisd turn(Eigen::Quaterniond::FromTwoVectors(up, levelled_up));
+  const Eigen::Vector3d tilt = turn.angle() * turn.axis();
+  EXPECT_GT(tilt.norm(), 1e-3);
+  EXPECT_LT((tilt - up.cross(bias) / kG).norm(), 2.0 * bias.squaredNorm() / (kG * kG));
+
+  constexpr double kBiasVariance = 1e-3;
+  const Eigen::Matrix3d attitude = fast_lio::levellingAttitudeJacobian(up, Eigen::Vector3d::Zero(), kG);
+  const Eigen::Matrix3d of_bias = fast_lio::levellingBiasJacobian(up, kG);
+  const auto innovation = [&](const fast_lio::LevelledTilt & left) {
+    const Eigen::Matrix3d cross = attitude * left.tilt_bias * of_bias.transpose();
+    return Eigen::Matrix3d(attitude * left.tilt * attitude.transpose() + cross + cross.transpose() +
+                           kBiasVariance * of_bias * of_bias.transpose());
+  };
+  const fast_lio::LevelledTilt of_the_bias = fast_lio::levelledTilt(up, kBiasVariance, Eigen::Vector3d::Zero(), kG);
+  EXPECT_NEAR(of_the_bias.tilt.trace(), 2.0 * kBiasVariance / (kG * kG), 1e-18);
+  EXPECT_LT((of_the_bias.tilt * up).norm(), 1e-18) << "rotation about the vertical is not in it";
+  EXPECT_LT(innovation(of_the_bias).cwiseAbs().maxCoeff(), 1e-18);
+
+  const Eigen::Vector3d mean_variance(4e-6, 9e-6, 1e-6);
+  const Eigen::Matrix3d across = fast_lio::projectionAcross(up);
+  const Eigen::Matrix3d of_the_mean = across * mean_variance.asDiagonal() * across;
+  const fast_lio::LevelledTilt with_the_mean = fast_lio::levelledTilt(up, kBiasVariance, mean_variance, kG);
+  EXPECT_LT((innovation(with_the_mean) - of_the_mean).cwiseAbs().maxCoeff(), 1e-18);
 }
 
 TEST(GravityAlignKinematics, LevellingBiasColumnNullSpaceIsTheVertical)
@@ -562,18 +546,16 @@ TEST(ImuTiltReference, UnevenSampleIntervalsPreserveZeroNetAccelerationVertical)
   EXPECT_LE(angle(tilt.downBodyAt(1.0), kDown), 1e-12);
 }
 
-TEST(ImuTiltReference, InvalidationwithholdsInsertionAndReanchorsBeyondOutlierThreshold)
+TEST(ImuTiltReference, InvalidationReanchorsBeyondOutlierThreshold)
 {
-  // F1 (#461): after an unobserved IMU gap invalidates the reference, insertion falls back to rot and the next valid
-  // stationary window re-anchors even if the body turned > 30 deg (> 0.5 chord outlier gate) across the gap.
+  // F1 (#461): after an unobserved IMU gap invalidates the reference, the next valid stationary window re-anchors
+  // even if the body turned > 30 deg (> 0.5 chord outlier gate) across the gap.
   ImuTiltReference tilt;
   tilt.initialise(kAccel, kZero, true, tiltParams(), 10.0);
   ASSERT_TRUE(tilt.initialised());
   tilt.invalidate();
   EXPECT_FALSE(tilt.initialised());
   EXPECT_TRUE(tilt.active());
-  Eigen::Quaterniond rot(Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitY()));
-  expectSameRotation(rot, fast_lio::insertionRotationFromImuTilt(rot, tilt, false, 12.1));
 
   // Platform pitched 35 deg (2*sin(17.5 deg) = 0.601 > 0.5) while unobserved, then rests at the tilted attitude.
   const Eigen::Matrix3d world_to_tilted =

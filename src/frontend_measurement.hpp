@@ -10,7 +10,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <fstream>
+#include <robin_hood/robin_hood.h>
+#include <variant>
 #include <vector>
 
 #include "cached_plane.hpp"
@@ -22,7 +25,8 @@
 namespace lio_slam_core::fe_export_v2
 {
 class SpatialKeyframeManager;
-}
+class FixedMapSkfCompanion;
+}  // namespace lio_slam_core::fe_export_v2
 namespace fast_lio
 {
 struct FrameAnchorBlocks;
@@ -132,6 +136,39 @@ struct MeasurementScratch
   PointCloudXYZI corr_normvect{100000, 1};
 };
 
+/// Columns of a lidar row as the measurement model writes it: the pose and the lidar extrinsic. A configuration
+/// that holds the extrinsic fixed reduces the pose's columns alone.
+inline constexpr int kPoseAndExtrinsicDim = 12;
+
+/// The rows of one evaluation as the clustered update takes them (cluster_woodbury_solver.hpp): each row with the
+/// plane cluster of its fit, 0.30 m voxels of the fits' centres, and the keyframe that wrote its nearest map
+/// point. Only the solver of the configured width exists, from the first scan on (prepareScan). The buffers keep
+/// their storage between evaluations.
+struct MeasurementClusters
+{
+  using PoseSolver = lio_slam_core::ClusterWoodburySolver<6>;
+  using ExtrinsicSolver = lio_slam_core::ClusterWoodburySolver<kPoseAndExtrinsicDim>;
+  std::vector<lio_slam_core::ClusterLidarRow<6>> pose_rows;
+  std::vector<lio_slam_core::ClusterLidarRow<kPoseAndExtrinsicDim>> extrinsic_rows;
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes;
+  robin_hood::unordered_flat_map<lio_slam_core::VoxelClusterKey, std::size_t, lio_slam_core::VoxelClusterKeyHash>
+    cluster_of;
+  std::variant<std::monostate, PoseSolver, ExtrinsicSolver> solver;
+  std::size_t capacity = 0;
+  const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
+  lio_slam_core::HitKeyframePrior keyframes;
+  // A row matched a point of this session's map that no keyframe of the companion holds: the update treats that
+  // point as exact.
+  bool unanchored_rows = false;
+  // The export companion while a scan's update borrows it (lendKeyframes), holding the keyframes as of the last
+  // scan, and the scan's prediction over its live state: that carries the keyframes' covariance with the last
+  // scan's state to this scan's prior. Null: no row has a keyframe.
+  const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion = nullptr;
+  lio_slam_core::fe_export_v2::LiveStateMatrix scan_transition;
+  // The attitude the last evaluation's rows were linearised at.
+  Eigen::Quaterniond linearization_rot = Eigen::Quaterniond::Identity();
+};
+
 /// The lidar measurement model of the iterated update. The node holds one by value and binds it with
 /// init_dyn_share_context; the filter keeps its address until the node clears that binding, so it is neither copied
 /// nor moved.
@@ -163,6 +200,15 @@ public:
                 const MeasurementInputs & inputs,
                 const MeasurementOutputs & outputs);
 
+  /// The evaluations from here on name each row's keyframe in this companion, whose covariance scanTransition
+  /// carries to the filter's prior; null ends the loan, and no row has a keyframe.
+  void lendKeyframes(const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion,
+                     const lio_slam_core::fe_export_v2::LiveStateMatrix & scanTransition)
+  {
+    clusters_.companion = companion;
+    clusters_.scan_transition = scanTransition;
+  }
+
   const MeasurementTelemetry & telemetry() const { return telemetry_; }
   /// Each point's neighbours from its last search, for the map update.
   const std::vector<PointVector> & nearestPoints() const { return scratch_.Nearest_Points; }
@@ -181,14 +227,25 @@ public:
   /// kOk: the distinct write poses (WritePoseKey) among the neighbours of the last evaluation's effective points;
   /// 0 otherwise. For the [SCAN] trace, on the scan thread after the scan's update.
   std::size_t effectiveWritePoses() const;
+  /// Whether the last evaluation had a row whose map point no keyframe accounts for (MeasurementClusters).
+  bool unanchoredRows() const { return clusters_.unanchored_rows; }
+  /// The last evaluation's pose equations, whose hit_slots are the keyframes of the filter's update; null before
+  /// the first one and where the lidar extrinsic is estimated.
+  const lio_slam_core::SaturatedLidarNormalEquations<6> * poseEquations() const { return clusters_.pose_equations; }
+  /// The attitude the last evaluation's rows, and so the update's gain, were linearised at: a row's sensitivity
+  /// to the lidar extrinsic is its pose Jacobian turned by this attitude, not by the one the scan publishes.
+  const Eigen::Quaterniond & linearizationRotation() const { return clusters_.linearization_rot; }
   /// Reduces the last valid evaluation's rows to per-anchor blocks. out.mapGeneration is read: rows matched
   /// against another generation are not attributed to it (kMapGenerationChanged, no rows, no blocks).
   void collectCompanionLidarWitness(const lio_slam_core::fe_export_v2::SpatialKeyframeManager & manager,
                                     FrameAnchorBlocks & out) const;
 
 private:
+  void reduceToClusters(const state_ikfom & state, esekfom::dyn_share_datastruct<double> & data, int rows);
+
   const FrontendParams & params_;
   MeasurementScratch scratch_;
+  MeasurementClusters clusters_;
   MeasurementTelemetry telemetry_;
   rclcpp::Clock spectrum_clock_{RCL_STEADY_TIME};  // throttles the [DEGEN-SPECTRUM] trace
 };

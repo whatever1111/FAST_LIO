@@ -27,6 +27,8 @@ STREAM_CONTRACT = {
     for stream, burst in (("imu", "1000"), ("wheel_twist", "2000"))
     for term, value in (("rate_max_hz", "1.0"), ("burst", burst), ("lateness_ms", "0.0"))
 }
+# What the subject refuses to start without: those, and the lidar's range and angle noise.
+STARTUP_CONTRACT = STREAM_CONTRACT | {"lidar_noise.range_sigma_m": "0.015", "lidar_noise.angle_sigma_deg": "0.05003"}
 
 
 class ImuStream:
@@ -119,7 +121,7 @@ def test_frontend_idle_and_restart(tmp_path):
             "mapping.extrinsic_R": "[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]",
             "publish.frontend_clock_domain": "fixture_sensor_epoch_1",
             "pcd_save.pcd_save_en": "false",
-            **STREAM_CONTRACT,
+            **STARTUP_CONTRACT,
         }
         if enabled:
             parameters["publish.frontend_observation"] = "true"

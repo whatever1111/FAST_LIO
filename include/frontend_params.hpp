@@ -2,6 +2,7 @@
 
 #include <Eigen/Core>
 
+#include <fast_lio_interfaces/fe_export_v2/cluster_plane_uncertainty.hpp>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,10 +54,8 @@ struct FrontendParams
   double gravity_align_accel_tol = 0.05;  // |‖a‖−g|/g must be below this (low-linear-accel gate)
   double gravity_align_gyro_tol = 0.35;   // rad/s; skip during fast turns (lever-arm safety)
   // 2026-08-31 additions (m20_0831 doorway pitch anatomy):
-  double gravity_align_window_s = 0.0;   // [L2] >0: measurement = window-mean specific force
-  double gravity_align_mag_ref = 0.0;    // magnitude-gate anchor; 0 = IMU-init g (biased if init in motion)
-  double gravity_align_grav_leak = 1.0;  // [v4] per-engaged-scan multiplicative variance leak on the S2
-                                         // gravity block (fading memory); 1.0 = off
+  double gravity_align_window_s = 0.0;  // [L2] >0: measurement = window-mean specific force
+  double gravity_align_mag_ref = 0.0;   // magnitude-gate anchor; 0 = IMU-init g (biased if init in motion)
   // [v6] Kinematic compensation of the levelling measurement (gravity_align_kinematics.hpp):
   // f = dv_b/dt + ω×v_b − Rᵀg + b_a, and only the ω×v_b term was subtracted. The window mean
   // of dv_b/dt is (v_b(end) − v_b(start))/span — 4-7° of lean at a doorway stop/start on the
@@ -79,13 +78,10 @@ struct FrontendParams
   // FP. The 1 s specific-force mean then leans 5-12° with the stop/start and no compensation can
   // remove it (docs/PGO_LOOP_TUNING.md §7.3-7.4). The prior is withheld there; the attitude rides on
   // the gyro (0.1-1° over such a window) instead of being levelled onto acceleration.
-  // [v7] The sigma is the measurement's own error (gravity_align_kinematics.hpp levellingSigma) —
-  // noise_static at rest, noise_moving while moving; the attitude covariance decides the rest.
+  // [v7] The sigma is the measurement's own error (gravity_align_kinematics.hpp levellingSigma): the prior is
+  // taken at rest only, with noise_static; the attitude covariance decides the rest.
   double gravity_align_noise_static =
     0.008;  // rad-equivalent; the specific-force mean is exact at rest (0.06° measured)
-  double gravity_align_noise_moving = 0.045;  // ≈2.6°: the gait floor of a compensated 1 s mean while walking
-  double gravity_align_grav_cap_deg = 3.0;    // [v4] leak cap: grav tangent std ceiling (deg) — bounds how far
-                                              // the gravity state may be steered per run
 
   // [diag] per-correspondence dump (corr_dump_en, corr_dump_windows "t1:t2,t3:t4" in lidar_end_time seconds):
   // inside a window every iEKF iteration writes one row per effective correspondence (every point on the
@@ -252,5 +248,10 @@ struct FrontendParams
     double tau_s = 0.0;
   };
   CalibrationLedger fe_calibration_ledger;
+
+  // The variance of every lidar row: the lidar's stated range and angle noise (lidar_noise.*) and the ledger's
+  // extrinsic translation sigma. FrontendParameters derives it and refuses a configuration that states none; a
+  // fixture that fills this struct itself keeps the type's values.
+  lio_slam_core::PhysicalPointNoiseParams lidar_noise;
 };
 }  // namespace fast_lio

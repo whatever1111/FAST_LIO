@@ -408,6 +408,14 @@ void setStreamContract(ParameterCase & c)
     setOverride(c, parameter);
 }
 
+// The lidar's range and angle noise has no default: a profile states its own sensor's, and the node refuses to start
+// without it. A case that takes no calibrated profile gives the node fixtures' values.
+void setLidarNoise(ParameterCase & c)
+{
+  for (const auto & parameter : fast_lio_test::fixtureLidarNoiseForTest())
+    setOverride(c, parameter);
+}
+
 // The two extrinsics have empty defaults, and the constructor indexes both without a size check
 // (VEC_FROM_ARRAY(extrinT), MAT_FROM_ARRAY(extrinR)): with the declared defaults it reads past two empty vectors.
 // That is not a configuration a case can record, so every case that does not take them from a profile gives the
@@ -421,6 +429,7 @@ ParameterCase overridesCase(const std::string & name, Expect expect)
   setOverride(
     c, rclcpp::Parameter("mapping.extrinsic_R", std::vector<double>{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}));
   setStreamContract(c);
+  setLidarNoise(c);
   return c;
 }
 
@@ -432,6 +441,15 @@ ParameterCase profileCase(const std::string & name, const std::string & file, co
   c.params_file = file;
   c.applied.emplace_back("common.lid_topic", quote(lidar_topic));
   setStreamContract(c);
+  return c;
+}
+
+// A profile recorded before profiles stated their lidar's noise: its file as it was, with the node fixtures' values.
+ParameterCase
+uncalibratedProfileCase(const std::string & name, const std::string & file, const std::string & lidar_topic)
+{
+  ParameterCase c = profileCase(name, file, lidar_topic);
+  setLidarNoise(c);
   return c;
 }
 
@@ -1186,26 +1204,26 @@ TEST(FrontendParameterContract, ProfileM20)
 
 TEST(FrontendParameterContract, ProfileXswHesai)
 {
-  checkCase(profileCase("profile_xsw_hesai", "config/xsw_hesai.yaml", "/hesai210/original"));
+  checkCase(uncalibratedProfileCase("profile_xsw_hesai", "config/xsw_hesai.yaml", "/hesai210/original"));
 }
 
 TEST(FrontendParameterContract, ProfileGiant)
 {
-  checkCase(profileCase("profile_giant", "config/giant.yaml", "/rs_velo/points"));
+  checkCase(uncalibratedProfileCase("profile_giant", "config/giant.yaml", "/rs_velo/points"));
 }
 
 // The parent repository's other merged profiles, made the way the M20 snapshot was (test/frontend_contract/README.md
 // gives their sources, command and hashes). profile_giant and profile_xsw_hesai stay: they are this package's own
-// configuration files.
+// configuration files. Neither they nor the two giant snapshots state a lidar noise.
 TEST(FrontendParameterContract, MergedGiantAllpoint)
 {
-  checkCase(
-    profileCase("merged_giant_allpoint", "test/frontend_contract/giant_allpoint_laser_mapping.yaml", "/lio/points"));
+  checkCase(uncalibratedProfileCase(
+    "merged_giant_allpoint", "test/frontend_contract/giant_allpoint_laser_mapping.yaml", "/lio/points"));
 }
 
 TEST(FrontendParameterContract, MergedGiant)
 {
-  checkCase(profileCase("merged_giant", "test/frontend_contract/giant_laser_mapping.yaml", "/lio/points"));
+  checkCase(uncalibratedProfileCase("merged_giant", "test/frontend_contract/giant_laser_mapping.yaml", "/lio/points"));
 }
 
 TEST(FrontendParameterContract, MergedGiantHesaiFp)
@@ -1233,17 +1251,17 @@ TEST(FrontendParameterContract, TypedProfileM20)
 
 TEST(FrontendParameterContract, TypedMergedGiantAllpoint)
 {
-  checkCase(typedCase(profileCase("typed_merged_giant_allpoint",
-                                  "test/frontend_contract/giant_allpoint_laser_mapping.yaml",
-                                  "/lio/points"),
+  checkCase(typedCase(uncalibratedProfileCase("typed_merged_giant_allpoint",
+                                              "test/frontend_contract/giant_allpoint_laser_mapping.yaml",
+                                              "/lio/points"),
                       "typed_merged_giant_allpoint"));
 }
 
 TEST(FrontendParameterContract, TypedMergedGiant)
 {
-  checkCase(
-    typedCase(profileCase("typed_merged_giant", "test/frontend_contract/giant_laser_mapping.yaml", "/lio/points"),
-              "typed_merged_giant"));
+  checkCase(typedCase(
+    uncalibratedProfileCase("typed_merged_giant", "test/frontend_contract/giant_laser_mapping.yaml", "/lio/points"),
+    "typed_merged_giant"));
 }
 
 TEST(FrontendParameterContract, TypedMergedGiantHesaiFp)
@@ -1524,6 +1542,41 @@ TEST(FrontendParameterContract, InfSchurRidge)
   checkRefused("inf_schur_ridge",
                "degeneracy_schur_ridge",
                {rclcpp::Parameter("degeneracy_schur_ridge", std::numeric_limits<double>::infinity())});
+}
+
+// A configuration that states no lidar noise: the node refuses to start and names the parameter, rather than
+// weighting its rows with a value no sensor was measured to have.
+TEST(FrontendParameterContract, LidarNoiseMissing)
+{
+  ParameterCase c = overridesCase("lidar_noise_missing", Expect::kRejected);
+  c.overrides.erase(std::remove_if(c.overrides.begin(),
+                                   c.overrides.end(),
+                                   [](const rclcpp::Parameter & parameter) {
+                                     return parameter.get_name().rfind("lidar_noise.", 0) == 0;
+                                   }),
+                    c.overrides.end());
+  std::string record;
+  checkCase(c, &record);
+  expectRefused(record, "missing physical provenance: lidar_noise.range_sigma_m");
+}
+
+// The levelling corrects the attitude at rest and nothing else: the two keys of the gravity block's fading memory
+// and the sigma of a levelling in motion are no parameters, so overrides that set them construct the node without
+// a parameter or an effective value of theirs.
+TEST(FrontendParameterContract, RetiredGravityAlignKeysAreNotParameters)
+{
+  const std::vector<rclcpp::Parameter> retired = {rclcpp::Parameter("gravity_align_grav_leak", 1.05),
+                                                  rclcpp::Parameter("gravity_align_grav_cap_deg", 8.0),
+                                                  rclcpp::Parameter("gravity_align_noise_moving", 0.045)};
+  ParameterCase c = overridesCase("retired_gravity_align_keys_not_parameters", Expect::kConstructed);
+  for (const auto & parameter : retired)
+    setOverride(c, parameter);
+  std::string record;
+  checkCase(c, &record);
+  for (const auto & parameter : retired) {
+    EXPECT_EQ(record.find("\nparam " + parameter.get_name() + " "), std::string::npos) << parameter.get_name();
+    EXPECT_TRUE(effectiveValue(record, parameter.get_name()).empty()) << parameter.get_name();
+  }
 }
 
 // The normal-noise floor is no part of the front end: none of its keys is a parameter, so overrides that would have

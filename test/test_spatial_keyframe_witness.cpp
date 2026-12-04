@@ -677,13 +677,16 @@ TEST(ExportProducerSetup, AFixedExtrinsicIsExportedAgainstTheLedgerItIsHeldAt)
   ExportProducerSetup setup;
   setup.clockDomain = "m20_fe_sensor";
 
-  // Without a ledger the export names no parameter. The companion is not handed the filter's measurement
-  // updates, and its configuration says so.
+  // Without a ledger the export names no parameter. While the filter estimates the lidar extrinsic the
+  // companion is not handed its measurement updates, and its configuration says so.
+  setup.extrinsicEstimated = true;
+  EXPECT_FALSE(exportCompanionConfig(setup, keyframes).liveSourcesWitnessed);
+  setup.extrinsicEstimated = false;
   const fe::CompanionConfig bare = exportCompanionConfig(setup, keyframes);
   EXPECT_EQ(bare.clockDomain, setup.clockDomain);
   EXPECT_EQ(bare.thetaCols, 0U);
   EXPECT_TRUE(bare.thetaLayout.empty());
-  EXPECT_FALSE(bare.liveSourcesWitnessed);
+  EXPECT_TRUE(bare.liveSourcesWitnessed);
   EXPECT_EQ(bare.mapInsertionMode, fe::MapInsertionPoseMode::kMainFilterPose);
   // The pose Jacobian the scan thread hands over turns the filter's body-frame attitude error with the
   // scan's own rotation.
@@ -700,6 +703,7 @@ TEST(ExportProducerSetup, AFixedExtrinsicIsExportedAgainstTheLedgerItIsHeldAt)
   EXPECT_EQ(group.kind, fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
   EXPECT_EQ(group.colOffset, 0U);
   EXPECT_EQ(group.colDim, fe::kPoseTangentDim);
+  EXPECT_EQ(group.relationship, fe::SourceRelationship::kKnown);
   EXPECT_EQ(group.calibrationRef, fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic, digest));
 
   setup.fixedExtrinsicLedgerDigest = "not a digest";

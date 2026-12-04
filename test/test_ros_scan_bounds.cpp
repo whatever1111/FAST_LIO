@@ -37,11 +37,13 @@ namespace
 // The class name RCLCPP_COMPONENTS_REGISTER_NODE(LaserMappingNode) registers.
 constexpr const char * kLaserMappingFactory = "rclcpp_components::NodeFactoryTemplate<LaserMappingNode>";
 
-// The overrides with the node fixtures' input source contracts appended.
+// The overrides with the node fixtures' input source contracts and lidar noise appended.
 std::vector<rclcpp::Parameter> withStreamContract(std::vector<rclcpp::Parameter> overrides)
 {
   const auto contract = fast_lio_test::streamContractForTest();
   overrides.insert(overrides.end(), contract.begin(), contract.end());
+  const auto noise = fast_lio_test::fixtureLidarNoiseForTest();
+  overrides.insert(overrides.end(), noise.begin(), noise.end());
   return overrides;
 }
 

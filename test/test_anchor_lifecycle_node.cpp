@@ -727,8 +727,7 @@ public:
     if (error.empty() && scenario_.external_pose_ack >= 0) {
       pollfd ack{scenario_.external_pose_ack, POLLIN, 0};
       char received = 0;
-      if (::poll(&ack, 1, static_cast<int>(kReceiptWaitNs / 1000000)) != 1 || ::read(ack.fd, &received, 1) != 1 ||
-          received != 'P')
+      if (!spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }) || ::read(ack.fd, &received, 1) != 1 || received != 'P')
         error = "independent DDS observer did not acknowledge a legal legacy and typed pose";
     }
     for (std::size_t i = 0; error.empty() && i < scenario_.steps.size(); ++i)
@@ -2968,7 +2967,8 @@ Scenario parkedPriorThenLateReset()
 
 std::string priorMapPath()
 {
-  return std::string(FASTLIO_ANCHOR_NODE_SCRATCH) + "/test_anchor_lifecycle_node_prior.pcd";
+  return std::string(FASTLIO_ANCHOR_NODE_SCRATCH) + "/test_anchor_lifecycle_node_prior." +
+         std::to_string(static_cast<long>(::getpid())) + ".pcd";
 }
 
 // The plane the fixture's scans see, a little wider, as a prior map in its own frame.
@@ -7813,10 +7813,13 @@ TEST(AnchorLifecycleReference, FaultExitEndsTheScanWithAnIndependentDdsObserver)
       auto acknowledge = [&] {
         if (acknowledged)
           return;
-        for (auto stamp : legacy) {
-          if (typed.count(stamp)) {
-            acknowledged = ::write(ack[1], "P", 1) == 1;
-            return;
+        for (auto legacy_ns : legacy) {
+          const auto key = msKey(legacy_ns * 1e-9);
+          for (auto typed_ns : typed) {
+            if (msKey(typed_ns * 1e-9) == key) {
+              acknowledged = ::write(ack[1], "P", 1) == 1;
+              return;
+            }
           }
         }
       };

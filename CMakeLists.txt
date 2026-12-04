@@ -271,6 +271,7 @@ function(fastlio_test_sanitizer_select test target)
 endfunction()
 
 if(BUILD_TESTING)
+  set(FASTLIO_TEST_RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/test/run_test_own_domain.py")
   option(FASTLIO_CUSTODY_LIBRARIES_ONLY
     "Allow building the custody test libraries without building the production mapping targets first" OFF)
 
@@ -368,11 +369,9 @@ if(BUILD_TESTING)
     # Each executable creates one component; production globals outlive a node.
     foreach(scan_test test_ros_scan_bounds test_ros_imu_fault test_ros_pcd_writer)
       string(REGEX REPLACE "^test_" "" scan_receipt "${scan_test}")
-      ament_add_gtest(${scan_test} test/test_ros_scan_bounds.cpp TIMEOUT 240)
+      ament_add_gtest(${scan_test} test/test_ros_scan_bounds.cpp
+        RUNNER "${FASTLIO_TEST_RUNNER}" TIMEOUT 240)
       fastlio_test_sanitize(${scan_test})
-      # Both fixtures use the broker's ROS domain and the real /Odometry endpoint.
-      # Serialize their processes rather than allocating an unleased test domain.
-      set_tests_properties(${scan_test} PROPERTIES RUN_SERIAL TRUE)
       target_include_directories(${scan_test} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/test ${PCL_INCLUDE_DIRS})
@@ -427,11 +426,12 @@ if(BUILD_TESTING)
       ament_add_test(${anchor_node_test}
         COMMAND "$<TARGET_FILE:test_anchor_lifecycle_node>"
           "--gtest_filter=${anchor_node_suite}.*:AnchorNodeEntries.*" "--gtest_output=xml:${anchor_node_result}"
+        RUNNER "${FASTLIO_TEST_RUNNER}"
         OUTPUT_FILE "${CMAKE_BINARY_DIR}/ament_cmake_gtest/${anchor_node_test}.txt"
         RESULT_FILE "${anchor_node_result}"
         TIMEOUT ${anchor_node_timeout})
       set_tests_properties(${anchor_node_test} PROPERTIES
-        REQUIRED_FILES "$<TARGET_FILE:test_anchor_lifecycle_node>" LABELS "gtest" RUN_SERIAL TRUE)
+        REQUIRED_FILES "$<TARGET_FILE:test_anchor_lifecycle_node>" LABELS "gtest")
     endforeach()
     string(REPLACE ";" ":" anchor_node_suites "${anchor_node_suites}")
     target_include_directories(test_anchor_lifecycle_node PRIVATE
@@ -453,7 +453,8 @@ if(BUILD_TESTING)
     foreach(capacity_case negative zero small)
       # Direct linking and ClassLoader must resolve the same physical build DSO.
       # APPEND_LIBRARY_DIRS would leave the installed copy ahead of this directory.
-      ament_add_gtest(test_ivox_node_capacity_${capacity_case} test/test_ivox_node_capacity.cpp TIMEOUT 30
+      ament_add_gtest(test_ivox_node_capacity_${capacity_case} test/test_ivox_node_capacity.cpp
+        RUNNER "${FASTLIO_TEST_RUNNER}" TIMEOUT 30
         ENV "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fastlio_mapping_component>:$ENV{LD_LIBRARY_PATH}")
       target_include_directories(test_ivox_node_capacity_${capacity_case} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include ${PCL_INCLUDE_DIRS})
@@ -508,31 +509,55 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
         rosidl_target_interfaces(${contract_target} ${PROJECT_NAME} "rosidl_typesupport_cpp")
       endif()
     endforeach()
-    # "CTest entry:executable:gtest suite:timeout in seconds". Every case forks a child that activates the component
-    # on the broker's ROS domain with its real topics and services: the entries run serially.
+    # Disjoint union shards for FrontendPipelineContract (24 cases) and FrontendPipelineWorker (4 cases).
+    # The final shard of each suite uses GTest's '-' exclusion of the preceding shards so any newly added
+    # TEST() in that suite automatically lands in the catch-all shard with zero duplicate or dropped cases.
+    set(_pipeline_s0
+      "FrontendPipelineContract.Match:FrontendPipelineContract.TypedMatch:FrontendPipelineContract.ParkedPriorAndReset:FrontendPipelineContract.PinAndReset:FrontendPipelineContract.ScanDrops:FrontendPipelineContract.ImuCoverageGap:FrontendPipelineContract.ImuInvalidAndScanHole:FrontendPipelineContract.ImuFatal:FrontendPipelineContract.InputEpoch")
+    set(_pipeline_s1 "FrontendPipelineContract.Accounting*")
+    set(_pipeline_s2
+      "FrontendPipelineContract.Measurement*:FrontendPipelineContract.GroundSceneRowsKeepTheirFittedNormals:FrontendPipelineContract.KalmanChannelsLidarRowsEndWithThePosteriorVelocityCovariance")
+    set(_pipeline_s3 "FrontendPipelineContract.*-${_pipeline_s0}:${_pipeline_s1}:${_pipeline_s2}")
+
+    set(_worker_s0 "FrontendPipelineWorker.AsyncMapDelayAndReset:FrontendPipelineWorker.Accounting*")
+    set(_worker_s1 "FrontendPipelineWorker.EntryViewRecoveryRecordsWhatTheSynchronousPathRecords")
+    set(_worker_s2 "FrontendPipelineWorker.*-${_worker_s0}:${_worker_s1}")
+
+    # "CTest entry;executable;gtest filter;timeout in seconds". Every entry runs inside its own
+    # domain_coordinator ROS_DOMAIN_ID via FASTLIO_TEST_RUNNER, which forked children inherit.
     foreach(contract_entry
-        "test_frontend_parameter_contract_node:test_frontend_parameter_contract_node:FrontendParameterContract:600"
-        "test_frontend_pipeline_contract_node:test_frontend_pipeline_contract_node:FrontendPipelineContract:900"
-        "test_frontend_pipeline_wheel_endpoint_node:test_frontend_pipeline_contract_node:WheelInput:120"
-        "test_frontend_pipeline_contract_node_worker:test_frontend_pipeline_contract_node:FrontendPipelineWorker:600")
-      string(REPLACE ":" ";" contract_entry "${contract_entry}")
+        "test_frontend_parameter_contract_node|test_frontend_parameter_contract_node|FrontendParameterContract.*|600"
+        "test_frontend_pipeline_contract_node_shard0|test_frontend_pipeline_contract_node|${_pipeline_s0}|450"
+        "test_frontend_pipeline_contract_node_shard1|test_frontend_pipeline_contract_node|${_pipeline_s1}|450"
+        "test_frontend_pipeline_contract_node_shard2|test_frontend_pipeline_contract_node|${_pipeline_s2}|450"
+        "test_frontend_pipeline_contract_node_shard3|test_frontend_pipeline_contract_node|${_pipeline_s3}|450"
+        "test_frontend_pipeline_wheel_endpoint_node|test_frontend_pipeline_contract_node|WheelInput.*|120"
+        "test_frontend_pipeline_contract_node_worker_shard0|test_frontend_pipeline_contract_node|${_worker_s0}|600"
+        "test_frontend_pipeline_contract_node_worker_shard1|test_frontend_pipeline_contract_node|${_worker_s1}|600"
+        "test_frontend_pipeline_contract_node_worker_shard2|test_frontend_pipeline_contract_node|${_worker_s2}|600")
+      string(REPLACE "|" ";" contract_entry "${contract_entry}")
       list(GET contract_entry 0 contract_test)
       list(GET contract_entry 1 contract_target)
-      list(GET contract_entry 2 contract_suite)
+      list(GET contract_entry 2 contract_filter)
       list(GET contract_entry 3 contract_timeout)
       set(contract_result "${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/${contract_test}.gtest.xml")
       ament_add_test(${contract_test}
         COMMAND "$<TARGET_FILE:${contract_target}>"
-          "--gtest_filter=${contract_suite}.*" "--gtest_output=xml:${contract_result}"
+          "--gtest_filter=${contract_filter}" "--gtest_output=xml:${contract_result}"
+        RUNNER "${FASTLIO_TEST_RUNNER}"
         OUTPUT_FILE "${CMAKE_BINARY_DIR}/ament_cmake_gtest/${contract_test}.txt"
         RESULT_FILE "${contract_result}"
         TIMEOUT ${contract_timeout}
         ${frontend_contract_skip})
       set_tests_properties(${contract_test} PROPERTIES
-        REQUIRED_FILES "$<TARGET_FILE:${contract_target}>" LABELS "gtest" RUN_SERIAL TRUE)
+        REQUIRED_FILES "$<TARGET_FILE:${contract_target}>" LABELS "gtest")
     endforeach()
-    # The pipeline scenario with the map worker on, and the reset that joins it.
-    fastlio_test_sanitizer_select(test_frontend_pipeline_contract_node_worker test_frontend_pipeline_contract_node)
+    # The pipeline scenarios with the map worker on, and the reset that joins it.
+    foreach(worker_shard 0 1 2)
+      fastlio_test_sanitizer_select(
+        test_frontend_pipeline_contract_node_worker_shard${worker_shard}
+        test_frontend_pipeline_contract_node)
+    endforeach()
     if(FASTLIO_TEST_SANITIZER)
       get_property(sanitizer_tests GLOBAL PROPERTY FASTLIO_TEST_SANITIZER_MANIFEST)
       string(REPLACE ";" "\n" sanitizer_tests "${sanitizer_tests}")
@@ -550,8 +575,10 @@ ${sanitizer_tests}
   target_include_directories(test_correspondence_compaction PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                              ${PCL_INCLUDE_DIRS})
   target_link_libraries(test_correspondence_compaction ${PCL_LIBRARIES})
-  ament_add_pytest_test(test_frontend_observation_node test/test_frontend_observation_node.py TIMEOUT 90)
+  ament_add_pytest_test(test_frontend_observation_node test/test_frontend_observation_node.py
+    RUNNER "${FASTLIO_TEST_RUNNER}" TIMEOUT 90)
   ament_add_pytest_test(test_frontend_observation_scan_node test/test_frontend_observation_scan_node.py
+    RUNNER "${FASTLIO_TEST_RUNNER}"
     TIMEOUT 120
     ENV FASTLIO_SCAN_CONTRACT_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/test_results/fast_lio/scan_contract)
   ament_add_gtest(test_frontend_observation test/test_frontend_observation.cpp)
@@ -609,7 +636,9 @@ ${sanitizer_tests}
   target_include_directories(test_imu_static_init_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   ament_add_gtest(test_plane_fit test/test_plane_fit.cpp)
   ament_add_gtest(test_simple_update_tangent test/test_simple_update_tangent.cpp)
-  ament_add_gtest(test_imu_process_validity test/test_imu_process_validity.cpp src/frontend_parameters_ros.cpp)
+  ament_add_gtest(test_imu_process_validity
+    test/test_imu_process_validity.cpp src/frontend_parameters_ros.cpp
+    RUNNER "${FASTLIO_TEST_RUNNER}")
   ament_add_gtest(test_imu_0906_timing test/test_imu_0906_timing.cpp TIMEOUT 240)
   target_compile_definitions(test_imu_0906_timing PRIVATE
     FASTLIO_0906_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/test/m20_0906_scan_timing.txt")

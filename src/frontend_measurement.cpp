@@ -212,12 +212,11 @@ void matchPoints(fast_lio::MeasurementScratch & scratch,
     point_world.z = p_global(2);
     point_world.intensity = point_body.intensity;
 
-    std::vector<float> pointSearchSqDis(NUM_MATCH_POINTS);
-
     auto & points_near = scratch.Nearest_Points[i];
 
     auto & cached_plane = scratch.plane_cache[i];
     if (searching) {
+      std::vector<float> & pointSearchSqDis = scratch.nearest_sq_dist[i];
       // A failed search/fit must not leave the previous neighbourhood usable.
       cached_plane.invalidate();
       if (scratch.identity_status == fast_lio::MapIdentityStatus::kOk)
@@ -310,7 +309,8 @@ void compactRows(fast_lio::MeasurementScratch & scratch,
                  const fast_lio::MeasurementOutputs & outputs)
 {
   outputs.effective_rows = 0;
-  bool firstSelected = true;
+  scratch.selected_raw_indices.clear();
+  scratch.selected_raw_indices.reserve(static_cast<std::size_t>(inputs.point_count));
   if (inputs.degeneracy_debug) {
     std::fill(std::begin(telemetry.res_bin_n), std::end(telemetry.res_bin_n), 0);
     std::fill(std::begin(telemetry.res_bin_ss), std::end(telemetry.res_bin_ss), 0.0);
@@ -325,10 +325,6 @@ void compactRows(fast_lio::MeasurementScratch & scratch,
     scratch.laserCloudOri,
     scratch.corr_normvect,
     [&](std::size_t i) {
-      if (firstSelected) {
-        scratch.selected_raw_indices.clear();
-        firstSelected = false;
-      }
       scratch.selected_raw_indices.push_back(static_cast<std::uint32_t>(i));
       scratch.total_residual += scratch.res_last[i];
       if (inputs.degeneracy_debug) {
@@ -559,34 +555,98 @@ namespace fast_lio
 {
 namespace
 {
-// Later invalid iEKF iterations can replace the live neighbour cache. Keep only the five fitted
-// supports of each selected row, with the pose that generated that row.
-void saveCommittedWitness(MeasurementScratch & scratch, const MeasurementInputs & inputs, const state_ikfom & state)
+// An evaluation that searches writes every point's neighbours, identities and plane anew. Where the live ones
+// are the last valid evaluation's, they move to the held storage first and the search fills what was held.
+void holdCommittedSupports(MeasurementScratch & scratch)
+{
+  if (!scratch.committed || scratch.committed_supports_held)
+    return;
+  scratch.Nearest_Points.swap(scratch.held_points);
+  scratch.Nearest_Identities.swap(scratch.held_identities);
+  scratch.plane_cache.swap(scratch.held_planes);
+  scratch.committed_supports_held = true;
+}
+
+// Two clouds exchange their points; none is copied.
+void exchangePoints(PointCloudXYZI & a, PointCloudXYZI & b)
+{
+  a.points.swap(b.points);
+  std::swap(a.width, b.width);
+  std::swap(a.height, b.height);
+}
+
+// Every evaluation compacts its rows anew, and one that selects none leaves them empty: the last valid
+// evaluation's move to the held storage first.
+void holdCommittedRows(MeasurementScratch & scratch)
+{
+  if (!scratch.committed || scratch.committed_rows_held)
+    return;
+  scratch.selected_raw_indices.swap(scratch.held_raw_indices);
+  exchangePoints(scratch.laserCloudOri, scratch.held_cloud_ori);
+  exchangePoints(scratch.corr_normvect, scratch.held_normvect);
+  scratch.committed_rows_held = true;
+}
+
+// The pose the scan's update starts from is the one its first evaluation is at (MeasurementClusters::prior_pos).
+void readPriorPose(MeasurementClusters & clusters, const state_ikfom & state)
+{
+  if (clusters.prior_pose_read)
+    return;
+  clusters.prior_pos = state.pos;
+  clusters.prior_to_body = state.rot.toRotationMatrix().transpose();
+  clusters.prior_pose_read = true;
+}
+
+// This evaluation is the scan's last valid one so far: its rows and supports are the live ones, with the pose
+// and the map generation they were matched at.
+void commitWitness(MeasurementScratch & scratch, const MeasurementInputs & inputs, const state_ikfom & state)
 {
   scratch.linearPos = state.pos;
   scratch.linearRot = state.rot.toRotationMatrix();
   scratch.linearExtrinsicPos = state.offset_T_L_I;
   scratch.linearExtrinsicRot = state.offset_R_L_I.toRotationMatrix();
   scratch.linearMapGeneration = mapGeneration(inputs.map).value_or(0);
-  scratch.committedRows.resize(scratch.selected_raw_indices.size());
-  scratch.witnessBoundsValid = true;
-  for (std::size_t r = 0; r < scratch.committedRows.size(); ++r) {
-    const auto i = scratch.selected_raw_indices[r];
-    auto & row = scratch.committedRows[r];
-    if (scratch.Nearest_Points[i].size() < row.points.size() || scratch.Nearest_Identities[i].size() < row.ids.size()) {
-      scratch.witnessBoundsValid = false;
-      return;
+  scratch.committed = true;
+  scratch.committed_rows_held = false;
+  scratch.committed_supports_held = false;
+}
+
+// The last valid evaluation's rows and supports, wherever they stand: row r is the compacted row r, the one
+// buildRows turned into the filter's row r, of the scan point raw[r], whose supports are those of that point.
+struct CommittedWitness
+{
+  const std::vector<std::uint32_t> & raw;
+  const PointCloudXYZI & body;     // the rows' points, body frame
+  const PointCloudXYZI & normals;  // the rows' normals as the filter read them, the residual in intensity
+  const std::vector<PointVector> & points;
+  const std::vector<std::vector<MapPointIdentity>> & identities;
+  const MeasurementScratch::PlaneCache & planes;
+
+  explicit CommittedWitness(const MeasurementScratch & scratch)
+      : raw(scratch.committed_rows_held ? scratch.held_raw_indices : scratch.selected_raw_indices),
+        body(scratch.committed_rows_held ? scratch.held_cloud_ori : scratch.laserCloudOri),
+        normals(scratch.committed_rows_held ? scratch.held_normvect : scratch.corr_normvect),
+        points(scratch.committed_supports_held ? scratch.held_points : scratch.Nearest_Points),
+        identities(scratch.committed_supports_held ? scratch.held_identities : scratch.Nearest_Identities),
+        planes(scratch.committed_supports_held ? scratch.held_planes : scratch.plane_cache)
+  {}
+
+  // Every row has the supports its plane was fitted to, each with its identity.
+  bool supported() const
+  {
+    for (const std::uint32_t point : raw) {
+      if (points[point].size() < NUM_MATCH_POINTS || identities[point].size() < NUM_MATCH_POINTS)
+        return false;
     }
-    row.body = inputs.body.points[i].getVector3fMap().cast<double>();
-    // The compacted row r, the one buildRows turns into the filter's row r.
-    row.actualNormal = scratch.corr_normvect.points[r].getVector3fMap().cast<double>();
-    row.residual = scratch.res_last[i];
-    row.fit = *scratch.plane_cache[i].eigen();
-    for (std::size_t j = 0; j < row.points.size(); ++j) {
-      row.points[j] = scratch.Nearest_Points[i][j].getVector3fMap().cast<double>();
-      row.ids[j] = scratch.Nearest_Identities[i][j];
-    }
+    return true;
   }
+};
+
+std::size_t committedRowCount(const MeasurementScratch & scratch)
+{
+  if (!scratch.committed)
+    return 0;
+  return (scratch.committed_rows_held ? scratch.held_raw_indices : scratch.selected_raw_indices).size();
 }
 
 struct WitnessPartition
@@ -611,14 +671,29 @@ struct WitnessPartition
   }
 };
 
+// Row r against its five supports, which are read where they stand. The row's normal is the filter's own: the
+// float coefficients, not renormalised.
 void reduceWitnessRow(const MeasurementScratch & scratch,
-                      const CommittedWitnessRow & row,
+                      const CommittedWitness & witness,
+                      std::size_t r,
                       const fe::SpatialKeyframeManager & manager,
                       WitnessPartition & part)
 {
-  const Eigen::Vector3d arm = scratch.linearExtrinsicRot * row.body + scratch.linearExtrinsicPos;
-  const WitnessRowTerms terms =
-    witnessRowTerms(row.points, row.fit, row.actualNormal, arm, scratch.linearRot, scratch.linearPos);
+  const std::uint32_t point = witness.raw[r];
+  const PointType & normal = witness.normals.points[r];
+  const double residual = std::abs(normal.intensity);
+  const auto & ids = witness.identities[point];
+  TlsSupport5 points;
+  for (std::size_t j = 0; j < points.size(); ++j)
+    points[j] = witness.points[point][j].getVector3fMap().cast<double>();
+  const Eigen::Vector3d arm =
+    scratch.linearExtrinsicRot * witness.body.points[r].getVector3fMap().cast<double>() + scratch.linearExtrinsicPos;
+  const WitnessRowTerms terms = witnessRowTerms(points,
+                                                *witness.planes[point].eigen(),
+                                                normal.getVector3fMap().cast<double>(),
+                                                arm,
+                                                scratch.linearRot,
+                                                scratch.linearPos);
   const auto & gradients = terms.gradients;
   const bool valid = terms.differentiable;
   part.singular |= !valid;
@@ -626,12 +701,12 @@ void reduceWitnessRow(const MeasurementScratch & scratch,
   std::array<fe::Vector6d, NUM_MATCH_POINTS> support;
   std::size_t groups = 0;
   const Eigen::Matrix3d outer = terms.tlsNormal * terms.tlsNormal.transpose();
-  for (std::size_t j = 0; j < row.ids.size(); ++j) {
-    if (row.ids[j].origin == MapPointOrigin::kPrior) {
+  for (std::size_t j = 0; j < points.size(); ++j) {
+    if (ids[j].origin == MapPointOrigin::kPrior) {
       ++part.prior;
       continue;
     }
-    const auto key = writePoseOf(row.ids[j]);
+    const auto key = writePoseOf(ids[j]);
     if (key)
       part.poses.insert(*key);
     const auto * batch =
@@ -644,7 +719,7 @@ void reduceWitnessRow(const MeasurementScratch & scratch,
     }
     auto & block = part.block(*anchor);
     ++block.directRefs;
-    block.sumAbsResidualM += row.residual;
+    block.sumAbsResidualM += residual;
     block.sumNormalOuter += outer;
     if (valid) {
       const int idx = part.index[anchor->slot];
@@ -656,7 +731,7 @@ void reduceWitnessRow(const MeasurementScratch & scratch,
         support[k].setZero();
       }
       support[k].head<3>() += gradients[j];
-      support[k].tail<3>() += (row.points[j] - anchor->positionOdom).cross(gradients[j]);
+      support[k].tail<3>() += (points[j] - anchor->positionOdom).cross(gradients[j]);
     }
   }
   for (std::size_t k = 0; k < groups; ++k)
@@ -758,69 +833,104 @@ void fillClusterRows(const MeasurementScratch & scratch,
                      MeasurementClusters & clusters,
                      std::vector<lio_slam_core::ClusterLidarRow<Dim>> & rows)
 {
-  const M3D rot = s.rot.toRotationMatrix();
-  const M3D lidar_rot = s.offset_R_L_I.toRotationMatrix();
-  clusters.cluster_of.clear();
+  const auto count = static_cast<std::int64_t>(rows.size());
+  // What a row takes from its point's neighbours, for the points whose neighbours were found since they were
+  // last read. Each point is read on its own, so the threads share nothing and the result is the serial one.
+#ifdef MP_EN
+#pragma omp parallel for schedule(static)
+#endif
+  for (std::int64_t r = 0; r < count; ++r) {
+    const std::uint32_t point = scratch.selected_raw_indices[static_cast<std::size_t>(r)];
+    RowAttachment & attachment = clusters.attachments[point];
+    if (attachment.read_under == clusters.attachment_epoch)
+      continue;
+    attachment.key = lio_slam_core::voxelClusterKeyFromPoint(scratch.plane_cache[point].eigen()->center);
+    attachment.unanchored = false;
+    attachment.slot = rowKeyframe(scratch, point, companion, attachment.unanchored);
+  }
+  // The clusters, numbered as their first rows come; each one's plane is the fit of its first row. A voxel is
+  // looked up by its key once in a search and by its number from then on.
+  if (clusters.voxel_epoch != clusters.attachment_epoch) {
+    clusters.voxel_of.clear();
+    clusters.voxel_epoch = clusters.attachment_epoch;
+  }
+  ++clusters.evaluation;
   clusters.planes.clear();
   clusters.unanchored_rows = false;
   for (std::size_t r = 0; r < rows.size(); ++r) {
     const std::uint32_t point = scratch.selected_raw_indices[r];
-    const PlaneFitEigen & fit = *scratch.plane_cache[point].eigen();
-    const PointType & lidar_point = scratch.laserCloudOri.points[r];
-    const V3D ray = lidar_rot * V3D(lidar_point.x, lidar_point.y, lidar_point.z);
-    const double range = ray.norm();
-    auto & row = rows[r];
-    row.h = data.h_x.template block<1, Dim>(static_cast<Eigen::Index>(r), 0).transpose();
-    row.residual = data.h(static_cast<Eigen::Index>(r));
-    row.point = rot * (ray + s.offset_T_L_I) + s.pos;
     RowAttachment & attachment = clusters.attachments[point];
     if (attachment.read_under != clusters.attachment_epoch) {
-      attachment.voxel = lio_slam_core::voxelClusterKeyFromPoint(fit.center);
-      attachment.unanchored = false;
-      attachment.slot = rowKeyframe(scratch, point, companion, attachment.unanchored);
+      const auto numbered =
+        clusters.voxel_of.try_emplace(attachment.key, static_cast<std::uint32_t>(clusters.voxel_of.size())).first;
+      attachment.voxel = numbered->second;
       attachment.read_under = clusters.attachment_epoch;
+      if (clusters.voxel_cluster.size() < clusters.voxel_of.size())
+        clusters.voxel_cluster.resize(clusters.voxel_of.size());
     }
-    const auto [cluster, first] = clusters.cluster_of.try_emplace(attachment.voxel, clusters.planes.size());
-    if (first)
-      clusters.planes.push_back(clusterPlane(fit, noise));
-    row.cluster = cluster->second;
+    MeasurementClusters::VoxelCluster & voxel = clusters.voxel_cluster[attachment.voxel];
+    if (voxel.evaluation != clusters.evaluation) {
+      voxel.evaluation = clusters.evaluation;
+      voxel.cluster = clusters.planes.size();
+      clusters.planes.push_back(clusterPlane(*scratch.plane_cache[point].eigen(), noise));
+    }
+    rows[r].cluster = voxel.cluster;
+    clusters.unanchored_rows |= attachment.unanchored;
+  }
+  const M3D rot = s.rot.toRotationMatrix();
+  const M3D lidar_rot = s.offset_R_L_I.toRotationMatrix();
+  const V3D lidar_pos = s.offset_T_L_I;
+  const V3D pos = s.pos;
+  // Each row from its own point, plane and Jacobian: the threads share nothing here either.
+#ifdef MP_EN
+#pragma omp parallel for schedule(static)
+#endif
+  for (std::int64_t r = 0; r < count; ++r) {
+    const PointType & lidar_point = scratch.laserCloudOri.points[static_cast<std::size_t>(r)];
+    const V3D ray = lidar_rot * V3D(lidar_point.x, lidar_point.y, lidar_point.z);
+    const double range = ray.norm();
+    auto & row = rows[static_cast<std::size_t>(r)];
+    const lio_slam_core::ClusterPlaneUncertainty & plane = clusters.planes[row.cluster];
+    row.h = data.h_x.template block<1, Dim>(static_cast<Eigen::Index>(r), 0).transpose();
+    row.residual = data.h(static_cast<Eigen::Index>(r));
+    row.point = rot * (ray + lidar_pos) + pos;
     // A fit is oriented by its own intercept, so two fits of one surface can face opposite ways. The cluster's
     // plane error enters every row of the cluster along the cluster's normal: a row facing the other way is
     // turned to it, residual and Jacobian together.
-    if (row.h.template head<3>().dot(clusters.planes[row.cluster].normal) < 0.0) {
+    if (row.h.template head<3>().dot(plane.normal) < 0.0) {
       row.h = -row.h;
       row.residual = -row.residual;
     }
     const V3D normal = row.h.template head<3>();
     const double sin_incidence = range > 0.0 ? (rot * ray).cross(normal).norm() / range : 0.0;
-    row.diagonalVariance =
-      lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, clusters.planes[row.cluster], noise);
-    row.slot = attachment.slot;
-    clusters.unanchored_rows |= attachment.unanchored;
+    row.diagonalVariance = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, noise);
+    row.slot = clusters.attachments[scratch.selected_raw_indices[static_cast<std::size_t>(r)]].slot;
   }
 }
 
 // A keyframe's slot holds the pose error of its write in the odometry frame; gamma carries it rigidly to the
-// scan's pose in the filter's own coordinates, the rotation error in the body frame. It moves with the iterate.
+// scan's pose in the filter's own coordinates, the rotation error in the body frame, at the pose the scan's
+// update starts from: every evaluation of the update names the same error by it, and the filter carries it on to
+// the tangent of its iterate.
 void readKeyframeTransforms(const fe::FixedMapSkfCompanion & companion,
-                            const state_ikfom & s,
+                            const V3D & prior_pos,
+                            const M3D & prior_to_body,
                             const std::vector<std::uint16_t> & slots,
                             std::vector<fe::Matrix6d> & gammas)
 {
-  const M3D to_body = s.rot.toRotationMatrix().transpose();
   gammas.resize(slots.size());
   for (std::size_t r = 0; r < slots.size(); ++r) {
-    const V3D arm = s.pos - companion.keyframeManager().anchorRecord(slots[r])->positionOdom;
+    const V3D arm = prior_pos - companion.keyframeManager().anchorRecord(slots[r])->positionOdom;
     fe::Matrix6d & gamma = gammas[r];
     gamma.setIdentity();
     gamma.block<3, 3>(0, 3) << 0.0, arm.z(), -arm.y(), -arm.z(), 0.0, arm.x(), arm.y(), -arm.x(), 0.0;
-    gamma.block<3, 3>(3, 3) = to_body;
+    gamma.block<3, 3>(3, 3) = prior_to_body;
   }
 }
 
 // The hit keyframes' covariance with the filter's prior and among themselves, as the filter's update takes
-// them. The companion's live rows are the filter's without the lidar extrinsic. Neither block depends on the
-// iterate.
+// them: of two keyframes' blocks, the one of the earlier in the order with the later. The companion's live rows
+// are the filter's without the lidar extrinsic.
 void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
                             const fe::LiveStateMatrix & scan_transition,
                             const std::vector<std::uint16_t> & slots,
@@ -838,7 +948,7 @@ void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
     for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
       prior.liveAnchor.block<1, fe::kPoseTangentDim>(kExportLiveFromFilter[row], fe::kPoseTangentDim * r) =
         live.row(static_cast<Eigen::Index>(row));
-    for (Eigen::Index c = 0; c < hits; ++c)
+    for (Eigen::Index c = r; c < hits; ++c)
       prior.anchor.block<fe::kPoseTangentDim, fe::kPoseTangentDim>(fe::kPoseTangentDim * r, fe::kPoseTangentDim * c) =
         storage.getBbBlock(slot, slots[static_cast<std::size_t>(c)]);
   }
@@ -866,11 +976,14 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     &std::get<MeasurementClusters::PoseSolver>(clusters_.solver).solve(clusters_.pose_rows, clusters_.planes);
   data.pose_equations = clusters_.pose_equations;
   data.keyframes = nullptr;
+  // The hit keyframes come in slot order, so one set of them is one list: what was read for it stands until the
+  // scan's evaluations hit another.
   const std::vector<std::uint16_t> & slots = clusters_.pose_equations->hit_slots;
   if (slots.empty())
     return;
-  readKeyframeTransforms(*clusters_.companion, state, slots, clusters_.keyframes.gamma);
   if (clusters_.covariance_slots != slots) {
+    readKeyframeTransforms(
+      *clusters_.companion, clusters_.prior_pos, clusters_.prior_to_body, slots, clusters_.keyframes.gamma);
     readKeyframeCovariance(*clusters_.companion, clusters_.scan_transition, slots, clusters_.keyframes);
     clusters_.covariance_slots = slots;
   }
@@ -879,8 +992,10 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
 
 std::size_t FrontendMeasurement::committedEffectiveRows(std::uint32_t mapGeneration) const
 {
-  const bool reducible = scratch_.identity_status == MapIdentityStatus::kOk && scratch_.witnessBoundsValid;
-  return reducible && scratch_.linearMapGeneration != mapGeneration ? 0 : scratch_.committedRows.size();
+  const std::size_t rows = committedRowCount(scratch_);
+  const bool reducible =
+    rows > 0 && scratch_.identity_status == MapIdentityStatus::kOk && CommittedWitness(scratch_).supported();
+  return reducible && scratch_.linearMapGeneration != mapGeneration ? 0 : rows;
 }
 
 void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframeManager & manager,
@@ -888,23 +1003,29 @@ void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframe
 {
   out.hit.clear();
   out.totalRefs = out.priorRefs = out.unmappedRefs = out.distinctWritePoses = 0;
-  out.effectiveRows = committedEffectiveRows(out.mapGeneration);
+  out.effectiveRows = 0;
   if (scratch_.identity_status != MapIdentityStatus::kOk) {
     out.status = scratch_.identity_status == MapIdentityStatus::kDisabled ? WitnessCollectStatus::kIdentityDisabled
                                                                           : WitnessCollectStatus::kUnsupportedBackend;
     return;
   }
-  if (scratch_.committedRows.empty() || !scratch_.witnessBoundsValid) {
-    out.status = scratch_.committedRows.empty() ? WitnessCollectStatus::kNoCommittedEvaluation
-                                                : WitnessCollectStatus::kInvalidRowBounds;
+  if (!scratch_.committed) {
+    out.status = WitnessCollectStatus::kNoCommittedEvaluation;
+    return;
+  }
+  const CommittedWitness witness(scratch_);
+  if (!witness.supported()) {
+    out.effectiveRows = witness.raw.size();
+    out.status = WitnessCollectStatus::kInvalidRowBounds;
     return;
   }
   if (scratch_.linearMapGeneration != out.mapGeneration) {
-    // The map was rebuilt after this scan matched: its rows describe the previous map, not this one, and
-    // committedEffectiveRows() counted none of them.
+    // The map was rebuilt after this scan matched: its rows describe the previous map, not this one, and none
+    // of them counts, as committedEffectiveRows() has it.
     out.status = WitnessCollectStatus::kMapGenerationChanged;
     return;
   }
+  out.effectiveRows = witness.raw.size();
   out.totalRefs = NUM_MATCH_POINTS * out.effectiveRows;
   int threads = 1;
 #ifdef MP_EN
@@ -922,7 +1043,7 @@ void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframe
 #ifdef MP_EN
     thread = omp_get_thread_num();
 #endif
-    reduceWitnessRow(scratch_, scratch_.committedRows[i], manager, parts[thread]);
+    reduceWitnessRow(scratch_, witness, i, manager, parts[thread]);
   }
   mergeWitnessPartitions(parts, out);
 }
@@ -931,9 +1052,10 @@ void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframe
 void fast_lio::FrontendMeasurement::beginScan()
 {
   scratch_.selected_raw_indices.clear();
-  scratch_.committedRows.clear();
+  scratch_.committed = false;
+  scratch_.committed_rows_held = false;
+  scratch_.committed_supports_held = false;
   scratch_.linearMapGeneration = 0;
-  scratch_.witnessBoundsValid = false;
   telemetry_.match_time = 0;
   telemetry_.match_search_time = 0;
   telemetry_.match_nosearch_time = 0;
@@ -958,6 +1080,8 @@ bool fast_lio::FrontendMeasurement::prepareScan(std::size_t count, int & point_c
     scratch_.gate_var.resize(count);
     scratch_.gate_nn0.resize(count);
   }
+  if (scratch_.held_planes.size() < count)
+    scratch_.held_planes.resize(count);
   if (clusters_.attachments.size() < count)
     clusters_.attachments.resize(count);
   if (clusters_.capacity < count) {
@@ -978,15 +1102,18 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
                                              const MeasurementOutputs & outputs)
 {
   double match_start = omp_get_wtime();
+  readPriorPose(clusters_, state);
   const bool searching = decideSearch(scratch_, telemetry_, params_, outputs, state, data);
-  if (searching)
+  if (searching) {
     ++clusters_.attachment_epoch;  // the points' neighbours are found anew
+    holdCommittedSupports(scratch_);
+  }
   Eigen::Matrix<double, 6, 6> gate_P6 = Eigen::Matrix<double, 6, 6>::Zero();
   const bool gate_on = gatePrior(telemetry_, params_, inputs, gate_P6);
   prepareIdentities(scratch_, inputs);
-  scratch_.selected_raw_indices.reserve(static_cast<std::size_t>(inputs.point_count));
   matchPoints(scratch_, params_, inputs, state, searching, gate_on, gate_P6);
   applyGate(scratch_, telemetry_, params_, inputs, gate_on);
+  holdCommittedRows(scratch_);
   compactRows(scratch_, telemetry_, inputs, outputs);
 
 #ifdef FASTLIO_TEST_HOOKS
@@ -1023,7 +1150,7 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
 
   outputs.mean_residual = scratch_.total_residual / outputs.effective_rows;
   if (data.valid && scratch_.identity_status == MapIdentityStatus::kOk)
-    saveCommittedWitness(scratch_, inputs, state);
+    commitWitness(scratch_, inputs, state);
   const double match_dt = omp_get_wtime() - match_start;
   telemetry_.match_time += match_dt;
   (searching ? telemetry_.match_search_time : telemetry_.match_nosearch_time) += match_dt;

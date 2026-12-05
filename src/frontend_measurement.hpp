@@ -30,15 +30,6 @@ class FixedMapSkfCompanion;
 namespace fast_lio
 {
 struct FrameAnchorBlocks;
-struct CommittedWitnessRow
-{
-  Eigen::Vector3d body;
-  double residual = 0.0;
-  Eigen::Vector3d actualNormal;  // the row's normal as the filter read it: the float coefficients, not renormalized
-  PlaneFitEigen fit;
-  std::array<Eigen::Vector3d, NUM_MATCH_POINTS> points;
-  std::array<MapPointIdentity, NUM_MATCH_POINTS> ids;
-};
 /// The filter's prior covariance, as esekf::get_P() returns it.
 using PriorCovariance = Eigen::Matrix<double, state_ikfom::DOF, state_ikfom::DOF>;
 
@@ -109,12 +100,25 @@ struct MeasurementTelemetry
 /// measurement model reads it.
 struct MeasurementScratch
 {
+  using PlaneCache = std::vector<fast_lio::CachedPlane, Eigen::aligned_allocator<fast_lio::CachedPlane>>;
   std::vector<std::uint32_t> selected_raw_indices;
-  std::vector<CommittedWitnessRow> committedRows;
+  // The scan's last valid evaluation, as its witness reads it (collectCompanionLidarWitness): the pose and the
+  // map generation its rows were matched at. Its rows are the compacted ones (selected_raw_indices,
+  // laserCloudOri, corr_normvect) and its supports the searched ones (Nearest_Points, Nearest_Identities,
+  // plane_cache). An evaluation that compacts takes the held_ storage below for its rows and leaves the valid
+  // one's there, and one that searches does the same with the supports: an evaluation that selects no row
+  // overwrites neither, and nothing is copied.
+  bool committed = false;
+  bool committed_rows_held = false;      // its rows are in the held_ storage
+  bool committed_supports_held = false;  // its supports are in the held_ storage
   Eigen::Vector3d linearPos, linearExtrinsicPos;
   Eigen::Matrix3d linearRot, linearExtrinsicRot;
-  std::uint32_t linearMapGeneration = 0;  // the map generation committedRows were matched against
-  bool witnessBoundsValid = false;
+  std::uint32_t linearMapGeneration = 0;
+  std::vector<std::uint32_t> held_raw_indices;
+  PointCloudXYZI held_cloud_ori, held_normvect;
+  std::vector<PointVector> held_points;
+  std::vector<std::vector<fast_lio::MapPointIdentity>> held_identities;
+  PlaneCache held_planes;
   // Per point of the downsampled scan, sized before the parallel loops, which only index them.
   std::vector<float> res_last;
   std::vector<std::uint8_t> point_selected_surf;
@@ -122,10 +126,12 @@ struct MeasurementScratch
   double total_residual = 0.0;              // the effective rows' residual sum on this evaluation
   std::vector<PointVector> Nearest_Points;  // each point's neighbours from its last search
   std::vector<std::vector<fast_lio::MapPointIdentity>> Nearest_Identities;
+  // The squared distances a point's search fills and reads at once: kept per point, a search allocates nothing.
+  std::vector<std::vector<float>> nearest_sq_dist;
   fast_lio::MapIdentityStatus identity_status = fast_lio::MapIdentityStatus::kDisabled;
   // The neighbour set only moves on the iterations that search, so the 5x3 plane fit and the body-range scale in the
   // residual gate are invariant in between and are kept per point.
-  std::vector<fast_lio::CachedPlane, Eigen::aligned_allocator<fast_lio::CachedPlane>> plane_cache;
+  PlaneCache plane_cache;
   // Neighbour refresh: the pose of the last search.
   V3D nn_last_search_pos = V3D::Zero();
   M3D nn_last_search_rot = M3D::Identity();
@@ -140,12 +146,14 @@ struct MeasurementScratch
 /// that holds the extrinsic fixed reduces the pose's columns alone.
 inline constexpr int kPoseAndExtrinsicDim = 12;
 
-/// What a point's row takes from the point's neighbours alone: the voxel of their fit's centre, the keyframe the
-/// row is attached to and whether a neighbour is of this session's map and of no keyframe. It holds from the
-/// search that found the neighbours to the next one, within one loan of the companion: read_under names both.
+/// What a point's row takes from the point's neighbours alone: the voxel of their fit's centre, by its key and
+/// by its number among the voxels of the same search, the keyframe the row is attached to and whether a
+/// neighbour is of this session's map and of no keyframe. It holds from the search that found the neighbours to
+/// the next one, within one loan of the companion: read_under names both.
 struct RowAttachment
 {
-  lio_slam_core::VoxelClusterKey voxel;
+  lio_slam_core::VoxelClusterKey key;
+  std::uint32_t voxel = 0;
   std::uint64_t read_under = 0;
   std::uint16_t slot = lio_slam_core::kNoAnchorSlot;
   bool unanchored = false;
@@ -159,19 +167,34 @@ struct MeasurementClusters
 {
   using PoseSolver = lio_slam_core::ClusterWoodburySolver<6>;
   using ExtrinsicSolver = lio_slam_core::ClusterWoodburySolver<kPoseAndExtrinsicDim>;
+  // A voxel's cluster among the rows of the evaluation named: the clusters are numbered as their first rows come.
+  struct VoxelCluster
+  {
+    std::uint64_t evaluation = 0;
+    std::size_t cluster = 0;
+  };
   std::vector<lio_slam_core::ClusterLidarRow<6>> pose_rows;
   std::vector<lio_slam_core::ClusterLidarRow<kPoseAndExtrinsicDim>> extrinsic_rows;
   std::vector<lio_slam_core::ClusterPlaneUncertainty> planes;
-  robin_hood::unordered_flat_map<lio_slam_core::VoxelClusterKey, std::size_t, lio_slam_core::VoxelClusterKeyHash>
-    cluster_of;
+  // The voxels of the fits found under voxel_epoch, numbered as rows first name them, and each one's cluster.
+  robin_hood::unordered_flat_map<lio_slam_core::VoxelClusterKey, std::uint32_t, lio_slam_core::VoxelClusterKeyHash>
+    voxel_of;
+  std::vector<VoxelCluster> voxel_cluster;
+  std::uint64_t voxel_epoch = 0;
+  std::uint64_t evaluation = 0;
   std::variant<std::monostate, PoseSolver, ExtrinsicSolver> solver;
   std::size_t capacity = 0;
   const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
   lio_slam_core::HitKeyframePrior keyframes;
-  // The hit keyframes that keyframes.liveAnchor and keyframes.anchor were read for. Neither block moves with the
-  // filter's iterate, so both stand while one scan's evaluations hit the same keyframes in the same order;
-  // empty: none are read.
+  // The hit keyframes that keyframes was read for. None of its blocks moves with the filter's iterate, so they
+  // stand while one scan's evaluations hit the same keyframes; empty: none are read.
   std::vector<std::uint16_t> covariance_slots;
+  // The pose the scan's update starts from, read at its first evaluation: a keyframe's error is carried to the
+  // scan's pose there, whichever iterate the rows are linearised at, and the filter takes it on to the iterate's
+  // tangent.
+  Eigen::Vector3d prior_pos = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d prior_to_body = Eigen::Matrix3d::Identity();
+  bool prior_pose_read = false;
   // Per point of the scan. An entry stands while attachment_epoch is the one it was read under: a search, a new
   // scan and a new loan each start another.
   std::vector<RowAttachment> attachments;
@@ -210,7 +233,12 @@ public:
   /// evaluation's int-indexed loops cannot hold returns false and changes neither.
   bool prepareScan(std::size_t count, int & point_count);
   void resizeNormals(std::size_t count) { scratch_.normvec.resize(count); }
-  void resizeNeighbours(std::size_t count) { scratch_.Nearest_Points.resize(count); }
+  void resizeNeighbours(std::size_t count)
+  {
+    scratch_.Nearest_Points.resize(count);
+    scratch_.held_points.resize(count);
+    scratch_.nearest_sq_dist.resize(count);
+  }
 
   /// One evaluation at the filter's current iterate: fills data's rows, or sets data.valid to false when no point
   /// is usable.
@@ -267,10 +295,12 @@ public:
 
 private:
   void reduceToClusters(const state_ikfom & state, esekfom::dyn_share_datastruct<double> & data, int rows);
-  // Drops what the evaluations kept of the companion's keyframes and of the points' neighbours.
+  // Drops what the evaluations kept of the companion's keyframes, of the points' neighbours and of the pose the
+  // update started from.
   void forgetKeyframeReads()
   {
     clusters_.covariance_slots.clear();
+    clusters_.prior_pose_read = false;
     ++clusters_.attachment_epoch;
   }
 

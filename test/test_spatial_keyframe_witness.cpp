@@ -396,28 +396,19 @@ struct WitnessScanFixture
     return blocks;
   }
 
-  // The scan is published as a map write at the origin.
-  void publish(std::uint64_t scanSeq)
+  // The scan is published as a map write at the origin; with trace, the host writes its line of the scan.
+  void publish(std::uint64_t scanSeq, bool trace = false)
   {
     PublishedWitnessScan sample;
     sample.scanSeq = scanSeq;
     sample.anchor.currentMapGeneration = *mapGeneration(map);
     sample.anchor.scanTimeSec = static_cast<double>(scanSeq) * 0.1;
     sample.mapWrite = true;
-    host.afterPublished(measurement, sample, false);
+    host.afterPublished(measurement, sample, trace);
   }
 
-  // A later empty evaluation replaces the nearest-search scratch but cannot erase the last accepted rows.
-  void expectFlatPatchBlocksAfterAnEmptyEvaluation()
+  void expectFlatPatchBlocks(const FrameAnchorBlocks & blocks) const
   {
-    state_ikfom bad = filter.get_x();
-    bad.pos.x() += 100;
-    esekfom::dyn_share_datastruct<double> empty;
-    empty.valid = true;
-    empty.converge = true;
-    evaluate(bad, empty);
-    ASSERT_FALSE(empty.valid);
-    const FrameAnchorBlocks blocks = collect();
     ASSERT_EQ(blocks.status, WitnessCollectStatus::kOk);
     ASSERT_EQ(blocks.hit.size(), 1U);
     EXPECT_EQ(blocks.totalRefs, 5120U);
@@ -427,13 +418,31 @@ struct WitnessScanFixture
     EXPECT_NEAR(block.crossNormal(2, 2), -1024.0, 1e-9);
   }
 
+  // A later evaluation that takes no row replaces the model's scratch but cannot erase the last accepted rows:
+  // first one on the supports the scan has, which drops the rows alone, then one that searches anew and finds
+  // nothing, which drops the supports as well.
+  void expectFlatPatchBlocksAfterEmptyEvaluations()
+  {
+    state_ikfom bad = filter.get_x();
+    bad.pos += Eigen::Vector3d(100.0, 0.0, 100.0);
+    for (const bool search : {false, true}) {
+      SCOPED_TRACE(search);
+      esekfom::dyn_share_datastruct<double> empty;
+      empty.valid = true;
+      empty.converge = search;
+      evaluate(bad, empty);
+      ASSERT_FALSE(empty.valid);
+      expectFlatPatchBlocks(collect());
+    }
+  }
+
   void run(bool identified)
   {
     start(identified);
     for (int scan = 2; scan <= 3; ++scan) {
       update();
       if (identified)
-        expectFlatPatchBlocksAfterAnEmptyEvaluation();
+        expectFlatPatchBlocksAfterEmptyEvaluations();
       publish(scan);
     }
   }
@@ -469,6 +478,49 @@ TEST(SpatialKeyframeWitness, ObliquePatchBlocksReproduceTheAppliedGain)
   const double gainProduct = gainProductError(poseRows, anchorRows, blocks.hit.front().crossNormal, false, false);
   EXPECT_LT(gainProduct, 1e-11);
   RecordProperty("gain_product_max_abs", scientific(gainProduct));
+}
+
+// A scan that judges no revisit is published without its rows reduced by anchor. The first read reduces them,
+// from the model the scan was published with, and gives what a reduction at the scan's update gives. The trace
+// of such a scan names what the host has of it, the overflow latch among it, and no count of rows by anchor:
+// none was made, and those of an earlier scan are not this one's.
+TEST(SpatialKeyframeWitness, BlocksAreReducedAtTheirFirstReadAndTheTraceNamesNoCountBefore)
+{
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->centerX = 1.0f;
+  scan->slopeX = 0.3f;
+  scan->slopeY = -0.2f;
+  scan->scanPoints = 49;
+  scan->start(true);
+  scan->update();
+  const FrameAnchorBlocks reduced = scan->collect();
+  ASSERT_EQ(reduced.status, WitnessCollectStatus::kOk);
+  ASSERT_EQ(reduced.hit.size(), 1U);
+
+  testing::internal::CaptureStderr();
+  scan->publish(2, true);
+  const std::string trace = testing::internal::GetCapturedStderr();
+  EXPECT_NE(trace.find("[KF-WITNESS] scan_seq=2 "), std::string::npos) << trace;
+  EXPECT_NE(trace.find(" overflow=0\n"), std::string::npos) << trace;
+  for (const char * count : {" status=", " rread_wp=", " rread_kf=", " H=", " T=", " K=", " unmapped_refs="})
+    EXPECT_EQ(trace.find(count), std::string::npos) << count << " in " << trace;
+
+  const FrameAnchorBlocks & read = scan->host.frameBlocks();
+  EXPECT_EQ(read.scanSeq, 2U);
+  ASSERT_EQ(read.status, WitnessCollectStatus::kOk);
+  EXPECT_EQ(read.effectiveRows, reduced.effectiveRows);
+  EXPECT_EQ(read.distinctWritePoses, reduced.distinctWritePoses);
+  EXPECT_EQ(read.totalRefs, reduced.totalRefs);
+  EXPECT_EQ(read.unmappedRefs, reduced.unmappedRefs);
+  ASSERT_EQ(read.hit.size(), 1U);
+  EXPECT_EQ(read.hit.front().slot, reduced.hit.front().slot);
+  EXPECT_EQ(read.hit.front().directRefs, reduced.hit.front().directRefs);
+  EXPECT_EQ(read.hit.front().sumAbsResidualM, reduced.hit.front().sumAbsResidualM);
+  EXPECT_EQ(read.hit.front().sumNormalOuter, reduced.hit.front().sumNormalOuter);
+  EXPECT_EQ(read.hit.front().crossNormal, reduced.hit.front().crossNormal);
+  // The read is the reduction: a second one finds it done.
+  EXPECT_EQ(&scan->host.frameBlocks(), &read);
+  EXPECT_EQ(scan->host.frameBlocks().totalRefs, reduced.totalRefs);
 }
 
 TEST(SpatialKeyframeWitness, SameMapRecoveryOpensAnEpochOverTheSameAnchors)

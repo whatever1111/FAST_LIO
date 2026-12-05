@@ -8,6 +8,7 @@
 
 #include "gravity_align_kinematics.hpp"
 #include "imu_tilt_reference.hpp"
+#include "stationary_gravity_rows.hpp"
 
 using fast_lio::ImuTiltLegEdge;
 using fast_lio::ImuTiltReference;
@@ -57,6 +58,42 @@ ImuTiltLegEdge legEdge(double speed, bool valid = true)
 double angle(const Eigen::Vector3d & lhs, const Eigen::Vector3d & rhs)
 {
   return std::atan2(lhs.cross(rhs).norm(), lhs.dot(rhs));
+}
+
+// Where the stationary alignment's unknowns stand in the filter's tangent.
+constexpr int kRotation = decltype(state_ikfom::rot)::IDX;
+constexpr int kAccelBias = decltype(state_ikfom::ba)::IDX;
+constexpr int kGravity = decltype(state_ikfom::grav)::IDX;
+
+state_ikfom
+restState(const Eigen::Matrix3d & body_to_world, const Eigen::Vector3d & gravity, const Eigen::Vector3d & bias)
+{
+  state_ikfom state;
+  state.rot = SO3(Eigen::Quaterniond(body_to_world));
+  state.grav = S2(gravity);
+  state.ba = bias;
+  return state;
+}
+
+// What the accelerometer of a body at rest reads, as a direction: that of b_a − Rᵀg.
+Eigen::Vector3d restReading(const state_ikfom & state)
+{
+  const Eigen::Vector3d bias = state.ba;
+  return (bias - state.rot.toRotationMatrix().transpose() * state.grav.get_vect()).normalized();
+}
+
+// A gravity no axis of the world is along, so that the basis of its tangent plane is a general one.
+Eigen::Vector3d leaningGravity()
+{
+  return Eigen::AngleAxisd(0.07, Eigen::Vector3d(1.0, -2.0, 0.0).normalized()) *
+         Eigen::Vector3d(0.0, 0.0, -fast_lio::G_m_s2);
+}
+
+Eigen::Matrix3d leaningAttitude()
+{
+  return (Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(-0.18, Eigen::Vector3d::UnitX()) *
+          Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitY()))
+    .toRotationMatrix();
 }
 
 LevellingWindowScan scan(double t_start, double t_end, const Eigen::Vector3d & v_start, const Eigen::Vector3d & v_end)
@@ -252,51 +289,92 @@ TEST(ImuTiltReference, HorizontalAccelerometerBiasKeepsItsPhysicalTiltFloor)
   EXPECT_LE(error, 1.1e-3);
 }
 
-// The measured vertical is the direction of G·up + b_a; the bias column is its derivative at zero bias, and the
-// prediction its first-order expansion.
-TEST(GravityAlignKinematics, LevellingBiasColumnIsTheDerivativeOfTheBiasedVertical)
+// The stationary alignment predicts the reading itself, whatever the bias in it, and its rows are that reading's
+// derivative over the filter's own boxplus: a right perturbation of the attitude, a step of the bias, a step
+// along the gravity's tangent basis where the gravity stands. Nothing else in the state moves the reading.
+TEST(StationaryGravityRows, AreTheReadingsDerivativeOverTheFiltersTangent)
 {
-  constexpr double G = 9.81;
-  for (const Eigen::Vector3d & up :
-       {Eigen::Vector3d(Eigen::Vector3d::UnitZ()), Eigen::Vector3d(Eigen::Vector3d(0.3, -0.2, 0.93).normalized())}) {
-    const auto measured = [&up, G](const Eigen::Vector3d & bias) {
-      return Eigen::Vector3d((G * up + bias).normalized());
-    };
-    const double step = 1e-4;
-    Eigen::Matrix3d numeric;
-    for (int axis = 0; axis < 3; ++axis) {
-      const Eigen::Vector3d delta = step * Eigen::Vector3d::Unit(axis);
-      numeric.col(axis) = (measured(delta) - measured(-delta)) / (2.0 * step);
+  for (const Eigen::Vector3d & bias :
+       {kZero, Eigen::Vector3d(0.04, -0.02, 0.0), Eigen::Vector3d(0.0, 0.0, 0.05), Eigen::Vector3d(0.3, -0.2, 0.5)}) {
+    const state_ikfom state = restState(leaningAttitude(), leaningGravity(), bias);
+    const fast_lio::StationaryGravityRows rows = fast_lio::stationaryGravityRows(state);
+    EXPECT_LE((rows.predicted - restReading(state)).norm(), 1e-15);
+    // Central differences: the step's square bounds what they leave out, the reading's rounding over the step
+    // what they add.
+    constexpr double step = 1e-5;
+    for (int column = 0; column < state_ikfom::DOF; ++column) {
+      Eigen::Matrix<double, state_ikfom::DOF, 1> delta = Eigen::Matrix<double, state_ikfom::DOF, 1>::Zero();
+      delta(column) = step;
+      state_ikfom ahead = state;
+      state_ikfom behind = state;
+      ahead.boxplus(delta);
+      behind.boxplus(delta, -1.0);
+      const Eigen::Vector3d numeric = (restReading(ahead) - restReading(behind)) / (2.0 * step);
+      EXPECT_LE((rows.jacobian.col(column) - numeric).lpNorm<Eigen::Infinity>(), 10.0 * step * step)
+        << "column " << column << " with the bias " << bias.transpose();
     }
-    EXPECT_LT((numeric - fast_lio::levellingBiasJacobian(up, G)).cwiseAbs().maxCoeff(), 1e-8);
-    const Eigen::Vector3d bias(0.03, -0.02, 0.05);
-    EXPECT_LT((fast_lio::levellingPrediction(up, bias, G) - measured(bias)).norm(), 2.0 * bias.squaredNorm() / (G * G));
   }
 }
 
-TEST(GravityAlignKinematics, ZeroBiasMatchesTheLegacyVerticalAndRetainsTheDerivative)
+// Heading is not in the reading and neither is the bias along it: the attitude's block annihilates the vertical
+// as the body sees it, the bias's block the reading's own direction, and two directions are left of each.
+TEST(StationaryGravityRows, HeadingAndTheBiasAlongTheReadingAreNotMeasured)
 {
-  const Eigen::Vector3d up = Eigen::Vector3d(0.1, 0.2, 0.97).normalized();
-  EXPECT_EQ(fast_lio::levellingPrediction(up, Eigen::Vector3d::Zero(), 9.81), up);
-  const Eigen::Matrix3d jacobian = fast_lio::levellingBiasJacobian(up, 9.81);
-  EXPECT_LT((jacobian * up).norm(), 1e-15);
-  EXPECT_NEAR(jacobian.trace(), 2.0 / 9.81, 1e-15);
+  const state_ikfom state = restState(leaningAttitude(), leaningGravity(), Eigen::Vector3d(0.3, -0.2, 0.5));
+  const fast_lio::StationaryGravityRows rows = fast_lio::stationaryGravityRows(state);
+  const Eigen::Matrix3d attitude = rows.jacobian.block<3, 3>(0, kRotation);
+  const Eigen::Matrix3d of_bias = rows.jacobian.block<3, 3>(0, kAccelBias);
+  const Eigen::Vector3d vertical_body = -(leaningAttitude().transpose() * leaningGravity()).normalized();
+  EXPECT_LE((attitude * vertical_body).norm(), 1e-14);
+  EXPECT_LE((of_bias * rows.predicted).norm(), 1e-14);
+  EXPECT_GT(angle(vertical_body, rows.predicted), 1e-2) << "the bias turned the reading off the vertical";
+  for (const Eigen::Matrix3d & block : {attitude, of_bias}) {
+    Eigen::FullPivLU<Eigen::Matrix3d> rank(block);
+    rank.setThreshold(1e-12);
+    EXPECT_EQ(rank.rank(), 2);
+  }
 }
 
-TEST(GravityAlignKinematics, BiasedVerticalAtTruthLeavesOnlySecondOrderResidual)
+// One window in one attitude gives two numbers: the tilt, the bias across the vertical and the gravity's
+// direction are one unknown there. A turn about the vertical tells the bias from the tilt, a quarter turn or a
+// half. The attitude and the gravity turned together change no reading in any attitude: what tilts the frame
+// is not measured, and the odometry frame's definition settles it instead (seed_frame_covariance.hpp).
+TEST(StationaryGravityRows, ATurnSeparatesTheBiasButNothingSeparatesTheFramesTilt)
 {
-  const Eigen::Vector3d up = Eigen::Vector3d::UnitZ();
-  const Eigen::Vector3d horizontal(0.0316, 0.0, 0.0);
-  const Eigen::Vector3d axial(0.0, 0.0, 0.0316);
-  for (const auto & bias : {horizontal, axial, Eigen::Vector3d(horizontal + axial)}) {
-    const Eigen::Vector3d measured = (kG * up + bias).normalized();
-    const double bound = 2.0 * bias.squaredNorm() / (kG * kG);
-    const double legacy_residual = (measured - up).norm();
-    const double horizontal_ratio = (bias - up * up.dot(bias)).norm() / kG;
-    EXPECT_LE((measured - fast_lio::levellingPrediction(up, bias, kG)).norm(), bound);
-    EXPECT_LE(std::abs(legacy_residual - horizontal_ratio), bound);
-    if (bias == horizontal)
-      EXPECT_GT(legacy_residual, 0.5 * horizontal_ratio);
+  const Eigen::Vector3d gravity = leaningGravity();
+  const Eigen::Vector3d bias(0.03, -0.02, 0.05);
+  // The unknowns as the world sees them: a rotation of the attitude about world axes, the bias, the gravity.
+  const auto unknowns = [&](double yaw) {
+    const Eigen::Matrix3d body_to_world = Eigen::AngleAxisd(yaw, -gravity.normalized()) * leaningAttitude();
+    const fast_lio::StationaryGravityRows rows =
+      fast_lio::stationaryGravityRows(restState(body_to_world, gravity, bias));
+    Eigen::Matrix<double, 3, 8> h;
+    h.leftCols<3>() = rows.jacobian.block<3, 3>(0, kRotation) * body_to_world.transpose();
+    h.middleCols<3>(3) = rows.jacobian.block<3, 3>(0, kAccelBias);
+    h.rightCols<2>() = rows.jacobian.block<3, 2>(0, kGravity);
+    return h;
+  };
+  const Eigen::Matrix<double, 3, 8> parked = unknowns(0.0);
+  Eigen::FullPivLU<Eigen::Matrix<double, 3, 8>> parked_rank(parked);
+  parked_rank.setThreshold(1e-12);
+  EXPECT_EQ(parked_rank.rank(), 2);
+
+  S2 at(gravity);
+  Eigen::Matrix<double, 3, 2> basis;
+  at.S2_Bx(basis);
+  for (const double turn : {M_PI / 2.0, M_PI}) {
+    Eigen::Matrix<double, 6, 8> both;
+    both.topRows<3>() = parked;
+    both.bottomRows<3>() = unknowns(turn);
+    Eigen::FullPivLU<Eigen::Matrix<double, 6, 8>> turned_rank(both);
+    turned_rank.setThreshold(1e-12);
+    EXPECT_EQ(turned_rank.rank(), 4) << "turn " << turn;
+    for (int axis = 0; axis < 3; ++axis) {
+      Eigen::Matrix<double, 8, 1> together = Eigen::Matrix<double, 8, 1>::Zero();
+      together.head<3>() = Eigen::Vector3d::Unit(axis);
+      together.tail<2>() = basis.transpose() * Eigen::Vector3d::Unit(axis);
+      EXPECT_LE((both * together).norm(), 1e-13) << "turn " << turn << ", axis " << axis;
+    }
   }
 }
 
@@ -316,8 +394,12 @@ TEST(GravityAlignKinematics, ALevelledAttitudeKeepsTheTiltOfItsBiasAndALevelling
   EXPECT_LT((tilt - up.cross(bias) / kG).norm(), 2.0 * bias.squaredNorm() / (kG * kG));
 
   constexpr double kBiasVariance = 1e-3;
-  const Eigen::Matrix3d attitude = fast_lio::levellingAttitudeJacobian(up, Eigen::Vector3d::Zero(), kG);
-  const Eigen::Matrix3d of_bias = fast_lio::levellingBiasJacobian(up, kG);
+  // The alignment's rows at the levelled attitude, the one whose vertical the body sees along `up`.
+  const Eigen::Matrix3d levelled = Eigen::Quaterniond::FromTwoVectors(up, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  const fast_lio::StationaryGravityRows rows =
+    fast_lio::stationaryGravityRows(restState(levelled, Eigen::Vector3d(0.0, 0.0, -kG), kZero));
+  const Eigen::Matrix3d attitude = rows.jacobian.block<3, 3>(0, kRotation);
+  const Eigen::Matrix3d of_bias = rows.jacobian.block<3, 3>(0, kAccelBias);
   const auto innovation = [&](const fast_lio::LevelledTilt & left) {
     const Eigen::Matrix3d cross = attitude * left.tilt_bias * of_bias.transpose();
     return Eigen::Matrix3d(attitude * left.tilt * attitude.transpose() + cross + cross.transpose() +
@@ -329,45 +411,10 @@ TEST(GravityAlignKinematics, ALevelledAttitudeKeepsTheTiltOfItsBiasAndALevelling
   EXPECT_LT(innovation(of_the_bias).cwiseAbs().maxCoeff(), 1e-18);
 
   const Eigen::Vector3d mean_variance(4e-6, 9e-6, 1e-6);
-  const Eigen::Matrix3d across = fast_lio::projectionAcross(up);
+  const Eigen::Matrix3d across = Eigen::Matrix3d::Identity() - up * up.transpose();
   const Eigen::Matrix3d of_the_mean = across * mean_variance.asDiagonal() * across;
   const fast_lio::LevelledTilt with_the_mean = fast_lio::levelledTilt(up, kBiasVariance, mean_variance, kG);
   EXPECT_LT((innovation(with_the_mean) - of_the_mean).cwiseAbs().maxCoeff(), 1e-18);
-}
-
-TEST(GravityAlignKinematics, LevellingBiasColumnNullSpaceIsTheVertical)
-{
-  const Eigen::Vector3d up = Eigen::Vector3d(0.25, -0.11, 0.96).normalized();
-  const Eigen::Matrix3d jacobian = fast_lio::levellingBiasJacobian(up, kG);
-  Eigen::FullPivLU<Eigen::Matrix3d> rank(jacobian);
-  rank.setThreshold(1e-12);
-  EXPECT_EQ(rank.rank(), 2);
-  EXPECT_LE((jacobian * up).norm(), 1e-12);
-}
-
-TEST(GravityAlignKinematics, HeadingChangeSeparatesHorizontalBiasFromWorldTilt)
-{
-  const auto levelling_rows = [](double yaw) {
-    const Eigen::Vector3d up = Eigen::Vector3d::UnitZ();
-    const Eigen::Matrix3d rot = Eigen::AngleAxisd(yaw, up).toRotationMatrix();
-    Eigen::Matrix3d attitude;
-    for (int i = 0; i < 3; ++i)
-      attitude.col(i) = up.cross(Eigen::Vector3d::Unit(i));
-    Eigen::Matrix<double, 3, 4> rows;
-    rows.leftCols<2>() = attitude * rot.transpose().leftCols<2>();
-    rows.rightCols<2>() = fast_lio::levellingBiasJacobian(up, kG).leftCols<2>();
-    return rows;
-  };
-  const auto parked = levelling_rows(0.0);
-  Eigen::Matrix<double, 6, 4> turned;
-  turned.topRows<3>() = parked;
-  turned.bottomRows<3>() = levelling_rows(M_PI / 2.0);
-  Eigen::FullPivLU<Eigen::Matrix<double, 3, 4>> parked_rank(parked);
-  Eigen::FullPivLU<Eigen::Matrix<double, 6, 4>> turned_rank(turned);
-  parked_rank.setThreshold(1e-12);
-  turned_rank.setThreshold(1e-12);
-  EXPECT_EQ(parked_rank.rank(), 2);
-  EXPECT_EQ(turned_rank.rank(), 4);
 }
 
 // ── The case this header exists for ──────────────────────────────────────────
@@ -631,75 +678,4 @@ TEST(ImuTiltReference, ScanBoundaryIntegrationAlignsForceAndLegVelocityHorizons)
   split.propagateScan(0.5 * h, std::vector<fast_lio::ImuTiltSample>{}, &s1);
   split.propagateScan(h, std::vector<fast_lio::ImuTiltSample>{s1});
   EXPECT_LE((unsplit.covariance() - split.covariance()).lpNorm<Eigen::Infinity>(), 1e-15);
-}
-
-TEST(GravityAlignKinematics, NonZeroBiasAttitudeAndGravityJacobiansMatchCentralDifferenceAndKalmanPosterior)
-{
-  // L461-F1 (#461): chain-rule factor A = dh/du = (1 - u^T b / G) I - u b^T / G on attitude and S2 gravity columns.
-  constexpr double G = 9.81;
-  const Eigen::Matrix3d R_wb =
-    (Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(-0.18, Eigen::Vector3d::UnitX()) *
-     Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitY()))
-      .toRotationMatrix();
-  const Eigen::Vector3d g_world =
-    Eigen::AngleAxisd(0.07, Eigen::Vector3d(1.0, -2.0, 0.0).normalized()) * Eigen::Vector3d(0.0, 0.0, -G);
-  // Orthogonal S2 tangent basis M(g) matching MTK::S2::S2_Mx at zero perturbation: dg = -skew(g) * B * dgamma.
-  const Eigen::Vector3d e1 = g_world.unitOrthogonal();
-  const Eigen::Vector3d e2 = g_world.normalized().cross(e1);
-  Eigen::Matrix<double, 3, 2> s2_mx;
-  s2_mx.col(0) = G * e1;
-  s2_mx.col(1) = G * e2;
-
-  const Eigen::Vector3d up_nominal = R_wb.transpose() * (-g_world.normalized());
-  for (const Eigen::Vector3d & bias : {kZero,
-                                       Eigen::Vector3d(0.04, -0.02, 0.0),
-                                       Eigen::Vector3d(0.0, 0.0, 0.05),
-                                       Eigen::Vector3d(0.03, -0.02, 0.05)}) {
-    const Eigen::Matrix3d H_rot = fast_lio::levellingAttitudeJacobian(up_nominal, bias, G);
-    const Eigen::Matrix<double, 3, 2> H_grav =
-      fast_lio::levellingGravityJacobian(up_nominal, bias, G, R_wb, s2_mx, g_world.norm());
-    EXPECT_LE((H_rot * up_nominal).norm(), 1e-15);  // yaw about body-up remains in null space
-
-    constexpr double step = 1e-6;
-    for (int axis = 0; axis < 3; ++axis) {
-      const Eigen::Vector3d dtheta = step * Eigen::Vector3d::Unit(axis);
-      const Eigen::Matrix3d R_plus = R_wb * Eigen::AngleAxisd(step, Eigen::Vector3d::Unit(axis)).toRotationMatrix();
-      const Eigen::Matrix3d R_minus = R_wb * Eigen::AngleAxisd(-step, Eigen::Vector3d::Unit(axis)).toRotationMatrix();
-      const Eigen::Vector3d h_plus =
-        fast_lio::levellingPrediction(R_plus.transpose() * (-g_world.normalized()), bias, G);
-      const Eigen::Vector3d h_minus =
-        fast_lio::levellingPrediction(R_minus.transpose() * (-g_world.normalized()), bias, G);
-      const Eigen::Vector3d numeric = (h_plus - h_minus) / (2.0 * step);
-      EXPECT_LE((H_rot.col(axis) - numeric).lpNorm<Eigen::Infinity>(), 1e-10) << "rot col " << axis;
-      (void)dtheta;
-    }
-    for (int col = 0; col < 2; ++col) {
-      const Eigen::Vector3d tangent = (col == 0 ? e1 : e2);
-      const Eigen::Vector3d axis = g_world.normalized().cross(tangent);
-      const Eigen::Vector3d g_plus = Eigen::AngleAxisd(step, axis) * g_world;
-      const Eigen::Vector3d g_minus = Eigen::AngleAxisd(-step, axis) * g_world;
-      const Eigen::Vector3d h_plus = fast_lio::levellingPrediction(R_wb.transpose() * (-g_plus.normalized()), bias, G);
-      const Eigen::Vector3d h_minus =
-        fast_lio::levellingPrediction(R_wb.transpose() * (-g_minus.normalized()), bias, G);
-      const Eigen::Vector3d numeric = (h_plus - h_minus) / (2.0 * step);
-      EXPECT_LE((H_grav.col(col) - numeric).lpNorm<Eigen::Infinity>(), 1e-10) << "grav col " << col;
-    }
-  }
-
-  // Scalar zero-innovation covariance oracle from 461-levelling.md: u = e_z, b = (0,0,0.05), P_pitch = 0.01,
-  // P_grav = 1e-5, P_ba = 0.001, R = 0.008^2 => posterior P_pitch = 8.4436248271e-5 rad^2.
-  const Eigen::Vector3d u_ez = Eigen::Vector3d::UnitZ();
-  const Eigen::Vector3d b_axial(0.0, 0.0, 0.05);
-  Eigen::Matrix<double, 3, 2> mx_ez = Eigen::Matrix<double, 3, 2>::Zero();
-  mx_ez(0, 0) = G;
-  mx_ez(1, 1) = G;
-  Eigen::Matrix<double, 3, 3> H_sub;  // columns: [delta_theta_y, delta_ba_x, delta_gamma_0]
-  H_sub.col(0) = fast_lio::levellingAttitudeJacobian(u_ez, b_axial, G).col(1);
-  H_sub.col(1) = fast_lio::levellingBiasJacobian(u_ez, G).col(0);
-  H_sub.col(2) = fast_lio::levellingGravityJacobian(u_ez, b_axial, G, Eigen::Matrix3d::Identity(), mx_ez, G).col(0);
-  const Eigen::Matrix3d P_prior = Eigen::Vector3d(0.01, 0.001, 1e-5).asDiagonal();
-  const Eigen::Matrix3d R_meas = Eigen::Vector3d::Constant(0.008 * 0.008).asDiagonal();
-  const Eigen::Matrix3d S = H_sub * P_prior * H_sub.transpose() + R_meas;
-  const Eigen::Matrix3d P_post = P_prior - P_prior * H_sub.transpose() * S.inverse() * H_sub * P_prior;
-  EXPECT_NEAR(P_post(0, 0), 8.4436248271e-5, 1e-14);
 }

@@ -98,11 +98,10 @@ struct SaturatedLidarNormalEquations
   static_assert(ActiveDim == 6 || ActiveDim == kPoseAndExtrinsicsDim);
   Eigen::Matrix<double, ActiveDim, ActiveDim> G = Eigen::Matrix<double, ActiveDim, ActiveDim>::Zero();
   Eigen::Matrix<double, ActiveDim, 1> b = Eigen::Matrix<double, ActiveDim, 1>::Zero();
-  // Keyframes hit by at least one row. The weights sum to one over the rows that have a
-  // keyframe. slot_G[r] = H^T R^-1 E_r H_pose, where E_r selects the rows of hit_slots[r]:
-  // the blocks and the part of the prior-map rows add up to the left six columns of G.
+  // Keyframes hit by at least one row, in ascending slot order: the order is the set's own, whichever
+  // row hit a keyframe first. slot_G[r] = H^T R^-1 E_r H_pose, where E_r selects the rows of
+  // hit_slots[r]: the blocks and the part of the prior-map rows add up to the left six columns of G.
   std::vector<std::uint16_t> hit_slots;
-  std::vector<double> hit_weights;
   std::vector<Eigen::Matrix<double, ActiveDim, 6>> slot_G;
 };
 

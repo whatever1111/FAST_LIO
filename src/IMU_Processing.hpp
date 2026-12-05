@@ -451,14 +451,14 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
   init_P(9, 9) = init_P(10, 10) = init_P(11, 11) = 0.00001;
   init_P(15, 15) = init_P(16, 16) = init_P(17, 17) = 0.0001;
   init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = 0.001;
-  // The world vertical is a constant of the map frame: gravity carries no uncertainty of its own, and what the
-  // start in motion left in it shows as roll and pitch, which the stationary alignment levels.
+  // Until a scan seeds the local map the frame is the one this state lays down: its vertical is the gravity
+  // itself, which so carries no uncertainty of its own, and what the accelerometer mean left in the levelling
+  // shows as roll and pitch. The seeding scan then defines the odometry frame by its own pose, and that
+  // uncertainty becomes the gravity's (seed_frame_covariance.hpp).
   init_P(21, 21) = init_P(22, 22) = 0.0;
-  // The odometry frame is defined by this state: its origin is where the platform starts and its heading is the
-  // heading it starts with. Those four coordinates are the frame's definition and carry no error; nothing can
-  // observe them, and a variance given to them would be a statement about nothing. The first keyframe is written
-  // at this pose and never revised, so such a variance would stay in every map point, and each later scan would
-  // read a lever arm times that variance as a correlation between its position and its heading.
+  // The frame's origin is where the platform starts and its heading the one it starts with. Those four
+  // coordinates are the frame's definition and carry no error; nothing can observe them, and a variance given to
+  // them would be a statement about nothing.
   init_P.block<3, 3>(0, 0).setZero();
   // Roll and pitch are what the accelerometer mean above levelled them to: its bias across the vertical stays in
   // them, tied to the bias, and so does the mean's own error. The samples of a window in motion do not average

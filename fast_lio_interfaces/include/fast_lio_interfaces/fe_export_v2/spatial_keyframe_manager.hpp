@@ -9,11 +9,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <fast_lio_interfaces/fe_export_v2/fe_export_contract_v2.hpp>
 #include <fast_lio_interfaces/fe_export_v2/skf_packed_upper_storage.hpp>
 #include <limits>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 namespace lio_slam_core::fe_export_v2
@@ -103,6 +103,123 @@ struct WriteBatchShortCovRecord
 {
   std::uint16_t anchorSlot = 0;
   Matrix6d deltaSigmaOdom = Matrix6d::Zero();
+};
+
+// The write batches by key. A scan's update looks up the batch of every map point its rows are fitted to, so
+// a lookup reads the key's own cell in one array and, when another key took it first, the cells after it: no
+// node is followed. The records stand apart from the cells and stay where they are, so a record found is valid
+// until its key is erased or the table cleared, whatever is inserted meanwhile.
+class WriteBatchTable
+{
+public:
+  void clear() noexcept
+  {
+    std::fill(cells_.begin(), cells_.end(), Cell{});
+    records_.clear();
+    free_.clear();
+    size_ = 0;
+  }
+
+  // Room for this many batches without another table being built.
+  void reserve(std::size_t batches)
+  {
+    std::size_t cells = kMinCells;
+    while (cells < kCellsPerBatch * batches)
+      cells *= 2;
+    if (cells > cells_.size())
+      rebuild(cells);
+  }
+
+  std::size_t size() const noexcept { return size_; }
+
+  const WriteBatchShortCovRecord * find(const WritePoseKey & key) const noexcept
+  {
+    if (size_ == 0)
+      return nullptr;
+    const Cell & cell = cells_[probe(key)];
+    return cell.record == kEmpty ? nullptr : &records_[cell.record];
+  }
+
+  // False for a key the table holds already: its record stays as it is.
+  bool insert(const WritePoseKey & key, const WriteBatchShortCovRecord & record)
+  {
+    reserve(size_ + 1);
+    Cell & cell = cells_[probe(key)];
+    if (cell.record != kEmpty)
+      return false;
+    cell.key = key;
+    if (free_.empty()) {
+      cell.record = static_cast<std::uint32_t>(records_.size());
+      records_.push_back(record);
+    } else {
+      cell.record = free_.back();
+      free_.pop_back();
+      records_[cell.record] = record;
+    }
+    ++size_;
+    return true;
+  }
+
+  // Removes the key. True when the table held it, with the anchor of its record.
+  bool erase(const WritePoseKey & key, std::uint16_t & anchorSlot)
+  {
+    if (size_ == 0)
+      return false;
+    std::size_t hole = probe(key);
+    if (cells_[hole].record == kEmpty)
+      return false;
+    anchorSlot = records_[cells_[hole].record].anchorSlot;
+    free_.push_back(cells_[hole].record);
+    // The keys after the hole that a probe from their own cell reaches only through it move back into it.
+    const std::size_t mask = cells_.size() - 1;
+    for (std::size_t next = (hole + 1) & mask; cells_[next].record != kEmpty; next = (next + 1) & mask) {
+      if (((next - home(cells_[next].key)) & mask) >= ((next - hole) & mask)) {
+        cells_[hole] = cells_[next];
+        hole = next;
+      }
+    }
+    cells_[hole] = Cell{};
+    --size_;
+    return true;
+  }
+
+private:
+  static constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+  // Two cells for each batch: a probe ends at an empty cell, and at half full it rarely passes the first.
+  static constexpr std::size_t kCellsPerBatch = 2;
+  static constexpr std::size_t kMinCells = 16;
+  struct Cell
+  {
+    WritePoseKey key;
+    std::uint32_t record = kEmpty;
+  };
+
+  std::size_t home(const WritePoseKey & key) const noexcept { return WritePoseKeyHash{}(key) & (cells_.size() - 1); }
+
+  // The cell that holds the key, or the empty cell a search for it ends at.
+  std::size_t probe(const WritePoseKey & key) const noexcept
+  {
+    const std::size_t mask = cells_.size() - 1;
+    std::size_t at = home(key);
+    while (cells_[at].record != kEmpty && !(cells_[at].key == key))
+      at = (at + 1) & mask;
+    return at;
+  }
+
+  void rebuild(std::size_t cells)
+  {
+    std::vector<Cell> old(cells, Cell{});
+    old.swap(cells_);
+    for (const Cell & cell : old) {
+      if (cell.record != kEmpty)
+        cells_[probe(cell.key)] = cell;
+    }
+  }
+
+  std::vector<Cell> cells_;  // a power of two of them, or none
+  std::deque<WriteBatchShortCovRecord> records_;
+  std::vector<std::uint32_t> free_;  // records of erased keys, taken again by the next insert
+  std::size_t size_ = 0;
 };
 
 struct SpatialAnchorRecord
@@ -592,11 +709,9 @@ public:
     if (static_cast<int>(anchorSlot) >= totalSlotCapacity_ || !anchors_[anchorSlot].active) {
       return false;
     }
-    const auto it = writeBatches_.find(key);
-    if (it != writeBatches_.end()) {
+    if (!writeBatches_.insert(key, WriteBatchShortCovRecord{anchorSlot, deltaSigmaOdom})) {
       return false;  // Duplicate key rejected.
     }
-    writeBatches_.emplace(key, WriteBatchShortCovRecord{anchorSlot, deltaSigmaOdom});
     ++anchors_[anchorSlot].liveWriteBatchCount;
     return true;
   }
@@ -606,12 +721,10 @@ public:
   {
     outRetiredAnchorSlots.clear();
     for (const WritePoseKey & key : retiredKeys) {
-      const auto it = writeBatches_.find(key);
-      if (it == writeBatches_.end()) {
+      std::uint16_t anchorSlot = 0;
+      if (!writeBatches_.erase(key, anchorSlot)) {
         continue;
       }
-      const std::uint16_t anchorSlot = it->second.anchorSlot;
-      writeBatches_.erase(it);
 
       if (static_cast<int>(anchorSlot) >= totalSlotCapacity_ || !anchors_[anchorSlot].active) {
         continue;
@@ -654,15 +767,12 @@ public:
     }
   }
 
-  bool hasWritePoseBatch(const WritePoseKey & key) const noexcept
-  {
-    return writeBatches_.find(key) != writeBatches_.end();
-  }
+  bool hasWritePoseBatch(const WritePoseKey & key) const noexcept { return writeBatches_.find(key) != nullptr; }
 
+  // The record of a staged batch, valid until the batch is retired or the manager cleared; null without one.
   const WriteBatchShortCovRecord * lookupWriteBatchShortCov(const WritePoseKey & key) const noexcept
   {
-    const auto it = writeBatches_.find(key);
-    return (it == writeBatches_.end()) ? nullptr : &it->second;
+    return writeBatches_.find(key);
   }
 
   const SpatialAnchorRecord * anchorRecord(std::uint16_t slot) const noexcept
@@ -698,7 +808,7 @@ private:
   int totalSlotCapacity_ = 0;
   std::vector<SpatialAnchorRecord> anchors_;
   std::vector<std::uint16_t> activeAnchorSlots_;
-  std::unordered_map<WritePoseKey, WriteBatchShortCovRecord, WritePoseKeyHash> writeBatches_;
+  WriteBatchTable writeBatches_;
   std::int32_t currentFirstPassSlot_ = kInvalidSlotIndex;
   bool hasLastWriteTime_ = false;
   double lastWriteTimeSec_ = 0.0;

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <omp.h>
+#include <vector>
 
 #include "use-ikfom.hpp"
 
@@ -292,6 +293,131 @@ void checkUpdate(const Observation & H, const Eigen::VectorXd & residual, bool e
   ASSERT_EQ(eigen.info(), Eigen::Success);
   EXPECT_GT(eigen.eigenvalues().minCoeff(), 0.0);
 }
+
+constexpr int kGravity = 21;
+
+// Planes seen from a body, as the lidar model hands them to the iterated update: row k is the distance of the
+// body's point k, carried by the pose, from plane k, and is zero at the pose the planes were measured from. The
+// rows turn with the attitude, so the update takes more than one step to that pose, and what the prior ties to
+// the pose, the gravity direction with it, moves at every step. Reduced, the rows come as the normal equations
+// of the pose instead.
+struct PlaneScene
+{
+  static constexpr double kRowVariance = 0.01;  // m^2
+  Filter filter;
+  std::vector<Eigen::Vector3d> normals, points;
+  std::vector<double> offsets;
+  bool reduced = false;
+  lio_slam_core::SaturatedLidarNormalEquations<6> equations;
+  // The state of every evaluation, and the last one's rows over the filter's coordinates.
+  std::vector<state_ikfom> evaluatedAt;
+  Observation rows;
+
+  PlaneScene(const state_ikfom & measuredFrom, bool reduce) : reduced(reduce)
+  {
+    const Eigen::Matrix3d rot = measuredFrom.rot.toRotationMatrix();
+    for (int axis = 0; axis < 3; ++axis) {
+      for (int k = 0; k < 3; ++k) {
+        normals.push_back(Eigen::Vector3d::Unit(axis));
+        points.emplace_back(
+          std::cos(1.0 + 2.0 * axis + k), std::sin(0.5 + axis + 3.0 * k), std::cos(2.0 + 3.0 * axis - k));
+        offsets.push_back(-normals.back().dot(rot * points.back() + measuredFrom.pos));
+      }
+    }
+    // Two evaluations, and the update closes at the second whatever its step.
+    std::array<double, state_ikfom::DOF> limit;
+    limit.fill(0.0);
+    filter.init_dyn_share_context(
+      nullptr,
+      nullptr,
+      nullptr,
+      [](void * self, state_ikfom & state, esekfom::dyn_share_datastruct<double> & data) {
+        static_cast<PlaneScene *>(self)->evaluate(state, data);
+      },
+      this,
+      1,
+      limit.data());
+  }
+  PlaneScene(const PlaneScene &) = delete;
+  PlaneScene & operator=(const PlaneScene &) = delete;
+
+  void evaluate(const state_ikfom & state, esekfom::dyn_share_datastruct<double> & data)
+  {
+    const Eigen::Matrix3d rot = state.rot.toRotationMatrix();
+    const auto count = static_cast<Eigen::Index>(points.size());
+    data.h_x = Eigen::MatrixXd::Zero(count, 12);
+    data.h.resize(count);
+    for (Eigen::Index k = 0; k < count; ++k) {
+      const auto i = static_cast<std::size_t>(k);
+      data.h_x.block<1, 3>(k, 0) = normals[i].transpose();
+      data.h_x.block<1, 3>(k, 3) = points[i].cross(rot.transpose() * normals[i]).transpose();
+      data.h(k) = -(normals[i].dot(rot * points[i] + state.pos) + offsets[i]);
+    }
+    if (reduced) {
+      const Eigen::Matrix<double, Eigen::Dynamic, 6> pose = data.h_x.leftCols<6>();
+      equations.G = pose.transpose() * pose / kRowVariance;
+      equations.b = pose.transpose() * data.h / kRowVariance;
+      data.pose_equations = &equations;
+    }
+    evaluatedAt.push_back(state);
+    rows = Observation::Zero(count, state_ikfom::DOF);
+    rows.leftCols<12>() = data.h_x;
+  }
+};
+
+// The iterated update's covariance against the Kalman update written out where its last step was taken: the
+// prior carried to the tangent of the state that step corrects, conditioned on the rows of that state, and
+// reset over the step from that state. The carry and the reset are the derivatives of the manifold's own
+// operations, taken numerically.
+void checkIteratedUpdate(bool reduced)
+{
+  state_ikfom start = initialState();
+  Delta apart = Delta::Zero();
+  apart.segment<3>(0) << 0.4, -0.3, 0.2;
+  apart.segment<3>(3) << 0.3, -0.2, 0.35;
+  state_ikfom measuredFrom = start;
+  measuredFrom.boxplus(apart);
+  PlaneScene scene(measuredFrom, reduced);
+  scene.filter.change_x(start);
+  Cov prior = correlatedPrior();
+  scene.filter.change_P(prior);
+
+  double solveTime = 0.0;
+  Filter::UpdateDiagnostics diagnostics;
+  scene.filter.update_iterated_dyn_share_modified(PlaneScene::kRowVariance, solveTime, &diagnostics);
+  ASSERT_EQ(scene.evaluatedAt.size(), 2U);
+  const state_ikfom & corrected = scene.evaluatedAt.back();
+  Delta moved;
+  corrected.boxminus(moved, start);
+  const Delta step = diagnostics.last_dx;
+
+  const Cov carry = numericalReset(start, moved);
+  const Cov atStep = carry * prior * carry.transpose();
+  const Observation & H = scene.rows;
+  const Eigen::MatrixXd innovation =
+    H * atStep * H.transpose() + PlaneScene::kRowVariance * Eigen::MatrixXd::Identity(H.rows(), H.rows());
+  const Eigen::MatrixXd gain = innovation.ldlt().solve(H * atStep).transpose();
+  const Cov conditioned = atStep - gain * H * atStep;
+  const Cov reset = numericalReset(corrected, step);
+  const Cov expected = reset * conditioned * reset.transpose();
+
+  // The first step moved the gravity direction and the second moves it again. A reset whose direction block
+  // starts from the propagated state, as the update once took it, gives another covariance.
+  Cov fromPropagated = reset;
+  Eigen::Matrix<double, 2, 3> Nx;
+  Eigen::Matrix<double, 3, 2> Mx;
+  state_ikfom after = scene.filter.get_x();
+  const MTK::vect<2, double> turned = step.segment<2>(kGravity);
+  after.S2_Nx_yy(Nx, kGravity);
+  start.S2_Mx(Mx, turned, kGravity);
+  fromPropagated.block<2, 2>(kGravity, kGravity) = Nx * Mx;
+  ASSERT_GT(turned.norm(), 1e-4);
+  ASSERT_GT((fromPropagated * conditioned * fromPropagated.transpose() - expected).norm(), 1e-4);
+
+  EXPECT_LT((scene.filter.get_P() - expected).norm(), 2e-9);
+  EXPECT_LT((scene.filter.get_P() - scene.filter.get_P().transpose()).norm(), 1e-12);
+  EXPECT_LT((diagnostics.covariance_diag_after - expected.diagonal()).norm(), 2e-9);
+}
 }  // namespace
 
 TEST(SimpleUpdateTangent, RotationJacobianMatchesTheHighPrecisionReference)
@@ -420,4 +546,16 @@ TEST(SimpleUpdateTangent, RepeatedUpdatesRemainFiniteSymmetricAndPositive)
     ASSERT_EQ(eigen.info(), Eigen::Success);
     ASSERT_GT(eigen.eigenvalues().minCoeff(), 0.0) << cycle;
   }
+}
+
+// The update's last step leaves the state the step before it reached, not the propagated one: the covariance is
+// reset over that step from there. Both forms of the lidar's rows close the same way.
+TEST(IteratedUpdateTangent, RowsCloseInTheTangentTheLastStepLeavesTheIterateFor)
+{
+  checkIteratedUpdate(false);
+}
+
+TEST(IteratedUpdateTangent, ReducedEquationsCloseInTheTangentTheLastStepLeavesTheIterateFor)
+{
+  checkIteratedUpdate(true);
 }

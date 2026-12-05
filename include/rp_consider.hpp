@@ -38,7 +38,6 @@ struct RollPitchConsiderParams
 
 struct RollPitchConsiderInputs
 {
-  bool body_static_now = false;   ///< the IMU says the body is at rest over this scan
   bool engulf_latched = false;
   double since_release_s = -1.0;  ///< s since the last engulfment release; < 0 = none yet
   double rp_info_prev = 0.0;      ///< the previous scan's roll/pitch information (rollPitchInformation)
@@ -78,10 +77,6 @@ inline bool considerRollPitchThisScan(const RollPitchConsiderParams & p, const R
   }
   if (p.max_consider_s > 0.0 && std::isfinite(in.consider_age_s) && in.consider_age_s > p.max_consider_s) {
     return false;
-  }
-  // At rest every scan repeats one view of the scene, and the accelerometer levels roll and pitch by itself.
-  if (in.body_static_now) {
-    return true;
   }
   if (p.while_engulfed && in.engulf_latched) {
     return true;

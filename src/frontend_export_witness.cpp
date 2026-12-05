@@ -415,9 +415,9 @@ void FrontendExportCompanionHost::afterPublished(const FrontendMeasurement & mea
   if (writes)
     nearest =
       kfMgr_.findNearestRevisitCandidate(scan.anchor.positionOdom, exportEpoch_, scan.anchor.currentMapGeneration);
-  // Reducing the scan's rows by anchor costs more than everything else here, and only a revisit's gate and the
-  // trace read the result: their scans are reduced now, any other when frameBlocks() is read.
-  unreduced_ = debug || nearest ? nullptr : &measurement;
+  // Reducing the scan's rows by anchor costs more than everything else here, and only a revisit's gate decides
+  // by the result: its scan is reduced now, before the anchors change, any other when frameBlocks() is read.
+  unreduced_ = nearest ? nullptr : &measurement;
   if (unreduced_ == nullptr)
     measurement.collectCompanionLidarWitness(kfMgr_, frameBlocks_);
   fe::RevisitGateInput gate;
@@ -476,9 +476,19 @@ void FrontendExportCompanionHost::logWitness(const PublishedWitnessScan & scan,
                                              int candidate,
                                              const fe::RevisitCandidateGeometry & geom) const
 {
+  const bool hasDecision = decision.anchorSlot >= 0 || decision.action == fe::AnchorAction::kCapacityExceeded;
+  const int action = hasDecision ? static_cast<int>(decision.action) : 0;
+  if (unreduced_ != nullptr) {
+    // The scan's rows are not reduced by anchor and no gate read them: the line names what it has, and none of
+    // the counts of an earlier scan's reduction.
+    std::cerr << "[KF-WITNESS] scan_seq=" << scan.scanSeq << " epoch=" << exportEpoch_
+              << " gen=" << frameBlocks_.mapGeneration << " map_write=" << scan.mapWrite
+              << " kflive=" << kfMgr_.activeAnchorCount() << " cand_slot=" << candidate << " action=" << action
+              << " overflow=" << overflowLatched_ << '\n';
+    return;
+  }
   const auto * rec = candidate >= 0 ? kfMgr_.anchorRecord(static_cast<std::uint16_t>(candidate)) : nullptr;
   const auto & eval = decision.revisitGate;
-  const bool hasDecision = decision.anchorSlot >= 0 || decision.action == fe::AnchorAction::kCapacityExceeded;
   std::cerr << "[KF-WITNESS] scan_seq=" << scan.scanSeq << " epoch=" << exportEpoch_
             << " gen=" << frameBlocks_.mapGeneration << " status=" << static_cast<int>(frameBlocks_.status)
             << " map_write=" << scan.mapWrite << " kflive=" << kfMgr_.activeAnchorCount()
@@ -488,7 +498,7 @@ void FrontendExportCompanionHost::logWitness(const PublishedWitnessScan & scan,
             << " eta=" << eval.candidateShareEta << " sqrt_l2_m=" << eval.candidateNormalSqrtLambda2
             << " cand_res_mm=" << 1000.0 * eval.candidateMeanAbsResidualM
             << " gate1236=" << (eval.nonDegradedOk && eval.featureCountOk && eval.residualOk && eval.oneHopShareOk)
-            << " gate4=na gate5=na action=" << (hasDecision ? static_cast<int>(decision.action) : 0)
-            << " unmapped_refs=" << frameBlocks_.unmappedRefs << " overflow=" << overflowLatched_ << '\n';
+            << " gate4=na gate5=na action=" << action << " unmapped_refs=" << frameBlocks_.unmappedRefs
+            << " overflow=" << overflowLatched_ << '\n';
 }
 }  // namespace fast_lio

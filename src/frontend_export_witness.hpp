@@ -158,10 +158,10 @@ public:
   bool overflowLatched() const { return overflowLatched_; }
   std::uint64_t exportEpoch() const { return exportEpoch_; }
   std::uint64_t coordinateEpoch() const { return coordinateEpoch_; }
-  /// The last published scan's rows by anchor. afterPublished() reduces them for a scan that judges a revisit
-  /// and for a traced one. Any other scan's are reduced here, at the first read, from the measurement model the
-  /// scan was published with and against the keyframes as they are then: read them before that model's next
-  /// scan begins.
+  /// The last published scan's rows by anchor. afterPublished() reduces them for a scan that judges a revisit,
+  /// against the keyframes its gate decides on. Any other scan's are reduced here, at the first read, from the
+  /// measurement model the scan was published with and against the keyframes as they are then: read them before
+  /// that model's next scan begins. The trace of such a scan names no count of them.
   const FrameAnchorBlocks & frameBlocks() const;
 
 private:

@@ -820,9 +820,10 @@ ${sanitizer_tests}
   if(TARGET test_imu_backlog_policy)
     target_include_directories(test_imu_backlog_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
-  # Pure header, Eigen only: the window-mean linear acceleration the levelling prior
+  # Pure headers, no ROS: the window-mean linear acceleration the levelling prior
   # subtracts from the specific-force mean, and when it must be withheld
-  # (docs/PGO_LOOP_TUNING.md section 7.3).
+  # (docs/PGO_LOOP_TUNING.md section 7.3); the stationary alignment's rows over the
+  # filter's state.
   ament_add_gtest(test_gravity_align_kinematics test/test_gravity_align_kinematics.cpp)
   if(TARGET test_gravity_align_kinematics)
     target_include_directories(test_gravity_align_kinematics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})

@@ -137,65 +137,13 @@ inline double leanOfAcceleration(const Eigen::Vector3d & accel, double gravity)
   return std::atan2(std::hypot(accel.x(), accel.y()), gravity);
 }
 
-// ── The accelerometer bias in the levelling measurement ──────────────────────
-// At rest the accelerometer reads b_a − Rᵀg (FAST-LIO's IMU model, g the gravity state), a specific force of
-// magnitude G — the IMU scaling makes the accelerometer mean exactly G_m_s2, and b_a is in the same units. Its
-// direction is, to first order in b_a/G, up_body + P⊥·b_a/G with P⊥ = I − up_body·up_bodyᵀ: the bias across the
-// vertical tilts the measured vertical, the bias along it only changes the length the normalisation drops. A
-// levelling measurement therefore carries both the bias term and its column.
-
-/// I − u·uᵀ for a unit vector u: the projection across it.
-inline Eigen::Matrix3d projectionAcross(const Eigen::Vector3d & unit)
-{
-  return Eigen::Matrix3d::Identity() - unit * unit.transpose();
-}
-
-/// The body-frame vertical with the first-order horizontal bias contribution P⊥·b_a/G.
-inline Eigen::Vector3d
-levellingPrediction(const Eigen::Vector3d & up_body, const Eigen::Vector3d & bias, double gravity)
-{
-  return up_body + projectionAcross(up_body) * bias / gravity;
-}
-
-/// ∂ levellingPrediction / ∂b_a: P⊥/G.
-inline Eigen::Matrix3d levellingBiasJacobian(const Eigen::Vector3d & up_body, double gravity)
-{
-  return projectionAcross(up_body) / gravity;
-}
-
-/// ∂ levellingPrediction / ∂up_body: (1 − uᵀb/G)I − u·bᵀ/G.
-inline Eigen::Matrix3d
-levellingUpJacobian(const Eigen::Vector3d & up_body, const Eigen::Vector3d & bias, double gravity)
-{
-  return (1.0 - up_body.dot(bias) / gravity) * Eigen::Matrix3d::Identity() - (up_body * bias.transpose()) / gravity;
-}
-
-/// ∂ levellingPrediction / ∂δθ for right-perturbation R_new = R · Exp(δθ), where up_body = Rᵀ u_world: A · [up_body]×.
-inline Eigen::Matrix3d
-levellingAttitudeJacobian(const Eigen::Vector3d & up_body, const Eigen::Vector3d & bias, double gravity)
-{
-  Eigen::Matrix3d cross;
-  cross << 0.0, -up_body.z(), up_body.y(), up_body.z(), 0.0, -up_body.x(), -up_body.y(), up_body.x(), 0.0;
-  return levellingUpJacobian(up_body, bias, gravity) * cross;
-}
-
-/// ∂ levellingPrediction / ∂δγ for S² gravity perturbation δg = M(g) · δγ, g_norm = ‖g‖: −(1/g_norm) · A · Rᵀ · M(g).
-inline Eigen::Matrix<double, 3, 2> levellingGravityJacobian(const Eigen::Vector3d & up_body,
-                                                            const Eigen::Vector3d & bias,
-                                                            double gravity,
-                                                            const Eigen::Matrix3d & R_world_body,
-                                                            const Eigen::Matrix<double, 3, 2> & s2_mx,
-                                                            double grav_norm)
-{
-  if (!(grav_norm > 1e-6))
-    return Eigen::Matrix<double, 3, 2>::Zero();
-  return -(1.0 / grav_norm) * levellingUpJacobian(up_body, bias, gravity) * R_world_body.transpose() * s2_mx;
-}
-
 // ── What a levelling leaves in the attitude it set ───────────────────────────
-// An attitude turned until the vertical it predicts is the accelerometer mean's direction keeps what tilted that
-// mean: δθ = [up_body]× (b_a / G + e), with e the mean's own error in unit-vector units and δθ the right
-// perturbation of levellingAttitudeJacobian. Rotation about the vertical is not in it.
+// At rest the accelerometer reads b_a − Rᵀg (FAST-LIO's IMU model, g the gravity state), a specific force of
+// magnitude G — the IMU scaling makes the accelerometer mean exactly G_m_s2, and b_a is in the same units. An
+// attitude turned until the vertical it predicts is that mean's direction keeps what tilted the mean:
+// δθ = [up_body]× (b_a / G + e), with e the mean's own error in unit-vector units and δθ the right perturbation
+// R·Exp(δθ). Rotation about the vertical is not in it. (The update that levels a running filter models the
+// reading itself: stationary_gravity_rows.hpp.)
 
 /// The covariance of that tilt and its covariance with b_a.
 struct LevelledTilt

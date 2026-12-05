@@ -8771,6 +8771,11 @@ constexpr double kAgreementAccel = 1.5;        // m/s^2
 constexpr double kAgreementDriveStart = 2.66;  // s
 constexpr double kAgreementBrakeStart = 4.60;  // s
 constexpr double kAgreementRamp = 1.0;         // s
+// The floor patch observes roll and pitch on every scan. For the consider update to take its turn the information
+// rule is set above what any scan of the patch can carry (each of its points lies within 10 m and adds at most
+// its range squared), and the cap on a stretch ends each one, so that the full update takes its turn as well.
+constexpr double kAgreementConsiderBelowInfo = static_cast<double>(kScanPoints) * 10.0 * 10.0;  // m^2
+constexpr double kAgreementConsiderStretch = 0.5;                                               // s
 // Up to the first update attached to two keyframes the two covariances part by the rounding of their steps: below
 // 1e-13 where this was measured (x86_64, -O1), with room here for a build that contracts or orders them otherwise.
 constexpr double kAgreementCovarianceTolerance = 1e-12;
@@ -8929,6 +8934,8 @@ private:
                                    rclcpp::Parameter("gravity_align_en", true),
                                    rclcpp::Parameter("gravity_align_window_s", 1.0),
                                    rclcpp::Parameter("lidar_consider_rp_en", true),
+                                   rclcpp::Parameter("lidar_consider_rp_min_info", kAgreementConsiderBelowInfo),
+                                   rclcpp::Parameter("lidar_consider_rp_max_s", kAgreementConsiderStretch),
                                    rclcpp::Parameter("wheel_odom_en", true),
                                    rclcpp::Parameter("diagnostics.kalman_channel_enable", true)})
       setParam(cfg, parameter);
@@ -9273,6 +9280,7 @@ TEST(AnchorLifecycleExport, TheCompanionCovarianceIsTheFiltersThroughEveryStepOf
     << "at the scan ending " << run.worst_shared_gap_scan << ", largest keyframe gain " << run.worst_keyframe_gain;
   EXPECT_GT(run.moving_two_keyframes, 0);
   EXPECT_GT(run.considered, 0);
+  EXPECT_LT(run.considered, run.followed) << "no update estimated roll and pitch";
   EXPECT_GE(run.levelled, 2) << "one stationary gravity alignment per rest";
   EXPECT_GT(run.wheel_updates, 0);
   EXPECT_GT(run.zero_velocity, 0);

@@ -135,8 +135,10 @@
 #include "reference_health_contract.hpp"
 #include "rp_consider.hpp"
 #include "runaway_watchdog.hpp"
+#include "seed_frame_covariance.hpp"
 #include "static_evidence.hpp"
 #include "stationary_anchor_policy.hpp"
+#include "stationary_gravity_rows.hpp"
 #include "timing_log_ring.hpp"
 #include "voxel_downsample.hpp"
 #include "wheel_speed_input.hpp"
@@ -5103,8 +5105,7 @@ private:
 #endif
     const bool kept_prior =
       rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_, &seed_admitted);
-    exportWitness_.onMapReset(fast_lio::mapGeneration(ikdtree).value_or(0), false);
-    recordSeedWitness(seed_scan_seq, prior_map_installed_, seed_admitted);
+    witnessRebuiltMap(seed_scan_seq, seed_admitted);
     map_reach_.noteWritten();                           // the rebuilt map is seeded from this scan
     fast_lio::resetParkedMapWrite(&parked_map_write_);  // nothing proves rest on the rebuilt map yet
     const auto prior =
@@ -5864,10 +5865,30 @@ private:
     }
   }
 
+  // A map rebuilt in a mission is seeded in the frame the mission has run in, so no later seed redefines that
+  // frame. The old map's keyframes end with it, and the scan the new one is seeded from is its first.
+  void witnessRebuiltMap(std::uint64_t seedScanSeq, bool seedAdmitted)
+  {
+    odometry_frame_.placedOtherwise();
+    exportWitness_.onMapReset(fast_lio::mapGeneration(ikdtree).value_or(0), false);
+    recordSeedWitness(seedScanSeq, prior_map_installed_, seedAdmitted);
+  }
+
+  // The seed that defines the odometry frame (fast_lio::OdometryFrameDefinition) carries the filter's covariance
+  // into that frame, once, before anything reads it.
+  void defineOdometryFrameBySeed(bool priorInstalled)
+  {
+    if (odometry_frame_.seedDefines(fast_lio::mapBackendHoldsPoints(ikdtree), priorInstalled)) {
+      fast_lio::SeedFrameMatrix seeded = fast_lio::seedFrameCovariance(kf.get_x(), kf.get_P());
+      kf.change_P(seeded);
+    }
+  }
+
   void writeInitialSeed(bool add, bool priorInstalled)
   {
     if (!add) {
       fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq);
+      defineOdometryFrameBySeed(priorInstalled);
       recordSeedWitness(lifecycle_scan_seq, priorInstalled);
       return;
     }
@@ -5875,6 +5896,7 @@ private:
     // point of wrote nothing to anchor, and the map has already retired its key: take that key out.
     const auto sizeBefore = static_cast<std::size_t>(ikdtree.size());
     fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq);
+    defineOdometryFrameBySeed(priorInstalled);
     recordSeedWitness(lifecycle_scan_seq, priorInstalled, static_cast<std::size_t>(ikdtree.size()) > sizeBefore);
   }
 
@@ -5994,22 +6016,22 @@ private:
     const V3D measured_up = f_meas / a_norm;
     if ((measured_up - up_body).norm() > 0.5)
       return;
-    levelToMeasuredVertical(p, st, up_body, measured_up, lin_term);
+    levelToMeasuredVertical(p, st, measured_up, lin_term);
     grav_win.clear();
   }
 
-  // The levelling update itself, on the attitude alone: the world vertical is fixed, and the accelerometer
-  // bias across it is inside the measurement's sigma, to which the compensation adds its own in quadrature.
-  // h(x) = Rᵀ·up_world with R = R̂·Exp(δθ), so ∂h/∂δθ = [up_body]×: heading lies in its null space.
+  // The levelling update itself. The window's mean is the accelerometer's reading at rest with its bias still
+  // in it, so the prediction is the direction of that reading, b_a − Rᵀg, and the update holds the attitude,
+  // the bias and the gravity's direction against it together (stationaryGravityRows): one window cannot tell
+  // a tilt from a bias across the vertical, and the covariance says so; heading lies in the null space. The
+  // compensation adds its sigma to the measurement's in quadrature.
   void levelToMeasuredVertical(const fast_lio::FrontendParams & p,
                                const state_ikfom & before,
-                               const V3D & up_body,
                                const V3D & measured_up,
                                const fast_lio::LinearAccelerationTerm & lin_term)
   {
-    Eigen::Matrix<double, Eigen::Dynamic, 23> H;
-    H.setZero(3, 23);
-    H.block<3, 3>(0, 3) = fast_lio::levellingAttitudeJacobian(up_body, Zero3d, fast_lio::G_m_s2);
+    const fast_lio::StationaryGravityRows model = fast_lio::stationaryGravityRows(before);
+    Eigen::Matrix<double, Eigen::Dynamic, 23> H = model.jacobian;
     const double n2 = p.gravity_align_noise_static * p.gravity_align_noise_static +
                       (lin_term.valid ? lin_term.sigma * lin_term.sigma : 0.0);
     const Eigen::Vector3d R_diag(n2, n2, n2);
@@ -6017,17 +6039,17 @@ private:
     Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
     if (p.kalman_channel_diag_en)
       covarianceBefore = kf.get_P();
-    kf.update_simple(H, measured_up - up_body, R_diag, p.kalman_channel_diag_en ? &diagnostics : nullptr);
+    kf.update_simple(H, measured_up - model.predicted, R_diag, p.kalman_channel_diag_en ? &diagnostics : nullptr);
     state_point = kf.get_x();
     if (degeneracy_debug) {
       const V3D deul = SO3ToEuler(state_point.rot) - SO3ToEuler(before.rot);
       std::cerr << "[GALIGN] sig_eff=" << std::sqrt(n2)
-                << " tilt_deg=" << std::asin(std::min(1.0, up_body.cross(measured_up).norm())) * 57.2958
+                << " tilt_deg=" << std::asin(std::min(1.0, model.predicted.cross(measured_up).norm())) * 57.2958
                 << " alin=" << (lin_term.valid ? lin_term.accel.norm() : 0.0) << " dRPY_deg=[" << deul.x() << ","
                 << deul.y() << "," << deul.z() << "] posZ=" << state_point.pos[2] << "m" << std::endl;
     }
     if (p.kalman_channel_diag_en)
-      writeKalmanChannel("gravity", before, state_point, covarianceBefore, diagnostics, measured_up, up_body);
+      writeKalmanChannel("gravity", before, state_point, covarianceBefore, diagnostics, measured_up, model.predicted);
   }
 
   void markPublishedRecord()
@@ -6267,6 +6289,7 @@ private:
                              fast_lio::kInitialPoseSize);
               }
               if (injection.valid) {
+                odometry_frame_.placedOtherwise();
                 new_state.pos = injection.position;
                 new_state.rot = SO3(injection.orientation);
                 kf.change_x(new_state);
@@ -6533,15 +6556,12 @@ private:
       EkfUpdateDiagnostics lidarDiagnostics;
       // The update's prior covariance: the diagnostics write it, and a recovery's entry-view match takes it.
       const Eigen::Matrix<double, 23, 23> lidarCovarianceBefore = kf.get_P();
-      // The IMU's verdict on this scan: at rest the lidar update leaves roll and pitch to the stationary gravity
-      // alignment further down, which reads the same verdict.
+      // The IMU's verdict on this scan, which the stationary gravity alignment further down reads.
       const bool body_static_scan = body_is_static(Measures, lidar_end_time);
       {
-        // Consider roll/pitch on this scan? Decided from the body being at rest, from what the previous scan left
-        // (its roll/pitch information and z_weak), the guard's latch and the time since the last release
-        // (rp_consider.hpp).
+        // Consider roll/pitch on this scan? Decided from what the previous scan left (its roll/pitch information
+        // and z_weak), the guard's latch and the time since the last release (rp_consider.hpp).
         fast_lio::RollPitchConsiderInputs consider_in;
-        consider_in.body_static_now = body_static_scan;
         consider_in.engulf_latched = engulf_latched;
         consider_in.since_release_s = engulf_release_time > 0.0 ? lidar_end_time - engulf_release_time : -1.0;
         consider_in.rp_info_prev = measured.lidar_rot_obs_rp_min;
@@ -7618,6 +7638,9 @@ private:
   bool prior_map_pending_ = false;
   Eigen::Isometry3d prior_map_installed_T_ = Eigen::Isometry3d::Identity();
   bool prior_map_installed_ = false;
+  // What places the odometry frame: the first local seed, unless a start pose given from outside, a prior map
+  // in its own frame or a rebuilt map did (defineOdometryFrameBySeed).
+  fast_lio::OdometryFrameDefinition odometry_frame_;
   unsigned prior_map_installs_ = 0;
   rclcpp::Subscription<geometry_msgs::msg::TransformStamped>::SharedPtr prior_map_align_sub_;
   std::uint64_t entry_view_round_ = 0;  // the recovery episode the entry view was last opened for

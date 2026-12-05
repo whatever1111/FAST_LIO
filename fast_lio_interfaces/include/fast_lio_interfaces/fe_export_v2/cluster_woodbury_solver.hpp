@@ -1,6 +1,7 @@
 #pragma once
 
-#include <Eigen/LU>
+#include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
 
 #include <fast_lio_interfaces/fe_export_v2/skf_packed_upper_storage.hpp>
 
@@ -66,13 +67,11 @@ class ClusterWoodburySolver
     Matrix g = Matrix::Zero();
     Vector b = Vector::Zero();
     std::vector<SlotBlock> slotG;
-    // The reflectors are formed down the columns of qrW and applied along the rows of qrZ and qrMask: each is
-    // stored in the order it is walked. Stored by column, a row would take one cache line for each column, and
-    // lines a whole column of maxRows values apart share a cache set.
+    // The reflectors are formed down the columns of qrW and applied along the rows of qrZ: each is stored in
+    // the order it is walked. Stored by column, a row would take one cache line for each column, and lines a
+    // whole column of maxRows values apart share a cache set.
     Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::ColMajor> qrW;
     Eigen::Matrix<double, Eigen::Dynamic, Dim + 1, Eigen::RowMajor> qrZ;
-    Eigen::Matrix<double, Eigen::Dynamic, 6, Eigen::RowMajor> qrMask;
-    std::vector<std::uint16_t> qrSlots;
   };
   static constexpr std::size_t kSlotValues = fe_export_v2::kMaxTotalSlotCapacity;
   static constexpr std::uint16_t kNoHit = std::numeric_limits<std::uint16_t>::max();
@@ -103,14 +102,11 @@ public:
   {
     const auto capacity = std::min(maxRows, kSlotValues);
     result_.hit_slots.reserve(capacity);
-    result_.hit_weights.reserve(capacity);
     result_.slot_G.reserve(capacity);
     for (auto & t : threads_) {
       t.slotG.resize(capacity);
       t.qrW.resize(static_cast<Eigen::Index>(maxRows), 3);
       t.qrZ.resize(static_cast<Eigen::Index>(maxRows), Dim + 1);
-      t.qrMask.resize(static_cast<Eigen::Index>(maxRows), 6);
-      t.qrSlots.reserve(capacity);
     }
   }
 
@@ -163,27 +159,22 @@ private:
     for (auto slot : result_.hit_slots)
       slotIndex_[slot] = kNoHit;
     result_.hit_slots.clear();
-    result_.hit_weights.clear();
     std::fill_n(starts_.begin(), count + 1, 0);
     for (const auto & row : rows) {
       if (row.cluster >= count || !(row.diagonalVariance > 0 && std::isfinite(row.diagonalVariance)) ||
           (row.slot != kNoAnchorSlot && row.slot >= kSlotValues))
         throw std::invalid_argument("invalid cluster association, keyframe slot or ray variance");
       ++starts_[row.cluster + 1];
-      if (row.slot == kNoAnchorSlot)
+      if (row.slot == kNoAnchorSlot || slotIndex_[row.slot] != kNoHit)
         continue;
-      auto & hit = slotIndex_[row.slot];
-      if (hit == kNoHit) {
-        hit = static_cast<std::uint16_t>(result_.hit_slots.size());
-        result_.hit_slots.push_back(row.slot);
-        result_.hit_weights.push_back(0);
-      }
-      const double weight = 1.0 / row.diagonalVariance;
-      result_.hit_weights[hit] += weight;
+      slotIndex_[row.slot] = 0;
+      result_.hit_slots.push_back(row.slot);
     }
-    const double total = std::accumulate(result_.hit_weights.begin(), result_.hit_weights.end(), 0.0);
-    for (auto & weight : result_.hit_weights)
-      weight /= total;
+    // The hit keyframes in slot order, whichever row met each first: the blocks of two solves over one set of
+    // keyframes then line up, and a caller can keep what it read for that set.
+    std::sort(result_.hit_slots.begin(), result_.hit_slots.end());
+    for (std::size_t hit = 0; hit < result_.hit_slots.size(); ++hit)
+      slotIndex_[result_.hit_slots[hit]] = static_cast<std::uint16_t>(hit);
     std::partial_sum(starts_.begin(), starts_.begin() + count + 1, starts_.begin());
     std::copy_n(starts_.begin(), count, cursor_.begin());
     for (std::size_t i = 0; i < rows.size(); ++i)
@@ -369,7 +360,11 @@ private:
   static void oneSidedJacobi3x3(const Eigen::Matrix3d & bIn, int rank, Eigen::Matrix3d & outU, Eigen::Vector3d & outSig)
   {
     Eigen::Matrix3d m = bIn;
-    for (int sweep = 0; sweep < kJacobiSweeps; ++sweep) {
+    // A sweep that neither swaps nor rotates leaves the columns as it found them, and every later sweep would
+    // repeat it: the sweeps end there, with the columns all of them would end with.
+    bool changed = true;
+    for (int sweep = 0; sweep < kJacobiSweeps && changed; ++sweep) {
+      changed = false;
       for (int p = 0; p < 3; ++p) {
         for (int q = p + 1; q < 3; ++q) {
           double np = m.col(p).norm(), nq = m.col(q).norm();
@@ -378,10 +373,12 @@ private:
           if (np < nq) {
             m.col(p).swap(m.col(q));
             std::swap(np, nq);
+            changed = true;
           }
           const double dot = m.col(p).dot(m.col(q));
           if (std::abs(dot) <= kJacobiOrthoEps * np * nq)
             continue;
+          changed = true;
           const double rho = np / nq;
           const double gamma = (m.col(p) / np).dot(m.col(q) / nq);
           const double zeta = (1.0 / rho - rho) / (2.0 * gamma);
@@ -422,6 +419,8 @@ private:
     }
   }
 
+  // With O the reflectors' product, Z = O^T D^-1/2 [H r] and B = U_s S V^T: R^-1 = D^-1/2 O L O^T D^-1/2 with
+  // L = diag(U_s (I + S^2)^-1 U_s^T, I) on the factor's head rows and the rows after them.
   void reduceSquareRoot(const std::vector<Row> & rows,
                         const ClusterPlaneUncertainty & plane,
                         const Eigen::Vector3d & root,
@@ -432,16 +431,12 @@ private:
                         ThreadData & t) const
   {
     const auto m = static_cast<Eigen::Index>(end - begin);
-    t.qrSlots.clear();
     for (Eigen::Index i = 0; i < m; ++i) {
       const Row & row = rows[order_[begin + static_cast<std::size_t>(i)]];
       const double scale = 1.0 / std::sqrt(row.diagonalVariance);
       t.qrW.row(i) = scale * lever(row, plane).transpose();
       t.qrZ.row(i).template head<Dim>() = scale * row.h.transpose();
       t.qrZ(i, Dim) = scale * row.residual;
-      if (!oneAnchor && row.slot != kNoAnchorSlot &&
-          std::find(t.qrSlots.begin(), t.qrSlots.end(), row.slot) == t.qrSlots.end())
-        t.qrSlots.push_back(row.slot);
     }
     std::array<double, 3> taus{}, rDiag{};
     Eigen::Matrix3d bMat = Eigen::Matrix3d::Zero(), uMat = Eigen::Matrix3d::Zero();
@@ -464,45 +459,42 @@ private:
       net.g.template selfadjointView<Eigen::Lower>().rankUpdate(zr, 1.0);
       net.b.noalias() += t.qrZ(r, Dim) * zr;
     }
-    for (const auto slot : t.qrSlots)
-      addSquareRootSlotBlock(rows, begin, m, rank, slot, taus, uMat, invSqrt, eTop.template leftCols<Dim>(), t);
+    if (!oneAnchor)
+      addSquareRootAnchorBlocks(rows, begin, m, rank, taus, uMat, invSqrt, eTop.template leftCols<Dim>(), t);
   }
 
-  void addSquareRootSlotBlock(const std::vector<Row> & rows,
-                              std::size_t begin,
-                              Eigen::Index m,
-                              int rank,
-                              std::uint16_t slot,
-                              const std::array<double, 3> & taus,
-                              const Eigen::Matrix3d & uMat,
-                              const Eigen::Vector3d & invSqrt,
-                              const Eigen::Matrix<double, 3, Dim> & eTopAll,
-                              ThreadData & t) const
+  // The rows of R^-1 H = D^-1/2 O L Z for a cluster whose rows hit different anchors: L Z in place of Z's H
+  // columns, the reflectors applied back once in the reverse of their order, and each row's share
+  // (R^-1 H)_i^T h_pose_i added to its own anchor. One pass over the cluster, however many anchors it mixes.
+  void addSquareRootAnchorBlocks(const std::vector<Row> & rows,
+                                 std::size_t begin,
+                                 Eigen::Index m,
+                                 int rank,
+                                 const std::array<double, 3> & taus,
+                                 const Eigen::Matrix3d & uMat,
+                                 const Eigen::Vector3d & invSqrt,
+                                 const Eigen::Matrix<double, 3, Dim> & eTop,
+                                 ThreadData & t) const
   {
-    for (Eigen::Index i = 0; i < m; ++i) {
-      const Row & row = rows[order_[begin + static_cast<std::size_t>(i)]];
-      if (row.slot == slot)
-        t.qrMask.row(i) = (1.0 / std::sqrt(row.diagonalVariance)) * row.h.template head<6>().transpose();
-      else
-        t.qrMask.row(i).setZero();
-    }
-    for (int k = 0; k < rank; ++k) {
+    const Eigen::Matrix<double, 3, Dim> head = uMat * (invSqrt.asDiagonal() * eTop);
+    for (int r = 0; r < rank; ++r)
+      t.qrZ.row(r).template head<Dim>() = head.row(r);
+    for (int k = rank - 1; k >= 0; --k) {
       if (taus[k] > 0.0) {
-        Eigen::Matrix<double, 1, 6> proj = Eigen::Matrix<double, 1, 6>::Zero();
+        Eigen::Matrix<double, 1, Dim> proj = Eigen::Matrix<double, 1, Dim>::Zero();
         for (Eigen::Index r = k; r < m; ++r)
-          proj.noalias() += t.qrW(r, k) * t.qrMask.row(r);
+          proj.noalias() += t.qrW(r, k) * t.qrZ.row(r).template head<Dim>();
         for (Eigen::Index r = k; r < m; ++r)
-          t.qrMask.row(r).noalias() -= (taus[k] * t.qrW(r, k)) * proj;
+          t.qrZ.row(r).template head<Dim>().noalias() -= (taus[k] * t.qrW(r, k)) * proj;
       }
     }
-    Eigen::Matrix<double, 3, 6> maskTop = Eigen::Matrix<double, 3, 6>::Zero();
-    for (int r = 0; r < rank; ++r)
-      maskTop.row(r) = t.qrMask.row(r);
-    const Eigen::Matrix<double, 3, 6> mTop = invSqrt.asDiagonal() * (uMat.transpose() * maskTop);
-    auto & slotBlock = t.slotG[slotIndex_[slot]];
-    slotBlock.noalias() += eTopAll.transpose() * mTop;
-    for (Eigen::Index r = rank; r < m; ++r)
-      slotBlock.noalias() += t.qrZ.row(r).template head<Dim>().transpose() * t.qrMask.row(r);
+    for (Eigen::Index i = 0; i < m; ++i) {
+      const Row & row = rows[order_[begin + static_cast<std::size_t>(i)]];
+      if (row.slot == kNoAnchorSlot)
+        continue;
+      const Vector weighted = t.qrZ.row(i).template head<Dim>().transpose() / std::sqrt(row.diagonalVariance);
+      t.slotG[slotIndex_[row.slot]].noalias() += weighted * row.h.template head<6>().transpose();
+    }
   }
 
   // Row i of R^-1 H is (h_i - y_h^T l^-1 C^1/2 u_i)^T / d_i; with the pose part of h_i it is
@@ -535,21 +527,13 @@ private:
 
 template<int ActiveDim, int LiveDim = fe_export_v2::kLiveUpdateDim>
 using ClusterLiveActiveBlock = Eigen::Matrix<double, LiveDim, ActiveDim>;
-using ClusterLivePoseBlock = ClusterLiveActiveBlock<6>;
 using ClusterLiveBlock = fe_export_v2::SkfPackedUpperStorage::Matrix18d;
-// The collective anchor of one frame, the weighted mean of the keyframes it hits carried to the
-// frame's pose: its covariance with a live state of LiveDim coordinates, and its own.
-template<int LiveDim = fe_export_v2::kLiveUpdateDim>
-struct CollectiveAnchorBlocks
-{
-  ClusterLiveActiveBlock<6, LiveDim> liveAnchor = ClusterLiveActiveBlock<6, LiveDim>::Zero();
-  fe_export_v2::Matrix6d anchor = fe_export_v2::Matrix6d::Zero();
-};
 
 // The keyframes one frame hits, in the order of its equations' hit_slots, for a caller that holds
 // their blocks itself: gamma[r] carries the error of keyframe r to the frame's pose, liveAnchor is
 // the covariance of the live state with the keyframes (live x 6 k) and anchor that of the keyframes
-// among themselves (6 k x 6 k).
+// among themselves (6 k x 6 k). Of anchor the 6 x 6 blocks on and above the diagonal are read; a caller
+// need not fill the others.
 struct HitKeyframePrior
 {
   std::vector<fe_export_v2::Matrix6d> gamma;
@@ -557,181 +541,205 @@ struct HitKeyframePrior
   Eigen::MatrixXd anchor;
 };
 
-// crossOf(r) is the covariance of the live state with hit keyframe r (LiveDim x 6), pairOf(r, s)
-// that of hit keyframes r and s.
-template<int LiveDim, int ActiveDim, typename CrossOf, typename PairOf>
-CollectiveAnchorBlocks<LiveDim> reduceCollectiveAnchor(const SaturatedLidarNormalEquations<ActiveDim> & eq,
-                                                       const std::vector<fe_export_v2::Matrix6d> & gamma,
-                                                       const CrossOf & crossOf,
-                                                       const PairOf & pairOf)
-{
-  CollectiveAnchorBlocks<LiveDim> blocks;
-  for (std::size_t r = 0; r < gamma.size(); ++r) {
-    const fe_export_v2::Matrix6d transform = eq.hit_weights[r] * gamma[r];
-    blocks.liveAnchor.noalias() += crossOf(r) * transform.transpose();
-    blocks.anchor.noalias() += transform * pairOf(r, r) * transform.transpose();
-    for (std::size_t s = 0; s < r; ++s) {
-      const fe_export_v2::Matrix6d pair = transform * pairOf(r, s) * gamma[s].transpose() * eq.hit_weights[s];
-      blocks.anchor += pair + pair.transpose();
-    }
-  }
-  blocks.anchor = (0.5 * (blocks.anchor + blocks.anchor.transpose())).eval();
-  return blocks;
-}
-
-// Both blocks are zero for a frame matched to the fixed prior map only.
+// A frame's rows as one statistic of unit noise. The rows observe y = H x - sum_r E_r H_pose gamma_r kappa_r + v
+// with Cov(v) = R, x the first ActiveDim live coordinates and kappa_r the error of keyframe r. Their normal
+// equations hold b = H^T R^-1 y and G = H^T R^-1 H, and z = G^-1/2 b = C x - T kappa + n with C = G^1/2,
+// T_r = G^-1/2 slot_G[r] gamma_r and Cov(n) = I. modes holds C and whiten G^-1/2, one row for each direction
+// the rows inform; the row of a direction they do not inform is zero, in both and in z.
 template<int ActiveDim>
-CollectiveAnchorBlocks<> computeCollectiveAnchorBlocks(const fe_export_v2::SkfPackedUpperStorage & storage,
-                                                       const SaturatedLidarNormalEquations<ActiveDim> & eq,
-                                                       const std::vector<fe_export_v2::Matrix6d> & gamma)
+struct WhitenedLidarStatistic
 {
-  if (eq.hit_weights.size() != eq.hit_slots.size() || gamma.size() != eq.hit_slots.size() ||
-      storage.pLl().rows() < fe_export_v2::kLiveUpdateDim)
-    throw std::invalid_argument("collective anchor dimensions");
-  double sum = 0;
-  for (std::size_t r = 0; r < gamma.size(); ++r) {
-    const double w = eq.hit_weights[r];
-    if (!storage.isSlotActive(eq.hit_slots[r]) || !(w >= 0) || !gamma[r].allFinite())
-      throw std::invalid_argument("invalid anchor");
-    sum += w;
-  }
-  constexpr double kWeightSumTolerance = 1e-9;
-  if (!gamma.empty() && std::abs(sum - 1.0) > kWeightSumTolerance)
-    throw std::invalid_argument("anchor weights must sum to one");
-  return reduceCollectiveAnchor<fe_export_v2::kLiveUpdateDim>(
-    eq,
-    gamma,
-    [&](std::size_t r) {
-      const auto col = fe_export_v2::SkfPackedUpperStorage::poseOffset(eq.hit_slots[r]);
-      return storage.pLb().block<fe_export_v2::kLiveUpdateDim, 6>(0, col);
-    },
-    [&](std::size_t r, std::size_t s) { return storage.getBbBlock(eq.hit_slots[r], eq.hit_slots[s]); });
-}
-
-// Workspace of the anchor below: the hit keyframes' weighted transforms side by side (6 x 6 k) and their product
-// with the keyframes' covariance. It keeps its widest size, so a caller that keeps it allocates only for a frame
-// that hits more keyframes than any before it.
-struct CollectiveAnchorScratch
-{
-  Eigen::Matrix<double, 6, Eigen::Dynamic> transform, product;
+  using Active = Eigen::Matrix<double, ActiveDim, ActiveDim>;
+  Active modes = Active::Zero();
+  Active whiten = Active::Zero();
+  Eigen::Matrix<double, ActiveDim, 1> z = Eigen::Matrix<double, ActiveDim, 1>::Zero();
 };
 
-// The same anchor from blocks the caller holds, which lie side by side: with T = [w_0 gamma_0 ... w_k-1 gamma_k-1]
-// it is liveAnchor T^T and T anchor T^T, two matrix products in place of a product for each pair of keyframes.
-// prior.anchor is read whole and is symmetric. transport is applied to the live rows first: the caller's live
-// tangent may have moved since the blocks were read.
-template<int ActiveDim, int LiveDim>
-CollectiveAnchorBlocks<LiveDim> computeCollectiveAnchorBlocks(const HitKeyframePrior & prior,
-                                                              const SaturatedLidarNormalEquations<ActiveDim> & eq,
-                                                              const Eigen::Matrix<double, LiveDim, LiveDim> & transport,
-                                                              CollectiveAnchorScratch & scratch)
+// G is a sum over thousands of rows, each cluster's share formed to the relative accuracy the solver's dense
+// references hold it to; an eigenvalue below that share of the largest, for each of the ActiveDim it can gather
+// from, is the rounding of that sum and no information.
+inline constexpr double kInformationRelativeAccuracy = 1e-12;
+
+template<int ActiveDim>
+WhitenedLidarStatistic<ActiveDim> whitenLidarStatistic(const SaturatedLidarNormalEquations<ActiveDim> & eq)
 {
-  const auto cols = 6 * static_cast<Eigen::Index>(prior.gamma.size());
-  CollectiveAnchorBlocks<LiveDim> blocks;
-  if (prior.gamma.size() == 1) {
-    // One keyframe: the blocks have a fixed size and need no workspace.
-    const fe_export_v2::Matrix6d transform = eq.hit_weights[0] * prior.gamma[0];
-    blocks.liveAnchor.noalias() = prior.liveAnchor.block<LiveDim, 6>(0, 0) * transform.transpose();
-    blocks.anchor.noalias() = transform * prior.anchor.block<6, 6>(0, 0) * transform.transpose();
-  } else if (cols > 0) {
-    if (scratch.transform.cols() < cols) {
-      scratch.transform.resize(6, cols);
-      scratch.product.resize(6, cols);
-    }
-    auto transform = scratch.transform.leftCols(cols);
-    auto product = scratch.product.leftCols(cols);
-    for (std::size_t r = 0; r < prior.gamma.size(); ++r)
-      transform.middleCols<6>(6 * static_cast<Eigen::Index>(r)) = eq.hit_weights[r] * prior.gamma[r];
-    product.noalias() = transform * prior.anchor;
-    blocks.anchor.noalias() = product * transform.transpose();
-    blocks.liveAnchor.noalias() = prior.liveAnchor * transform.transpose();
+  WhitenedLidarStatistic<ActiveDim> out;
+  const Eigen::SelfAdjointEigenSolver<typename WhitenedLidarStatistic<ActiveDim>::Active> eigen(eq.G);
+  const auto & lambda = eigen.eigenvalues();
+  const double floor = ActiveDim * kInformationRelativeAccuracy * lambda(ActiveDim - 1);
+  for (int j = 0; j < ActiveDim; ++j) {
+    if (!(lambda(j) > floor))
+      continue;
+    const double root = std::sqrt(lambda(j));
+    out.modes.row(j) = root * eigen.eigenvectors().col(j).transpose();
+    out.whiten.row(j) = eigen.eigenvectors().col(j).transpose() / root;
   }
-  blocks.anchor = (0.5 * (blocks.anchor + blocks.anchor.transpose())).eval();
-  blocks.liveAnchor = (transport * blocks.liveAnchor).eval();
-  return blocks;
+  out.z.noalias() = out.whiten * eq.b;
+  return out;
 }
 
+// Workspace of a frame's update: T, the hit keyframes' transforms to the whitened statistic side by side
+// (ActiveDim x 6 k), over cols columns. It keeps its widest size, so a caller that keeps it allocates only for
+// a frame that hits more keyframes than any before it.
+template<int ActiveDim>
+struct CollectiveAnchorScratch
+{
+  Eigen::Matrix<double, ActiveDim, Eigen::Dynamic> transform;
+  Eigen::Index cols = 0;
+};
+
 // The names keep the companion's 18 live coordinates; a filter with more uses the same blocks at
-// its own LiveDim. resetGain is reset * kActive; wAnchor is scratch of the posterior.
+// its own LiveDim. gain is K, one column for each component of the whitened statistic; kActive is K C,
+// what the update takes of the observed coordinates, and resetGain is reset * kActive. liveEta and etaEta
+// are the covariance of the live state with eta = T kappa and that of eta, from the prior the gain was
+// solved against.
 template<int ActiveDim, int LiveDim = fe_export_v2::kLiveUpdateDim>
 struct CollectiveSkfUpdate
 {
-  ClusterLiveActiveBlock<ActiveDim, LiveDim> L, kActive, resetGain;
+  ClusterLiveActiveBlock<ActiveDim, LiveDim> gain, kActive, resetGain, liveEta;
+  Eigen::Matrix<double, ActiveDim, ActiveDim> etaEta;
   Eigen::Matrix<double, LiveDim, 1> kh;
   Eigen::Matrix<double, LiveDim, LiveDim> aTop18, qKTop18;
-  Eigen::Matrix<double, LiveDim, Eigen::Dynamic> wTop18, wAnchor;
+  Eigen::Matrix<double, LiveDim, Eigen::Dynamic> wTop18;
+  CollectiveAnchorScratch<ActiveDim> anchor;
 };
 
-// The rows observe the first ActiveDim live coordinates: the pose, and with ActiveDim == 12 the
-// six coordinates after it (the online extrinsics of a filter that estimates them). Only the pose
-// has anchors. The gain K = L H^T R^-1 comes from the collective anchor, the weighted mean of the
-// hit keyframes. rotConsiderKeep, when given, is what a parked frame keeps of the rotation
-// correction (the heading projector of the roll and pitch consider step). It multiplies the
-// rotation rows of L, so the gain and everything closed from it describe the projected update.
-template<int ActiveDim, int LiveDim, typename Derived>
-void solveCollectiveGain(const Eigen::MatrixBase<Derived> & pLl,
-                         const CollectiveAnchorBlocks<LiveDim> & blocks,
-                         const SaturatedLidarNormalEquations<ActiveDim> & eq,
-                         const Eigen::Matrix3d * rotConsiderKeep,
-                         CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
-{
-  using Active = Eigen::Matrix<double, ActiveDim, ActiveDim>;
-  // Covariance of the live state with the observed coordinates relative to the collective anchor.
-  ClusterLiveActiveBlock<ActiveDim, LiveDim> cross = pLl.template block<LiveDim, ActiveDim>(0, 0);
-  cross.template leftCols<6>() -= blocks.liveAnchor;
-  Active rel = cross.template topRows<ActiveDim>();
-  rel.template topRows<6>() -= blocks.liveAnchor.template topRows<ActiveDim>().transpose();
-  rel.template topLeftCorner<6, 6>() += blocks.anchor;
-  const Active system = Active::Identity() + rel * eq.G;
-  out.L = system.partialPivLu().solve(cross.transpose()).transpose();
-  if (rotConsiderKeep != nullptr)
-    out.L.template middleRows<3>(3) = (*rotConsiderKeep * out.L.template middleRows<3>(3)).eval();
-  out.kh.noalias() = out.L * eq.b;
-  out.kActive.noalias() = out.L * eq.G;
-}
-
-// The witness of that gain once the live tangent is reset: exact for the gain and for the anchor
-// of each row. Row i of keyframe r observes its error through -h_pose_i^T gamma_r, hence
-// K H_r = -L slot_G[r] gamma_r. wTop18 keeps its allocation while the number of hit keyframes
-// stays the same.
-template<int ActiveDim, int LiveDim>
-void closeCollectiveWitness(const SaturatedLidarNormalEquations<ActiveDim> & eq,
+// T for the keyframes of eq, in their order. poseTransport is applied to every gamma first: the caller's
+// pose tangent may have moved since the gammas were formed.
+template<int ActiveDim>
+void whitenAnchorTransforms(const WhitenedLidarStatistic<ActiveDim> & statistic,
+                            const SaturatedLidarNormalEquations<ActiveDim> & eq,
                             const std::vector<fe_export_v2::Matrix6d> & gamma,
-                            const Eigen::Matrix<double, LiveDim, LiveDim> & reset,
-                            CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+                            const fe_export_v2::Matrix6d & poseTransport,
+                            CollectiveAnchorScratch<ActiveDim> & scratch)
 {
   if (eq.slot_G.size() != gamma.size())
     throw std::invalid_argument("collective anchor dimensions");
-  out.resetGain.noalias() = reset * out.kActive;
-  const ClusterLiveActiveBlock<ActiveDim, LiveDim> resetL = reset * out.L;
-  out.aTop18 = reset;
-  out.aTop18.template leftCols<ActiveDim>() -= out.resetGain;
-  out.wTop18.resize(LiveDim, fe_export_v2::SkfPackedUpperStorage::poseOffset(gamma.size()));
+  scratch.cols = fe_export_v2::SkfPackedUpperStorage::poseOffset(gamma.size());
+  if (scratch.transform.cols() < scratch.cols)
+    scratch.transform.resize(ActiveDim, scratch.cols);
   for (std::size_t r = 0; r < gamma.size(); ++r)
-    out.wTop18.template middleCols<6>(fe_export_v2::SkfPackedUpperStorage::poseOffset(r)).noalias() =
-      -resetL * eq.slot_G[r] * gamma[r];
-  out.qKTop18.noalias() = out.resetGain * resetL.transpose();
+    scratch.transform.template middleCols<6>(fe_export_v2::SkfPackedUpperStorage::poseOffset(r)).noalias() =
+      statistic.whiten * eq.slot_G[r] * (poseTransport * gamma[r]);
 }
 
-// The live covariance after the update, in Joseph form, from the prior the gain was solved
-// against: A P A^T - M - M^T + W P_HH W^T + Q_K with M = A P_LH W^T. liveAnchor (LiveDim x 6 k)
-// and anchor (6 k x 6 k) are the hit keyframes' blocks in the order of the update's columns.
-template<int ActiveDim, int LiveDim, typename Derived, typename Cross>
-Eigen::Matrix<double, LiveDim, LiveDim> collectivePosterior(const Eigen::MatrixBase<Derived> & pLl,
-                                                            const Eigen::MatrixBase<Cross> & liveAnchor,
-                                                            const Eigen::MatrixXd & anchor,
-                                                            CollectiveSkfUpdate<ActiveDim, LiveDim> & update)
+// The covariance of the live state with eta = T kappa and that of eta, block by block: crossOf(r) is the
+// covariance of the live state with hit keyframe r (LiveDim x 6), pairOf(r, s) that of hit keyframes r and s
+// for r <= s. A pair is read once and enters with its transpose.
+template<int ActiveDim, int LiveDim, typename CrossOf, typename PairOf>
+void reduceWhitenedAnchor(const CrossOf & crossOf, const PairOf & pairOf, CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
 {
-  Eigen::Matrix<double, LiveDim, LiveDim> post = update.aTop18 * pLl * update.aTop18.transpose() + update.qKTop18;
-  if (update.wTop18.cols() > 0) {
-    update.wAnchor.noalias() = update.wTop18 * anchor;
-    const Eigen::Matrix<double, LiveDim, LiveDim> cross = update.aTop18 * liveAnchor * update.wTop18.transpose();
-    post.noalias() += update.wAnchor * update.wTop18.transpose();
-    post -= cross + cross.transpose();
+  using Slice = Eigen::Matrix<double, ActiveDim, 6>;
+  out.liveEta.setZero();
+  out.etaEta.setZero();
+  const auto hits = static_cast<std::size_t>(out.anchor.cols / 6);
+  for (std::size_t s = 0; s < hits; ++s) {
+    const Slice ts = out.anchor.transform.template middleCols<6>(fe_export_v2::SkfPackedUpperStorage::poseOffset(s));
+    out.liveEta.noalias() += crossOf(s) * ts.transpose();
+    Slice earlier = Slice::Zero();
+    for (std::size_t r = 0; r < s; ++r)
+      earlier.noalias() +=
+        out.anchor.transform.template middleCols<6>(fe_export_v2::SkfPackedUpperStorage::poseOffset(r)) * pairOf(r, s);
+    const Eigen::Matrix<double, ActiveDim, ActiveDim> cross = earlier * ts.transpose();
+    out.etaEta.noalias() += ts * pairOf(s, s) * ts.transpose();
+    out.etaEta += cross + cross.transpose();
   }
+  out.etaEta = (0.5 * (out.etaEta + out.etaEta.transpose())).eval();
+}
+
+// The Schmidt gain of the whitened statistic for the live state, the keyframes considered and not updated:
+// with V = Cov(x_L, z) = P_L,act C^T - P_L,eta and S = Cov(z) = I + C P_act,act C^T - C P_act,eta -
+// P_eta,act C^T + P_eta,eta, K = V S^-1. The rows observe the first ActiveDim live coordinates: the pose, and
+// with ActiveDim == 12 the six coordinates after it (the online extrinsics of a filter that estimates them).
+// Only the pose has anchors. rotConsiderKeep, when given, is what a parked frame keeps of the rotation
+// correction (the heading projector of the roll and pitch consider step). It multiplies the rotation rows of
+// K, so the update and everything closed from it describe the projected update.
+template<int ActiveDim, int LiveDim, typename Derived>
+void solveWhitenedGain(const Eigen::MatrixBase<Derived> & pLl,
+                       const WhitenedLidarStatistic<ActiveDim> & statistic,
+                       const Eigen::Matrix3d * rotConsiderKeep,
+                       CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+{
+  using Active = Eigen::Matrix<double, ActiveDim, ActiveDim>;
+  const ClusterLiveActiveBlock<ActiveDim, LiveDim> cross =
+    pLl.template block<LiveDim, ActiveDim>(0, 0) * statistic.modes.transpose() - out.liveEta;
+  const Active projected = statistic.modes * out.liveEta.template topRows<ActiveDim>();
+  Active innovation = statistic.modes * cross.template topRows<ActiveDim>() - projected.transpose() + out.etaEta;
+  innovation = (0.5 * (innovation + innovation.transpose())).eval();
+  innovation.diagonal().array() += 1.0;
+  // S is the identity plus a covariance. A prior far enough from one can still leave it without a Cholesky
+  // factor; the pivoted factorisation solves the same system.
+  const Eigen::LLT<Active> factor(innovation);
+  if (factor.info() == Eigen::Success)
+    out.gain = factor.solve(cross.transpose()).transpose();
+  else
+    out.gain = innovation.ldlt().solve(cross.transpose()).transpose();
+  if (rotConsiderKeep != nullptr)
+    out.gain.template middleRows<3>(3) = (*rotConsiderKeep * out.gain.template middleRows<3>(3)).eval();
+  out.kh.noalias() = out.gain * statistic.z;
+  out.kActive.noalias() = out.gain * statistic.modes;
+}
+
+// The gain from blocks the caller holds, which lie side by side. transport is that of the caller's live
+// tangent since the prior's blocks and gammas were read: it carries the live rows of liveAnchor, and its pose
+// block every gamma.
+template<int ActiveDim, int LiveDim, typename Derived>
+void solveCollectiveGain(const Eigen::MatrixBase<Derived> & pLl,
+                         const HitKeyframePrior & prior,
+                         const SaturatedLidarNormalEquations<ActiveDim> & eq,
+                         const Eigen::Matrix<double, LiveDim, LiveDim> & transport,
+                         const Eigen::Matrix3d * rotConsiderKeep,
+                         CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+{
+  const auto statistic = whitenLidarStatistic(eq);
+  whitenAnchorTransforms(statistic, eq, prior.gamma, transport.template topLeftCorner<6, 6>(), out.anchor);
+  reduceWhitenedAnchor(
+    [&](std::size_t r) {
+      return prior.liveAnchor.template block<LiveDim, 6>(0, fe_export_v2::SkfPackedUpperStorage::poseOffset(r));
+    },
+    [&](std::size_t r, std::size_t s) {
+      return prior.anchor.template block<6, 6>(fe_export_v2::SkfPackedUpperStorage::poseOffset(r),
+                                               fe_export_v2::SkfPackedUpperStorage::poseOffset(s));
+    },
+    out);
+  out.liveEta = (transport * out.liveEta).eval();
+  solveWhitenedGain(pLl, statistic, rotConsiderKeep, out);
+}
+
+// The witness of that gain once the live tangent is reset, from the T of the solve: the posterior error is
+// A e - W kappa - reset K n with A = reset (I - K C) on the observed coordinates and W_r = -reset K T_r.
+// wTop18 keeps its allocation while the number of hit keyframes stays the same.
+template<int ActiveDim, int LiveDim>
+void closeCollectiveWitness(const Eigen::Matrix<double, LiveDim, LiveDim> & reset,
+                            CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+{
+  out.resetGain.noalias() = reset * out.kActive;
+  const ClusterLiveActiveBlock<ActiveDim, LiveDim> resetK = reset * out.gain;
+  out.aTop18 = reset;
+  out.aTop18.template leftCols<ActiveDim>() -= out.resetGain;
+  out.wTop18.resize(LiveDim, out.anchor.cols);
+  for (Eigen::Index col = 0; col < out.anchor.cols; col += 6)
+    out.wTop18.template middleCols<6>(col).noalias() = -resetK * out.anchor.transform.template middleCols<6>(col);
+  out.qKTop18.noalias() = resetK * resetK.transpose();
+}
+
+// The live covariance after the closed update, in Joseph form, from the prior the gain was solved against:
+// A P A^T - M - M^T + W P_HH W^T + Q_K with M = A P_LH W^T. With W = -reset K T these are
+// W P_HH W^T = reset K P_eta,eta K^T reset^T and M = -A P_L,eta K^T reset^T, of the solve's own blocks.
+template<int ActiveDim, int LiveDim, typename Derived>
+Eigen::Matrix<double, LiveDim, LiveDim> collectivePosterior(const Eigen::MatrixBase<Derived> & pLl,
+                                                            const Eigen::Matrix<double, LiveDim, LiveDim> & reset,
+                                                            const CollectiveSkfUpdate<ActiveDim, LiveDim> & update)
+{
+  const ClusterLiveActiveBlock<ActiveDim, LiveDim> resetK = reset * update.gain;
+  const Eigen::Matrix<double, LiveDim, LiveDim> cross = update.aTop18 * update.liveEta * resetK.transpose();
+  Eigen::Matrix<double, LiveDim, LiveDim> post = update.aTop18 * pLl * update.aTop18.transpose() + update.qKTop18;
+  post.noalias() += resetK * update.etaEta * resetK.transpose();
+  post += cross + cross.transpose();
   return 0.5 * (post + post.transpose());
 }
 
+// The same update against a packed storage: the storage's live block is the prior, gamma is in its tangent.
 template<int ActiveDim>
 void solveCollectivePushThroughSkf(const fe_export_v2::SkfPackedUpperStorage & storage,
                                    const SaturatedLidarNormalEquations<ActiveDim> & eq,
@@ -740,10 +748,23 @@ void solveCollectivePushThroughSkf(const fe_export_v2::SkfPackedUpperStorage & s
                                    const ClusterLiveBlock & reset = ClusterLiveBlock::Identity(),
                                    const Eigen::Matrix3d * rotConsiderKeep = nullptr)
 {
-  if (eq.slot_G.size() != gamma.size())
+  if (gamma.size() != eq.hit_slots.size() || storage.pLl().rows() < fe_export_v2::kLiveUpdateDim)
     throw std::invalid_argument("collective anchor dimensions");
-  solveCollectiveGain(storage.pLl(), computeCollectiveAnchorBlocks(storage, eq, gamma), eq, rotConsiderKeep, out);
-  closeCollectiveWitness(eq, gamma, reset, out);
+  for (std::size_t r = 0; r < gamma.size(); ++r) {
+    if (!storage.isSlotActive(eq.hit_slots[r]) || !gamma[r].allFinite())
+      throw std::invalid_argument("invalid anchor");
+  }
+  const auto statistic = whitenLidarStatistic(eq);
+  whitenAnchorTransforms(statistic, eq, gamma, fe_export_v2::Matrix6d::Identity(), out.anchor);
+  reduceWhitenedAnchor(
+    [&](std::size_t r) {
+      const auto col = fe_export_v2::SkfPackedUpperStorage::poseOffset(eq.hit_slots[r]);
+      return storage.pLb().block<fe_export_v2::kLiveUpdateDim, 6>(0, col);
+    },
+    [&](std::size_t r, std::size_t s) { return storage.getBbBlock(eq.hit_slots[r], eq.hit_slots[s]); },
+    out);
+  solveWhitenedGain(storage.pLl(), statistic, rotConsiderKeep, out);
+  closeCollectiveWitness(reset, out);
 }
 
 template<int ActiveDim>
@@ -759,20 +780,48 @@ solveCollectivePushThroughSkf(const fe_export_v2::SkfPackedUpperStorage & storag
   return out;
 }
 
+// The direction of the specific force an accelerometer at rest reads, its bias still in it: with g the gravity
+// in the world and b_a the bias, a = -R^T g + b_a and h = a / |a|. The Jacobians are of h for the right
+// perturbation R Exp(theta), for b_a, and for the gravity's own tangent, g + gravityTangent xi.
 struct GravityAlignModel
 {
-  Eigen::Vector3d hBody;
+  // Where the three blocks stand among the companion's live coordinates.
+  static constexpr int kLiveRotation = 3;
+  static constexpr int kLiveAccelBias = 12;
+  static constexpr int kLiveGravity = 15;
   using Jacobian = Eigen::Matrix<double, 3, fe_export_v2::kLiveUpdateDim>;
-  Jacobian H = Jacobian::Zero();
+  Eigen::Vector3d hBody = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d attitude = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d accelBias = Eigen::Matrix3d::Zero();
+  Eigen::Matrix<double, 3, 2> gravity = Eigen::Matrix<double, 3, 2>::Zero();
+
+  Jacobian liveJacobian() const
+  {
+    Jacobian h = Jacobian::Zero();
+    h.block<3, 3>(0, kLiveRotation) = attitude;
+    h.block<3, 3>(0, kLiveAccelBias) = accelBias;
+    h.block<3, 2>(0, kLiveGravity) = gravity;
+    return h;
+  }
 };
 
 inline GravityAlignModel evaluateStationaryGravityAlignModel(const Eigen::Matrix3d & bodyToWorld,
-                                                             const Eigen::Vector3d & worldUp)
+                                                             const Eigen::Vector3d & gravityWorld,
+                                                             const Eigen::Vector3d & accelBias,
+                                                             const Eigen::Matrix<double, 3, 2> & gravityTangent)
 {
   GravityAlignModel model;
-  model.hBody.noalias() = bodyToWorld.transpose() * worldUp;
-  const auto & u = model.hBody;
-  model.H.block<3, 3>(0, 3) << 0, -u.z(), u.y(), u.z(), 0, -u.x(), -u.y(), u.x(), 0;
+  const Eigen::Vector3d s = -(bodyToWorld.transpose() * gravityWorld);
+  const Eigen::Vector3d a = s + accelBias;
+  const double norm = a.norm();
+  model.hBody = a / norm;
+  // d h / d a: the part of a change across h, over the length the normalisation drops.
+  const Eigen::Matrix3d across = (Eigen::Matrix3d::Identity() - model.hBody * model.hBody.transpose()) / norm;
+  Eigen::Matrix3d sCross;
+  sCross << 0, -s.z(), s.y(), s.z(), 0, -s.x(), -s.y(), s.x(), 0;
+  model.attitude.noalias() = across * sCross;
+  model.accelBias = across;
+  model.gravity.noalias() = -across * bodyToWorld.transpose() * gravityTangent;
   return model;
 }
 }  // namespace lio_slam_core

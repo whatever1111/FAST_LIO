@@ -1859,7 +1859,7 @@ public:
 
       if (t > 1 || i == maximum_iter - 1) {
         if (clustered) {
-          close_clustered_update(dyn_share, tangent_transport(dx_, x_propagated));
+          close_clustered_update(dyn_share, tangent_transport(dx_, x_before));
           if (diagnostics != nullptr)
             diagnostics->covariance_diag_after = P_.diagonal();
           solve_time += omp_get_wtime() - solve_start;
@@ -1938,7 +1938,7 @@ public:
           Eigen::Matrix<scalar_type, 2, 3> Nx;
           Eigen::Matrix<scalar_type, 3, 2> Mx;
           x_.S2_Nx_yy(Nx, idx);
-          x_propagated.S2_Mx(Mx, seg_S2, idx);
+          x_before.S2_Mx(Mx, seg_S2, idx);
           res_temp_S2 = Nx * Mx;
           for (int i = 0; i < n; i++) {
             L_.template block<2, 1>(idx, i) = res_temp_S2 * (P_.template block<2, 1>(idx, i));
@@ -2010,7 +2010,8 @@ private:
   }
 
   // One iteration's gain from the model's clustered normal equations (cluster_woodbury_solver.hpp). transport
-  // carries the propagated tangent to this iteration's, as P_ already is; the keyframe blocks follow it here.
+  // carries the propagated tangent to this iteration's, as P_ already is; the keyframes' blocks, read in the
+  // propagated tangent, follow it in the solve.
   void solve_clustered_gain(const dyn_share_datastruct<scalar_type> & data,
                             const cov & transport,
                             vectorized_state & K_h,
@@ -2021,15 +2022,12 @@ private:
     update_transport_ = transport;
     const Eigen::Matrix<scalar_type, 3, 3> * keep = consider_rot_en_ ? &consider_rot_keep_ : nullptr;
     if (data.pose_equations != nullptr) {
-      lio_slam_core::CollectiveAnchorBlocks<n> anchor;
-      if (data.keyframes != nullptr && !data.keyframes->gamma.empty())
-        anchor = lio_slam_core::computeCollectiveAnchorBlocks(
-          *data.keyframes, *data.pose_equations, transport, anchor_scratch_);
-      lio_slam_core::solveCollectiveGain(P_, anchor, *data.pose_equations, keep, pose_update_);
+      const lio_slam_core::HitKeyframePrior & prior = data.keyframes != nullptr ? *data.keyframes : no_keyframes_;
+      lio_slam_core::solveCollectiveGain(P_, prior, *data.pose_equations, transport, keep, pose_update_);
       take_clustered_gain(pose_update_, K_h, K_x, diagnostics);
     } else {
       lio_slam_core::solveCollectiveGain(
-        P_, lio_slam_core::CollectiveAnchorBlocks<n>(), *data.extrinsic_equations, keep, extrinsic_update_);
+        P_, no_keyframes_, *data.extrinsic_equations, transport, keep, extrinsic_update_);
       take_clustered_gain(extrinsic_update_, K_h, K_x, diagnostics);
     }
   }
@@ -2043,10 +2041,10 @@ private:
     K_h = update.kh;
     K_x.setZero();
     K_x.template leftCols<ActiveDim>() = update.kActive;
-    // K R K^T = L G L^T: a gain row's norm in units of the measurement's standard deviation.
+    // The gain is over a statistic of unit noise: a row's norm is in units of the measurement's standard
+    // deviation.
     if (diagnostics != nullptr)
-      diagnostics->gain_row_norm =
-        update.kActive.cwiseProduct(update.L).rowwise().sum().cwiseMax(scalar_type(0)).cwiseSqrt();
+      diagnostics->gain_row_norm = update.gain.rowwise().norm();
   }
 
   // Closes the clustered update at the correction it converged on. reset carries the last iteration's tangent
@@ -2056,17 +2054,12 @@ private:
   void close_clustered_update(const dyn_share_datastruct<scalar_type> & data, const cov & reset)
   {
     if (data.pose_equations != nullptr) {
-      const bool anchored = data.keyframes != nullptr && !data.keyframes->gamma.empty();
-      lio_slam_core::closeCollectiveWitness(
-        *data.pose_equations, anchored ? data.keyframes->gamma : no_keyframes_.gamma, reset, pose_update_);
-      if (anchored)
-        transported_anchor_.noalias() = update_transport_ * data.keyframes->liveAnchor;
-      P_ = lio_slam_core::collectivePosterior(
-        P_, transported_anchor_, anchored ? data.keyframes->anchor : no_keyframes_.anchor, pose_update_);
+      lio_slam_core::closeCollectiveWitness(reset, pose_update_);
+      P_ = lio_slam_core::collectivePosterior(P_, reset, pose_update_);
       pose_update_.aTop18 = (pose_update_.aTop18 * update_transport_).eval();
     } else {
-      lio_slam_core::closeCollectiveWitness(*data.extrinsic_equations, no_keyframes_.gamma, reset, extrinsic_update_);
-      P_ = lio_slam_core::collectivePosterior(P_, transported_anchor_, no_keyframes_.anchor, extrinsic_update_);
+      lio_slam_core::closeCollectiveWitness(reset, extrinsic_update_);
+      P_ = lio_slam_core::collectivePosterior(P_, reset, extrinsic_update_);
     }
     // No witness holds a step taken before the update, a second update, nor one that moved the extrinsic.
     steps_exact_ = linearStepsUntouched() && data.pose_equations != nullptr;
@@ -2264,9 +2257,7 @@ private:
   lio_slam_core::CollectiveSkfUpdate<6, n> pose_update_;
   lio_slam_core::CollectiveSkfUpdate<12, n> extrinsic_update_;
   lio_slam_core::HitKeyframePrior no_keyframes_;
-  lio_slam_core::CollectiveAnchorScratch anchor_scratch_;
   cov update_transport_ = cov::Identity();
-  Eigen::Matrix<scalar_type, n, Eigen::Dynamic> transported_anchor_;
   // The linear steps composed since the lidar update, or since the last takeLinearSteps(), and the mark.
   cov step_transition_ = cov::Identity();
   cov step_noise_ = cov::Zero();

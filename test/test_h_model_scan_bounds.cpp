@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <vector>
 
 #include "frontend_measurement.hpp"
 
@@ -227,5 +228,137 @@ TEST(ClusterRowFacing, RowsOfOneVoxelFacingBothWaysWeighAsRowsFacingOneWay)
   ASSERT_GT(uniform.b.norm(), 0.0);
   EXPECT_LT((mixed.G - uniform.G).norm(), kFacingTolerance * uniform.G.norm());
   EXPECT_LT((mixed.b - uniform.b).norm(), kFacingTolerance * uniform.b.norm());
+}
+
+constexpr double kFloorBelow = 1.0;
+constexpr double kRaised = 0.155;
+
+struct PoseEquations
+{
+  Eigen::Matrix<double, 6, 6> G = Eigen::Matrix<double, 6, 6>::Zero();
+  Eigen::Matrix<double, 6, 1> b = Eigen::Matrix<double, 6, 1>::Zero();
+  std::vector<int> points;  // the scan's points the rows are of, in the rows' order
+};
+
+void expectSameBits(const PoseEquations & actual, const PoseEquations & expected)
+{
+  EXPECT_TRUE(actual.G == expected.G) << actual.G << "\nagainst\n" << expected.G;
+  EXPECT_TRUE(actual.b == expected.b) << actual.b.transpose() << "\nagainst\n" << expected.b.transpose();
+}
+
+// The measurement model over a floor 1 m below the origin, 0.1 m apart, and a scan of points on it along x. A
+// point's plane is fitted to its five nearest floor points, the same five from the origin's height and from
+// kRaised above it, where the point lies that far off its plane: the row gate, which widens with the point's
+// range, then drops the points nearer than about 1.67 m along x and keeps the others.
+struct FloorScan
+{
+  explicit FloorScan(const std::vector<float> & along)
+  {
+    PointVector floor;
+    for (int i = 0; i <= 18; ++i) {
+      for (int j = -5; j <= 5; ++j) {
+        PointType point{};
+        point.x = 0.9f + 0.1f * static_cast<float>(i);
+        point.y = 0.1f * static_cast<float>(j);
+        point.z = -static_cast<float>(kFloorBelow);
+        floor.push_back(point);
+      }
+    }
+    map.set_downsample_param(0.05f);
+    map.Build(floor);
+    prior.setIdentity();
+    for (std::size_t i = 0; i < along.size(); ++i) {
+      PointType point{};
+      point.x = along[i];
+      point.y = 0.03f;
+      point.z = -static_cast<float>(kFloorBelow);
+      point.intensity = static_cast<float>(i);
+      body.push_back(point);
+    }
+    world.resize(body.size());
+    measurement.beginScan();
+    EXPECT_TRUE(measurement.prepareScan(body.size(), point_count));
+    measurement.resizeNormals(body.size());
+    measurement.resizeNeighbours(body.size());
+  }
+
+  // One evaluation from raised above the origin, searching the floor or on the planes of the last search.
+  PoseEquations evaluate(double raised, bool search)
+  {
+    state_ikfom state;
+    state.pos[2] = raised;
+    esekfom::dyn_share_datastruct<double> data;
+    data.converge = search;
+    data.valid = true;
+    const fast_lio::MeasurementInputs inputs{prior, map, body, world, point_count, 1.0, 0.0, false};
+    const fast_lio::MeasurementOutputs outputs{
+      effective_rows, iterations, mean_residual, false, dump_iteration, dump_rows, dump_iterations};
+    measurement.evaluate(state, data, inputs, outputs);
+    PoseEquations out;
+    if (!data.valid || measurement.poseEquations() == nullptr) {
+      ADD_FAILURE() << "no rows from " << raised << " m above the origin";
+      return out;
+    }
+    out.G = measurement.poseEquations()->G;
+    out.b = measurement.poseEquations()->b;
+    for (const PointType & point : measurement.effectCloud())
+      out.points.push_back(static_cast<int>(point.intensity));
+    return out;
+  }
+
+  const fast_lio::FrontendParams params{};
+  fast_lio::FrontendMeasurement measurement{params};
+  MapBackend map;
+  fast_lio::PriorCovariance prior;
+  PointCloudXYZI body, world;
+  int point_count = 0, effective_rows = 0, iterations = 0, dump_iteration = 0;
+  double mean_residual = 0.0;
+  std::ofstream dump_rows, dump_iterations;
+};
+
+// Between two searches the evaluations keep each point's plane and the voxel it belongs to, and the rows change
+// with the pose: a voxel loses its first row and takes its plane from the next, another loses every row and the
+// voxels after it move up. What an evaluation leaves in the equations is its own rows alone: those of a scan
+// that never held the dropped points, and those of a search at the same pose, bit for bit, whichever rows the
+// evaluations before it had and whichever of them read a point's neighbours first.
+TEST(EvaluationReuse, AnEvaluationsEquationsAreOfItsOwnRowsWhateverRowsTheOnesBeforeItHad)
+{
+  // Two points of one voxel, three of the next and three of the one after; the row gate drops the first four.
+  const std::vector<float> along = {1.32f, 1.42f, 1.52f, 1.62f, 1.72f, 1.82f, 1.92f, 2.02f};
+  const std::vector<int> every = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int> far = {4, 5, 6, 7};
+
+  FloorScan searched(along);
+  const PoseEquations whole = searched.evaluate(0.0, true);
+  ASSERT_EQ(whole.points, every);
+  const auto voxel = [&](std::size_t point) {
+    return fitVoxel(searched.measurement.nearestPoints()[point]);
+  };
+  ASSERT_TRUE(voxel(0) == voxel(1) && voxel(2) == voxel(3) && voxel(3) == voxel(4) && voxel(5) == voxel(6) &&
+              voxel(6) == voxel(7));
+  ASSERT_FALSE(voxel(1) == voxel(2) || voxel(4) == voxel(5) || voxel(0) == voxel(7));
+
+  // The scan of the kept points alone: the dropped ones were never in it.
+  FloorScan kept_alone({along[4], along[5], along[6], along[7]});
+  ASSERT_EQ(kept_alone.evaluate(0.0, true).points, std::vector<int>({0, 1, 2, 3}));
+  const PoseEquations kept = kept_alone.evaluate(kRaised, false);
+  ASSERT_EQ(kept.points, std::vector<int>({0, 1, 2, 3}));
+  ASSERT_FALSE(kept.G == whole.G) << "the dropped rows carry nothing";
+
+  // The first search finds the far rows alone; the near ones are first read by an evaluation that searches
+  // nothing, after the voxels of the far ones.
+  FloorScan scan(along);
+  const PoseEquations first = scan.evaluate(kRaised, true);
+  ASSERT_EQ(first.points, far);
+  expectSameBits(first, kept);
+  const PoseEquations back = scan.evaluate(0.0, false);
+  ASSERT_EQ(back.points, every);
+  expectSameBits(back, whole);
+  const PoseEquations dropped = scan.evaluate(kRaised, false);
+  ASSERT_EQ(dropped.points, far);
+  expectSameBits(dropped, kept);
+  const PoseEquations again = scan.evaluate(0.0, true);
+  ASSERT_EQ(again.points, every);
+  expectSameBits(again, whole);
 }
 }  // namespace

@@ -229,12 +229,11 @@ TEST(PredictManifoldTransport, ImuModelTurnsTheCovarianceOfARotatingBody)
   input.acc = Eigen::Vector3d(0.3, -0.2, 9.9);
   constexpr double kDt = 0.005;  // one 200 Hz IMU interval
 
-  Cov transition = numericalTransition(before, input, kDt, get_f);
-  // The filter holds the world vertical as a constant of the map frame: no error of the gravity direction
-  // reaches the velocity (df_dx), though the nominal step still reads gravity from the state.
+  const Cov transition = numericalTransition(before, input, kDt, get_f);
+  // The step integrates the gravity state into the velocity, so an error of the gravity's direction reaches the
+  // velocity as the gravity's own tangent moves it (df_dx); keep that far above the tolerance.
   ASSERT_GT((transition.block<3, 2>(kVelError, kGravityError).cwiseAbs().maxCoeff()), 1e-3);
-  transition.block<3, 2>(kVelError, kGravityError).setZero();
-  // The rotation error turns by (gyro - bg) dt within one step; keep that turn far above the tolerance.
+  // The rotation error turns by (gyro - bg) dt within one step; keep that turn far above the tolerance as well.
   ASSERT_GT((transition.block<3, 3>(kRotError, kRotError) - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(), 1e-3);
   const Cov expected = transition * prior * transition.transpose();
 

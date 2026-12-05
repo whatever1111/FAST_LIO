@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
@@ -15,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "IMU_Processing.hpp"
 #include "frontend_export_witness.hpp"
@@ -23,6 +25,8 @@
 #include "imu_initialization_validity.hpp"
 #include "reanchor_gate.hpp"
 #include "rp_consider.hpp"
+#include "seed_frame_covariance.hpp"
+#include "stationary_gravity_rows.hpp"
 
 namespace
 {
@@ -1965,6 +1969,7 @@ struct StartFixture
   fast_lio::FrontendParams params;
   fast_lio::FrontendMeasurement measurement{params};
   fast_lio::FrontendExportCompanionHost host;
+  fast_lio::OdometryFrameDefinition frame;
   MapBackend map;
   ImuProcess process;
   Filter filter;
@@ -1979,6 +1984,16 @@ struct StartFixture
   std::uint64_t scanSeq = 0;
   // The last update: the farthest any point lay at the prior from where the scan saw it, and the heading step.
   double displacement = 0.0, headingStep = 0.0;
+  // Each of its evaluations that gave rows: the iterate it was at, the keyframes its rows named and what carries
+  // each keyframe's error to the scan's pose.
+  struct Evaluation
+  {
+    V3D pos;
+    M3D rot;
+    std::vector<std::uint16_t> slots;
+    std::vector<lio_slam_core::fe_export_v2::Matrix6d> gamma;
+  };
+  std::vector<Evaluation> evaluations;
 
   StartFixture(double gyroNoise, double gyroBiasNoise)
   {
@@ -2002,6 +2017,9 @@ struct StartFixture
                                data,
                                {f.filter.get_P(), f.map, f.body, f.world, f.count, f.scanBegin, 0.0, false},
                                {f.effective, f.iterations, f.residual, false, f.dumpIteration, f.dump, f.dump});
+        if (data.valid && data.keyframes != nullptr)
+          f.evaluations.push_back(
+            {state.pos, state.rot.toRotationMatrix(), data.pose_equations->hit_slots, data.keyframes->gamma});
       },
       this,
       4,
@@ -2071,13 +2089,17 @@ struct StartFixture
   }
 
   // The first scan after the window only predicts: the scene is written to the map as that scan's seed, at the
-  // pose the filter has there, and the companion starts from the filter's state.
+  // pose the filter has there. The seed defines the odometry frame, the filter's covariance is carried into it,
+  // and the companion starts from the filter's state there.
   void seed()
   {
     predictStill();
     map.set_downsample_param(0.05f);
     ASSERT_EQ(fast_lio::enableMapPointIdentity(map, true), fast_lio::MapIdentityStatus::kOk);
     fast_lio::buildScanMap(map, scene, scanSeq);
+    ASSERT_TRUE(frame.seedDefines(fast_lio::mapBackendHoldsPoints(map), false));
+    Filter::cov inSeedFrame = fast_lio::seedFrameCovariance(filter.get_x(), filter.get_P());
+    filter.change_P(inSeedFrame);
     const state_ikfom state = filter.get_x();
     const fast_lio::PublishedFilterState seeded = filterState(state);
     ASSERT_TRUE(host.onSeedCommitted(
@@ -2094,8 +2116,8 @@ struct StartFixture
 
   // The scene as the lidar sees it from a level platform at that position and heading, through the iterated
   // update. considerRollPitch leaves roll and pitch to the gyro, as the node does on a scan it does not trust
-  // the lidar's roll and pitch of.
-  void update(const V3D & position, double heading, bool considerRollPitch)
+  // the lidar's roll and pitch of. Every point gives a row, and every row names a keyframe the companion holds.
+  void solve(const V3D & position, double heading, bool considerRollPitch)
   {
     const state_ikfom prior = filter.get_x();
     const M3D toBody = Eigen::AngleAxisd(-heading, V3D::UnitZ()).toRotationMatrix();
@@ -2116,16 +2138,23 @@ struct StartFixture
       filter.setConsiderRotation(
         3, fast_lio::yawOnlyProjector(prior.rot.toRotationMatrix().transpose() * V3D::UnitZ()).keep);
     host.beginScanUpdate(measurement, process.exportSubsteps(), filter.linearStepsUntouched());
+    evaluations.clear();
     double solveTime = 0.0;
     filter.update_iterated_dyn_share_modified(0.001, solveTime, &lidar);
     host.endScanUpdate(measurement);
     filter.clearConsiderRotation();
     headingStep = yawOf(filter.get_x()) - yawOf(prior);
     ASSERT_EQ(effective, count);
-    // The update read the seed's keyframe from the companion: without it no row would name one.
+    // The update read its keyframes from the companion: without them no row would name one.
     ASSERT_NE(measurement.poseEquations(), nullptr);
-    ASSERT_EQ(measurement.poseEquations()->hit_slots.size(), 1U);
     ASSERT_FALSE(measurement.unanchoredRows());
+  }
+
+  // The same, of a scan whose rows all name the seed's keyframe.
+  void update(const V3D & position, double heading, bool considerRollPitch)
+  {
+    ASSERT_NO_FATAL_FAILURE(solve(position, heading, considerRollPitch));
+    ASSERT_EQ(measurement.poseEquations()->hit_slots.size(), 1U);
   }
 
   // The scan is published as the node publishes it: the companion takes the filter's steps over the scan.
@@ -2207,8 +2236,131 @@ struct Drive
 };
 }  // namespace
 
-// The odometry frame is where the platform starts and how it is headed then: those coordinates carry no error,
-// and the first keyframe is written with none. With a variance given to them, a scan a few centimetres from that
+// The seed frame's transform is the state's error as the frame the seed defines sees it. A truth off the
+// estimate by an error has its pose at the seed where the estimate has it once the world is turned and moved to
+// bring it there; its velocity and its gravity turn with the world, and nothing in the body's own frame does.
+// The transform is the derivative of that over the filter's own boxplus and boxminus.
+TEST(SeedFrame, TheTransformIsTheStatesErrorSeenFromTheFrameTheSeedDefines)
+{
+  state_ikfom seed;
+  seed.pos = V3D(1.0, -2.0, 0.5);
+  seed.rot = SO3(Eigen::Quaterniond(Eigen::AngleAxisd(0.35, V3D::UnitZ()) * Eigen::AngleAxisd(-0.18, V3D::UnitX()) *
+                                    Eigen::AngleAxisd(0.12, V3D::UnitY())));
+  seed.offset_R_L_I = SO3(Eigen::Quaterniond(Eigen::AngleAxisd(0.2, V3D(1.0, 1.0, 0.0).normalized())));
+  seed.offset_T_L_I = V3D(0.1, -0.05, 0.3);
+  seed.vel = V3D(0.7, -0.3, 0.2);
+  seed.bg = V3D(0.01, -0.02, 0.005);
+  seed.ba = V3D(0.04, -0.02, 0.05);
+  seed.grav = S2(Eigen::AngleAxisd(0.07, V3D(1.0, -2.0, 0.0).normalized()) * V3D(0.0, 0.0, -fast_lio::G_m_s2));
+  const auto seenFromTheSeed = [&seed](const Eigen::Matrix<double, state_ikfom::DOF, 1> & error) {
+    state_ikfom truth = seed;
+    truth.boxplus(error);
+    const M3D turn = seed.rot.toRotationMatrix() * truth.rot.toRotationMatrix().transpose();
+    state_ikfom seen = truth;
+    seen.pos = seed.pos;
+    seen.rot = seed.rot;
+    seen.vel = turn * V3D(truth.vel);
+    seen.grav = S2(V3D(turn * truth.grav.get_vect()));
+    Eigen::Matrix<double, state_ikfom::DOF, 1> inFrame;
+    seen.boxminus(inFrame, seed);
+    return inFrame;
+  };
+  const fast_lio::SeedFrameMatrix transform = fast_lio::seedFrameTransform(seed);
+  // Central differences: the step's square bounds what they leave out, the state's rounding over the step what
+  // they add.
+  constexpr double step = 1e-5;
+  for (int column = 0; column < state_ikfom::DOF; ++column) {
+    Eigen::Matrix<double, state_ikfom::DOF, 1> error = Eigen::Matrix<double, state_ikfom::DOF, 1>::Zero();
+    error(column) = step;
+    const Eigen::Matrix<double, state_ikfom::DOF, 1> numeric =
+      (seenFromTheSeed(error) - seenFromTheSeed(-error)) / (2.0 * step);
+    EXPECT_LE((transform.col(column) - numeric).lpNorm<Eigen::Infinity>(), 10.0 * step * step) << "column " << column;
+  }
+}
+
+// In the frame its seed defines the state has no pose error left, and its covariance is one still. What the
+// body itself can measure is as uncertain as before: the reading of its accelerometer at rest and its velocity
+// in its own frame do not know which frame the world's vectors are written in.
+TEST(SeedFrame, TheSeedTakesThePoseErrorAndLeavesWhatTheBodyMeasures)
+{
+  state_ikfom seed;
+  seed.pos = V3D(1.0, -2.0, 0.5);
+  seed.rot = SO3(Eigen::Quaterniond(Eigen::AngleAxisd(0.35, V3D::UnitZ()) * Eigen::AngleAxisd(-0.18, V3D::UnitX())));
+  seed.vel = V3D(0.7, -0.3, 0.2);
+  seed.ba = V3D(0.04, -0.02, 0.05);
+  seed.grav = S2(Eigen::AngleAxisd(0.07, V3D(1.0, -2.0, 0.0).normalized()) * V3D(0.0, 0.0, -fast_lio::G_m_s2));
+  // A covariance of every state with every other, the gravity's own aside: before the seed the frame's vertical
+  // is the gravity.
+  constexpr int kRotation = 3, kVelocity = 12, kGravity = 21;
+  fast_lio::SeedFrameMatrix root = fast_lio::SeedFrameMatrix::Zero();
+  for (int row = 0; row < kGravity; ++row) {
+    for (int column = 0; column < state_ikfom::DOF; ++column)
+      root(row, column) = 0.01 * std::sin(1.0 + 3.0 * row + 7.0 * column);
+  }
+  const fast_lio::SeedFrameMatrix before = root * root.transpose();
+  const Eigen::Matrix2d ofGravityBefore = before.bottomRightCorner<2, 2>();
+  ASSERT_TRUE(ofGravityBefore.isZero(0.0));
+
+  const fast_lio::SeedFrameMatrix seeded = fast_lio::seedFrameCovariance(seed, before);
+  EXPECT_TRUE(seeded.topRows<6>().isZero(0.0));
+  EXPECT_TRUE(seeded.leftCols<6>().isZero(0.0));
+  expectCovariance(seeded);
+  // What the attitude was unsure of is now the gravity's.
+  const Eigen::Matrix2d ofGravity = seeded.bottomRightCorner<2, 2>();
+  EXPECT_GT(Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d>(ofGravity).eigenvalues().minCoeff(), 0.0);
+
+  // The body's velocity R^T v moves by itself crossed with theta when R becomes R Exp(theta).
+  const M3D toBody = seed.rot.toRotationMatrix().transpose();
+  const V3D bodyVelocity = toBody * V3D(seed.vel);
+  M3D acrossBodyVelocity;
+  acrossBodyVelocity << 0.0, -bodyVelocity.z(), bodyVelocity.y(), bodyVelocity.z(), 0.0, -bodyVelocity.x(),
+    -bodyVelocity.y(), bodyVelocity.x(), 0.0;
+  Eigen::Matrix<double, 6, state_ikfom::DOF> measured = Eigen::Matrix<double, 6, state_ikfom::DOF>::Zero();
+  measured.topRows<3>() = fast_lio::stationaryGravityRows(seed).jacobian;
+  measured.block<3, 3>(3, kRotation) = acrossBodyVelocity;
+  measured.block<3, 3>(3, kVelocity) = toBody;
+  const Eigen::Matrix<double, 6, 6> known = measured * before * measured.transpose();
+  const Eigen::Matrix<double, 6, 6> kept = measured * seeded * measured.transpose();
+  // Each entry sums the products of a covariance entry with two rows, through the seed's transform or not.
+  const Eigen::Matrix<double, 6, state_ikfom::DOF> direct = measured.cwiseAbs();
+  const Eigen::Matrix<double, 6, state_ikfom::DOF> carried = direct * fast_lio::seedFrameTransform(seed).cwiseAbs();
+  const double terms = (direct * before.cwiseAbs() * direct.transpose()).maxCoeff() +
+                       (carried * before.cwiseAbs() * carried.transpose()).maxCoeff();
+  const double rounding =
+    static_cast<double>(state_ikfom::DOF * state_ikfom::DOF) * std::numeric_limits<double>::epsilon() * terms;
+  EXPECT_LE((kept - known).cwiseAbs().maxCoeff(), rounding);
+  EXPECT_GT(known.diagonal().minCoeff(), 0.0);
+}
+
+// The first seed that takes points into a map nothing else has placed defines the frame, and only it.
+TEST(SeedFrame, IsDefinedByTheFirstSeedOfAMapNothingElsePlaced)
+{
+  fast_lio::OdometryFrameDefinition cold;
+  EXPECT_FALSE(cold.seedDefines(false, false)) << "a build that took no point defines nothing";
+  EXPECT_TRUE(cold.seedDefines(true, false)) << "and leaves the next build to";
+  EXPECT_FALSE(cold.seedDefines(true, false));
+
+  fast_lio::OdometryFrameDefinition awaitingPrior;
+  EXPECT_TRUE(awaitingPrior.seedDefines(true, false)) << "the prior map is not installed yet";
+  EXPECT_FALSE(awaitingPrior.seedDefines(true, true)) << "installed later, it keeps the frame it finds";
+
+  fast_lio::OdometryFrameDefinition deliveredPrior;
+  EXPECT_FALSE(deliveredPrior.seedDefines(true, true)) << "the prior map's frame is the frame";
+  EXPECT_FALSE(deliveredPrior.seedDefines(true, false));
+
+  fast_lio::OdometryFrameDefinition placedStart;
+  placedStart.placedOtherwise();
+  EXPECT_FALSE(placedStart.seedDefines(true, false)) << "a start pose given from outside";
+
+  fast_lio::OdometryFrameDefinition rebuilt;
+  EXPECT_TRUE(rebuilt.seedDefines(true, false));
+  rebuilt.placedOtherwise();
+  EXPECT_FALSE(rebuilt.seedDefines(false, false)) << "a rebuild that took no point";
+  EXPECT_FALSE(rebuilt.seedDefines(true, false)) << "the build after it continues the mission's frame";
+}
+
+// The odometry frame is the pose of the scan that seeds the map: its six coordinates carry no error there, and
+// the first keyframe is written with none. With a variance given to them, a scan a few centimetres from that
 // keyframe read the lever arm times that variance as a correlation of its position with its heading, and a
 // sideways innovation of a centimetre turned the heading by tens of degrees.
 TEST(ImuProcessValidity, AStillStartKeepsTheHeadingWithinItsGyroDriftThroughTheFirstScans)
@@ -2218,17 +2370,24 @@ TEST(ImuProcessValidity, AStillStartKeepsTheHeadingWithinItsGyroDriftThroughTheF
   const auto noise = f.params.lidar_noise;
   f.initialise();
   ASSERT_FALSE(HasFatalFailure());
-  // The frame's own coordinates: no variance, and no covariance with anything.
+  // Until the seed the frame is the start's. Its origin and its heading carry no variance, and no covariance
+  // with anything; roll and pitch are as uncertain as the levelling left them, and the gravity not at all.
   EXPECT_TRUE(f.filter.get_P().topRows<3>().isZero(0.0));
   EXPECT_TRUE(f.filter.get_P().row(kHeading).isZero(0.0));
-  OpenLoopHeading open{kGyroNoise, kGyroBiasNoise, f.filter.get_P()(kHeadingGyroBias, kHeadingGyroBias)};
-  // The seed is written one scan of prediction later, and the first update comes one scan after that. Until
-  // then the heading has the gyro's drift alone, to the rounding of the IMU stamps each step lies between.
-  const double stampRounding = 4.0 * std::numeric_limits<double>::epsilon() * f.scanBegin / kImuPeriodS;
+  EXPECT_GT(f.filter.get_P()(3, 3), 0.0);
+  EXPECT_TRUE(f.filter.get_P().bottomRows<2>().isZero(0.0));
+  // The seed is written one scan of prediction later and takes the frame over: what the pose drifted by until
+  // then is no error in it, and the levelling's uncertainty is the gravity's from there on.
   f.seed();
   ASSERT_FALSE(HasFatalFailure());
-  open.scan();
-  EXPECT_NEAR(f.headingVariance(), open.heading, stampRounding * open.heading);
+  EXPECT_TRUE(f.filter.get_P().topRows<6>().isZero(0.0));
+  EXPECT_GT(f.filter.get_P()(21, 21), 0.0);
+  EXPECT_GT(f.filter.get_P()(22, 22), 0.0);
+  expectCovariance(f.filter.get_P());
+  OpenLoopHeading open{kGyroNoise, kGyroBiasNoise, f.filter.get_P()(kHeadingGyroBias, kHeadingGyroBias)};
+  // The first update comes one scan after the seed. Until then the heading has the gyro's drift since the seed
+  // alone, to the rounding of the IMU stamps each step lies between.
+  const double stampRounding = 4.0 * std::numeric_limits<double>::epsilon() * f.scanBegin / kImuPeriodS;
   f.predictStill();
   open.scan();
   EXPECT_NEAR(f.headingVariance(), open.heading, stampRounding * open.heading);
@@ -2241,13 +2400,12 @@ TEST(ImuProcessValidity, AStillStartKeepsTheHeadingWithinItsGyroDriftThroughTheF
   EXPECT_LE(std::abs(f.headingStep), headingStepBound(open.heading, f.count, f.displacement, noise));
   EXPECT_GT(f.headingVariance(), 0.0);
   EXPECT_LE(f.headingVariance(), prior);
-  // The keyframe was written one scan after the still window, and this scan ends two after it. All the error the
-  // filter's position has is what an error of its velocity has carried it since the window, so it reads the
-  // 15 mm from the keyframe as one scan's worth of a velocity error that has acted for two, and moves its
-  // position by up to twice the 15 mm. The keyframe is not revised: it is now more than a centimetre and at
-  // most 3 cm away.
+  // The keyframe was written at the seed, where the frame is, and this scan ends one scan after it. All the
+  // error the filter's position has is what an error of its velocity has carried it since the seed, so it
+  // reads the 15 mm from the keyframe as its own and moves by them, no further. The keyframe is not revised:
+  // it is now more than a centimetre and at most the 15 mm away.
   EXPECT_GT(f.leverArm(), 0.010);
-  EXPECT_LE(f.leverArm(), 2.0 * kSeenAheadM);
+  EXPECT_LE(f.leverArm(), kSeenAheadM);
   f.publish(false);
 
   // The next scan sees the platform 10 mm to the left of the prediction, across that lever arm.
@@ -2277,10 +2435,9 @@ TEST(ImuProcessValidity, DrivingTurningAndStandingKeepTheCovarianceAndTheHeading
   const auto noise = f.params.lidar_noise;
   f.initialise();
   ASSERT_FALSE(HasFatalFailure());
-  OpenLoopHeading open{kGyroNoise, kGyroBiasNoise, f.filter.get_P()(kHeadingGyroBias, kHeadingGyroBias)};
   f.seed();
   ASSERT_FALSE(HasFatalFailure());
-  open.scan();
+  OpenLoopHeading open{kGyroNoise, kGyroBiasNoise, f.filter.get_P()(kHeadingGyroBias, kHeadingGyroBias)};
   const Drive drive{f.scanBegin};
   for (int scan = 0; scan < kScans; ++scan) {
     SCOPED_TRACE(scan);
@@ -2312,4 +2469,170 @@ TEST(ImuProcessValidity, DrivingTurningAndStandingKeepTheCovarianceAndTheHeading
   // The drive left the first keyframe behind: by the end its lever arm is the distance driven, less the chord
   // the turn cut off, which is more than the straight stretches alone.
   EXPECT_GT(f.leverArm(), Drive::kAccel * Drive::kSpeedUpS * Drive::kSpeedUpS);
+}
+
+namespace
+{
+using FrameMotion = Eigen::Matrix<double, 6, 1>;  // a shift of the odometry frame, then a turn of it about its origin
+
+// What that motion is at a pose: the pose's position goes with the turn and the shift, and its attitude turns,
+// seen through toOwn in the coordinates the pose's rotation error is kept in.
+FrameMotion motionAt(const V3D & position, const M3D & toOwn, const FrameMotion & frame)
+{
+  FrameMotion motion;
+  motion << frame.tail<3>().cross(position) + frame.head<3>(), toOwn * frame.tail<3>();
+  return motion;
+}
+
+V3D keyframePosition(const StartFixture & f, std::uint16_t slot)
+{
+  return f.host.manager().anchorRecord(slot)->positionOdom;
+}
+
+// Scans at rest, each written to the map, until a write starts a second keyframe: a write joins the seed's
+// keyframe while that is young enough, and the first one past that age starts another. That scan's write is then
+// a patch of a wall 0.3 m behind the platform, 0.4 m square: the second keyframe's points.
+void writeASecondKeyframesPatch(StartFixture & f)
+{
+  const auto keyframes = [&f] {
+    return f.host.manager().activeAnchorCount();
+  };
+  const int youngScans = static_cast<int>(lio_slam_core::fe_export_v2::B2CappedConfig::schemeBeta().deltaTimeMaxSec /
+                                          (kImuPerScan * kImuPeriodS));
+  for (int scan = 0; scan <= youngScans + 1 && keyframes() == 1U; ++scan) {
+    f.predictStill();
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    const V3D predicted = f.filter.get_x().pos;
+    f.update(predicted, 0.0, false);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    f.publish(true);
+  }
+  ASSERT_EQ(keyframes(), 2U);
+  PointVector patch;
+  for (int i = -2; i <= 2; ++i) {
+    for (int k = -2; k <= 2; ++k) {
+      PointType point{};
+      point.x = -0.3f, point.y = 0.1f * i, point.z = 0.1f * k;
+      patch.push_back(point);
+    }
+  }
+  const int patchPoints = static_cast<int>(patch.size());
+  auto written = fast_lio::beginScanProvenance(true, f.scanSeq, patch.size());
+  for (int i = 0; i < patchPoints; ++i)
+    written.noteDownsampled(i);
+  fast_lio::stageMapProvenance(f.map, std::move(written));
+  PointVector direct;
+  ASSERT_EQ(fast_lio::addStagedPoints(f.map, patch, direct), patchPoints);
+  f.scene.insert(f.scene.end(), patch.begin(), patch.end());
+}
+
+// What carries a keyframe's error takes the frame's motion at the keyframe to that motion at the pose the
+// update started from, in the filter's coordinates there, whichever evaluation read it: to the rounding of
+// the two positions.
+void expectKeyframesCarriedFromWhereTheUpdateStarted(const StartFixture & f)
+{
+  const StartFixture::Evaluation & started = f.evaluations.front();
+  for (std::size_t at = 0; at < f.evaluations.size(); ++at) {
+    SCOPED_TRACE(at);
+    const StartFixture::Evaluation & evaluation = f.evaluations[at];
+    ASSERT_EQ(evaluation.gamma.size(), evaluation.slots.size());
+    for (std::size_t r = 0; r < evaluation.slots.size(); ++r) {
+      const V3D keyframe = keyframePosition(f, evaluation.slots[r]);
+      const double rounding =
+        4.0 * std::numeric_limits<double>::epsilon() * (started.pos.norm() + keyframe.norm() + 1.0);
+      for (int axis = 0; axis < 6; ++axis) {
+        const FrameMotion frame = FrameMotion::Unit(axis);
+        const FrameMotion carried = evaluation.gamma[r] * motionAt(keyframe, M3D::Identity(), frame);
+        const FrameMotion own = motionAt(started.pos, started.rot.transpose(), frame);
+        EXPECT_LE((carried - own).cwiseAbs().maxCoeff(), rounding) << "keyframe " << r << " axis " << axis;
+      }
+    }
+  }
+}
+
+// The update's own step says so of the state it corrected: under a motion of the whole frame the corrected
+// position has that motion at the pose the update started from, the corrected attitude has it carried over the
+// update's two changes of tangent, and no other state has any. The update gets there by cancelling the rows'
+// information on the pose against the same information on the keyframes, so it holds to the rounding of that
+// information, a sum over the scan's rows, relative to the direction they tell least of.
+void expectTheStepTakesNothingFromAMotionOfTheFrame(StartFixture & f)
+{
+  const StartFixture::Evaluation & started = f.evaluations.front();
+  const StartFixture::Evaluation & last = f.evaluations.back();
+  ASSERT_TRUE(f.lidar.valid);
+  const auto & step = f.filter.clusteredPoseUpdate();
+  ASSERT_EQ(step.wTop18.cols(), 12);
+  const Eigen::SelfAdjointEigenSolver<lio_slam_core::fe_export_v2::Matrix6d> information(
+    f.measurement.poseEquations()->G);
+  ASSERT_EQ(information.info(), Eigen::Success);
+  ASSERT_GT(information.eigenvalues()(0), 0.0);
+  const double informationRounding = static_cast<double>(f.count) * std::numeric_limits<double>::epsilon() *
+                                     information.eigenvalues()(5) / information.eigenvalues()(0);
+  const M3D corrected = f.filter.get_x().rot.toRotationMatrix();
+  const MTK::vect<3, double> toIterate = Log(M3D(started.rot.transpose() * last.rot));
+  const MTK::vect<3, double> toCorrected = Log(M3D(last.rot.transpose() * corrected));
+  const M3D tangents = MTK::A_matrix(toCorrected).transpose() * MTK::A_matrix(toIterate).transpose();
+  for (int axis = 0; axis < 6; ++axis) {
+    SCOPED_TRACE(axis);
+    const FrameMotion frame = FrameMotion::Unit(axis);
+    StartFixture::Filter::vectorized_state live = StartFixture::Filter::vectorized_state::Zero();
+    live.head<6>() = motionAt(started.pos, started.rot.transpose(), frame);
+    Eigen::Matrix<double, 12, 1> held;
+    for (int r = 0; r < 2; ++r)
+      held.segment<6>(6 * r) =
+        motionAt(keyframePosition(f, last.slots[static_cast<std::size_t>(r)]), M3D::Identity(), frame);
+    StartFixture::Filter::vectorized_state expected = live;
+    expected.segment<3>(3) = tangents * live.segment<3>(3);
+    const StartFixture::Filter::vectorized_state after = step.aTop18 * live - step.wTop18 * held;
+    const double rounding = informationRounding * (live.norm() + held.norm());
+    EXPECT_LE((after - expected).cwiseAbs().maxCoeff(), rounding) << (after - expected).transpose();
+  }
+}
+}  // namespace
+
+// A keyframe's error reaches a scan's rows through the pose the scan's update starts from. The prior's
+// covariance of the scan's pose with a keyframe is over the errors there, and the filter carries both to the
+// tangent of each iterate together, so a motion of the whole frame, the scan's pose and its keyframes alike,
+// cancels in every row at every iterate and the update corrects nothing by it. Carried from the iterate's pose,
+// the keyframe's error would no longer be the pose's own under such a motion, and the update would take the
+// difference for a measurement. A keyframe whose rows the residual gate admits only after the first step is
+// the case: it is first read at an iterate centimetres from where the update started.
+TEST(KeyframeGauge, AKeyframeFirstNamedByALaterIterateIsCarriedFromThePoseTheUpdateStartedFrom)
+{
+  constexpr double kGyroNoise = 1e-4, kGyroBiasNoise = 1e-6;
+  StartFixture f(kGyroNoise, kGyroBiasNoise);
+  f.initialise();
+  ASSERT_FALSE(HasFatalFailure());
+  f.seed();
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_NO_FATAL_FAILURE(writeASecondKeyframesPatch(f));
+
+  // The next scan's prediction leaves its pose to the lidar: its accelerometer and gyro noise put centimetres
+  // and hundredths of a radian on the pose, against the millimetre the rows resolve. The scan sees the platform
+  // 8 cm behind the prediction and turned by 0.01 rad. A row is admitted while its residual is under a ninth
+  // of the root of its range. The floor's and the walls' rows, two metres away, are in at the prediction and
+  // name the seed's keyframe; the patch's, a quarter of a metre away, are not until the first step has taken
+  // the pose most of the way.
+  constexpr double kLooseAccel = 100.0, kLooseGyro = 1.0;  // (m/s^2)^2, (rad/s)^2
+  constexpr double kSeenBehindM = 0.08, kSeenTurnedRad = 0.01;
+  f.process.set_acc_cov(V3D::Constant(kLooseAccel));
+  f.process.set_gyr_cov(V3D::Constant(kLooseGyro));
+  f.predictStill();
+  ASSERT_FALSE(HasFatalFailure());
+  const state_ikfom prior = f.filter.get_x();
+  f.solve(prior.pos - V3D(kSeenBehindM, 0.0, 0.0), yawOf(prior) + kSeenTurnedRad, false);
+  ASSERT_FALSE(HasFatalFailure());
+  const std::vector<StartFixture::Evaluation> & evaluations = f.evaluations;
+  ASSERT_GE(evaluations.size(), 2U);
+  const StartFixture::Evaluation & started = evaluations.front();
+  ASSERT_EQ(started.slots.size(), 1U);
+  const auto joined = std::find_if(
+    evaluations.begin(), evaluations.end(), [](const StartFixture::Evaluation & at) { return at.slots.size() == 2U; });
+  ASSERT_NE(joined, evaluations.end());
+  // The first step took the pose most of the way.
+  ASSERT_GT((joined->pos - started.pos).norm(), 0.5 * kSeenBehindM);
+  ASSERT_EQ(evaluations.back().slots.size(), 2U);
+
+  ASSERT_NO_FATAL_FAILURE(expectKeyframesCarriedFromWhereTheUpdateStarted(f));
+  ASSERT_NO_FATAL_FAILURE(expectTheStepTakesNothingFromAMotionOfTheFrame(f));
 }

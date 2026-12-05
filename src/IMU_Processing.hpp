@@ -266,12 +266,14 @@ private:
     kf_state.predict(dt, Q, in);
     const state_ikfom & state = kf_state.get_x();
     const Eigen::Matrix<double, fast_lio::kExportFilterDim, 12> gain = dt * kf_state.predict_noise_gain();
+    const Eigen::Matrix<double, fast_lio::kExportFilterDim, fast_lio::kExportFilterDim> step_noise =
+      gain * Q * gain.transpose();
     const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};
     fast_lio::stageExportSubstep(export_substeps_,
                                  export_cursor_ns_,
                                  fast_lio::exportStampNs(end),
                                  kf_state.predict_transition(),
-                                 gain * Q * gain.transpose(),
+                                 step_noise,
                                  step_end,
                                  export_theta_cols);
   }
@@ -452,15 +454,20 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
   // The world vertical is a constant of the map frame: gravity carries no uncertainty of its own, and what the
   // start in motion left in it shows as roll and pitch, which the stationary alignment levels.
   init_P(21, 21) = init_P(22, 22) = 0.0;
+  // The odometry frame is defined by this state: its origin is where the platform starts and its heading is the
+  // heading it starts with. Those four coordinates are the frame's definition and carry no error; nothing can
+  // observe them, and a variance given to them would be a statement about nothing. The first keyframe is written
+  // at this pose and never revised, so such a variance would stay in every map point, and each later scan would
+  // read a lever arm times that variance as a correlation between its position and its heading.
+  init_P.block<3, 3>(0, 0).setZero();
   // Roll and pitch are what the accelerometer mean above levelled them to: its bias across the vertical stays in
   // them, tied to the bias, and so does the mean's own error. The samples of a window in motion do not average
-  // out, so the mean is taken to be known no better than they spread. Nothing here measures the heading, which
-  // keeps the unit prior. A keyframe never revises the attitude it was written at, so a variance that is no
-  // statement about the attitude would stay in every map point written before the filter learnt better.
+  // out, so the mean is taken to be known no better than they spread. The tilt has no component about the
+  // vertical: the heading's variance is zero.
   const V3D up = mean_acc.normalized();
   const fast_lio::LevelledTilt levelled =
     fast_lio::levelledTilt(up, init_P(18, 18), cov_acc / mean_acc.squaredNorm(), fast_lio::G_m_s2);
-  init_P.block<3, 3>(3, 3) = levelled.tilt + up * up.transpose();
+  init_P.block<3, 3>(3, 3) = levelled.tilt;
   init_P.block<3, 3>(3, 18) = levelled.tilt_bias;
   init_P.block<3, 3>(18, 3) = levelled.tilt_bias.transpose();
   if (!fast_lio::finiteInitializationState(init_state) || !init_P.allFinite())

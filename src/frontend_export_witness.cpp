@@ -5,6 +5,7 @@
 #include <fast_lio_interfaces/fe_export_ros_server.hpp>
 #include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -407,19 +408,25 @@ void FrontendExportCompanionHost::afterPublished(const FrontendMeasurement & mea
   frameBlocks_.scanSeq = scan.scanSeq;
   frameBlocks_.exportEpoch = exportEpoch_;
   frameBlocks_.mapGeneration = scan.anchor.currentMapGeneration;
-  measurement.collectCompanionLidarWitness(kfMgr_, frameBlocks_);
+  // What collectCompanionLidarWitness() reports of a model without identities, and of nothing else.
+  const bool enabled = measurement.identityStatus() == MapIdentityStatus::kOk;
+  const bool writes = enabled && scan.mapWrite && !overflowLatched_ && mapFrameSeq(scan.scanSeq).has_value();
+  std::optional<std::uint16_t> nearest;
+  if (writes)
+    nearest =
+      kfMgr_.findNearestRevisitCandidate(scan.anchor.positionOdom, exportEpoch_, scan.anchor.currentMapGeneration);
+  // Reducing the scan's rows by anchor costs more than everything else here, and only a revisit's gate and the
+  // trace read the result: their scans are reduced now, any other when frameBlocks() is read.
+  unreduced_ = debug || nearest ? nullptr : &measurement;
+  if (unreduced_ == nullptr)
+    measurement.collectCompanionLidarWitness(kfMgr_, frameBlocks_);
   fe::RevisitGateInput gate;
   fe::AnchorDecision decision;
-  int candidate = fe::kInvalidSlotIndex;
-  const bool enabled = frameBlocks_.status != WitnessCollectStatus::kIdentityDisabled &&
-                       frameBlocks_.status != WitnessCollectStatus::kUnsupportedBackend;
+  const int candidate = nearest ? static_cast<int>(*nearest) : fe::kInvalidSlotIndex;
   if (enabled && !scan.mapWrite) {
     kfMgr_.onNonWriteScan(scan.anchor.scanTimeSec, scan.dtSec, scan.anchor.positionOdom, scan.anchor.parked);
-  } else if (enabled && !overflowLatched_ && mapFrameSeq(scan.scanSeq)) {
-    const auto nearest =
-      kfMgr_.findNearestRevisitCandidate(scan.anchor.positionOdom, exportEpoch_, scan.anchor.currentMapGeneration);
+  } else if (writes) {
     if (nearest) {
-      candidate = *nearest;
       auto & geom = gate.candidateGeometry;
       geom.geometryValid = frameBlocks_.status == WitnessCollectStatus::kOk;
       geom.totalRefs = frameBlocks_.totalRefs;
@@ -436,7 +443,7 @@ void FrontendExportCompanionHost::afterPublished(const FrontendMeasurement & mea
     }
     gate.reanchorDegraded = scan.reanchorDegraded;
     gate.odomFlags = scan.odomFlags;
-    gate.effectiveFeatureCount = static_cast<int>(frameBlocks_.effectiveRows);
+    gate.effectiveFeatureCount = static_cast<int>(measurement.committedEffectiveRows(scan.anchor.currentMapGeneration));
     gate.meanPlaneResidualM = scan.meanResidualM;
     decision = kfMgr_.selectAnchor(scan.anchor, &gate);
     const auto & eval = decision.revisitGate;
@@ -455,6 +462,13 @@ void FrontendExportCompanionHost::afterPublished(const FrontendMeasurement & mea
   feedProducer(measurement, scan, enabled && mapFrameSeq(scan.scanSeq).has_value());
   if (debug)
     logWitness(scan, decision, candidate, gate.candidateGeometry);
+}
+
+const FrameAnchorBlocks & FrontendExportCompanionHost::frameBlocks() const
+{
+  if (unreduced_ != nullptr)
+    std::exchange(unreduced_, nullptr)->collectCompanionLidarWitness(kfMgr_, frameBlocks_);
+  return frameBlocks_;
 }
 
 void FrontendExportCompanionHost::logWitness(const PublishedWitnessScan & scan,

@@ -66,9 +66,12 @@ class ClusterWoodburySolver
     Matrix g = Matrix::Zero();
     Vector b = Vector::Zero();
     std::vector<SlotBlock> slotG;
+    // The reflectors are formed down the columns of qrW and applied along the rows of qrZ and qrMask: each is
+    // stored in the order it is walked. Stored by column, a row would take one cache line for each column, and
+    // lines a whole column of maxRows values apart share a cache set.
     Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::ColMajor> qrW;
-    Eigen::Matrix<double, Eigen::Dynamic, Dim + 1, Eigen::ColMajor> qrZ;
-    Eigen::Matrix<double, Eigen::Dynamic, 6, Eigen::ColMajor> qrMask;
+    Eigen::Matrix<double, Eigen::Dynamic, Dim + 1, Eigen::RowMajor> qrZ;
+    Eigen::Matrix<double, Eigen::Dynamic, 6, Eigen::RowMajor> qrMask;
     std::vector<std::uint16_t> qrSlots;
   };
   static constexpr std::size_t kSlotValues = fe_export_v2::kMaxTotalSlotCapacity;
@@ -605,20 +608,45 @@ CollectiveAnchorBlocks<> computeCollectiveAnchorBlocks(const fe_export_v2::SkfPa
     [&](std::size_t r, std::size_t s) { return storage.getBbBlock(eq.hit_slots[r], eq.hit_slots[s]); });
 }
 
-// The same anchor from blocks the caller holds. transport is applied to the live rows first: the
-// caller's live tangent may have moved since the blocks were read.
+// Workspace of the anchor below: the hit keyframes' weighted transforms side by side (6 x 6 k) and their product
+// with the keyframes' covariance. It keeps its widest size, so a caller that keeps it allocates only for a frame
+// that hits more keyframes than any before it.
+struct CollectiveAnchorScratch
+{
+  Eigen::Matrix<double, 6, Eigen::Dynamic> transform, product;
+};
+
+// The same anchor from blocks the caller holds, which lie side by side: with T = [w_0 gamma_0 ... w_k-1 gamma_k-1]
+// it is liveAnchor T^T and T anchor T^T, two matrix products in place of a product for each pair of keyframes.
+// prior.anchor is read whole and is symmetric. transport is applied to the live rows first: the caller's live
+// tangent may have moved since the blocks were read.
 template<int ActiveDim, int LiveDim>
 CollectiveAnchorBlocks<LiveDim> computeCollectiveAnchorBlocks(const HitKeyframePrior & prior,
                                                               const SaturatedLidarNormalEquations<ActiveDim> & eq,
-                                                              const Eigen::Matrix<double, LiveDim, LiveDim> & transport)
+                                                              const Eigen::Matrix<double, LiveDim, LiveDim> & transport,
+                                                              CollectiveAnchorScratch & scratch)
 {
-  CollectiveAnchorBlocks<LiveDim> blocks = reduceCollectiveAnchor<LiveDim>(
-    eq,
-    prior.gamma,
-    [&](std::size_t r) { return prior.liveAnchor.block<LiveDim, 6>(0, 6 * static_cast<Eigen::Index>(r)); },
-    [&](std::size_t r, std::size_t s) {
-      return prior.anchor.block<6, 6>(6 * static_cast<Eigen::Index>(r), 6 * static_cast<Eigen::Index>(s));
-    });
+  const auto cols = 6 * static_cast<Eigen::Index>(prior.gamma.size());
+  CollectiveAnchorBlocks<LiveDim> blocks;
+  if (prior.gamma.size() == 1) {
+    // One keyframe: the blocks have a fixed size and need no workspace.
+    const fe_export_v2::Matrix6d transform = eq.hit_weights[0] * prior.gamma[0];
+    blocks.liveAnchor.noalias() = prior.liveAnchor.block<LiveDim, 6>(0, 0) * transform.transpose();
+    blocks.anchor.noalias() = transform * prior.anchor.block<6, 6>(0, 0) * transform.transpose();
+  } else if (cols > 0) {
+    if (scratch.transform.cols() < cols) {
+      scratch.transform.resize(6, cols);
+      scratch.product.resize(6, cols);
+    }
+    auto transform = scratch.transform.leftCols(cols);
+    auto product = scratch.product.leftCols(cols);
+    for (std::size_t r = 0; r < prior.gamma.size(); ++r)
+      transform.middleCols<6>(6 * static_cast<Eigen::Index>(r)) = eq.hit_weights[r] * prior.gamma[r];
+    product.noalias() = transform * prior.anchor;
+    blocks.anchor.noalias() = product * transform.transpose();
+    blocks.liveAnchor.noalias() = prior.liveAnchor * transform.transpose();
+  }
+  blocks.anchor = (0.5 * (blocks.anchor + blocks.anchor.transpose())).eval();
   blocks.liveAnchor = (transport * blocks.liveAnchor).eval();
   return blocks;
 }

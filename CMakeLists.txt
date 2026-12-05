@@ -7,7 +7,9 @@ endif()
 
 ADD_COMPILE_OPTIONS(-std=c++14)
 ADD_COMPILE_OPTIONS(-std=c++14)
-set(CMAKE_CXX_FLAGS "-std=c++14 -O3")
+# The package's own options follow what the command line or the environment put in CMAKE_CXX_FLAGS, so a build
+# that passes options there (a sanitizer's -fsanitize=...) compiles with them.
+string(STRIP "${CMAKE_CXX_FLAGS} -std=c++14 -O3" CMAKE_CXX_FLAGS)
 
 add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 
@@ -561,15 +563,6 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
         test_frontend_pipeline_contract_node_worker_shard${worker_shard}
         test_frontend_pipeline_contract_node)
     endforeach()
-    if(FASTLIO_TEST_SANITIZER)
-      get_property(sanitizer_tests GLOBAL PROPERTY FASTLIO_TEST_SANITIZER_MANIFEST)
-      string(REPLACE ";" "\n" sanitizer_tests "${sanitizer_tests}")
-      file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fastlio_test_sanitizer.txt" CONTENT
-        "component fastlio_mapping_test_component $<TARGET_FILE:fastlio_mapping_test_component>
-negative_control fastlio_tsan_negative_control $<TARGET_FILE:fastlio_tsan_negative_control>
-${sanitizer_tests}
-")
-    endif()
   endif()
   ament_add_gtest(test_cached_plane test/test_cached_plane.cpp)
   target_include_directories(test_cached_plane PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -639,9 +632,16 @@ ${sanitizer_tests}
   target_include_directories(test_imu_static_init_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   ament_add_gtest(test_plane_fit test/test_plane_fit.cpp)
   ament_add_gtest(test_simple_update_tangent test/test_simple_update_tangent.cpp)
-  ament_add_gtest(test_imu_process_validity
-    test/test_imu_process_validity.cpp src/frontend_parameters_ros.cpp
-    RUNNER "${FASTLIO_TEST_RUNNER}")
+  # The cases from the still window on run the lidar model and the export companion's host on the filter the
+  # IMU processing initialised: both are compiled in, on the map backend the node uses.
+  ament_add_gtest(test_imu_process_validity test/test_imu_process_validity.cpp src/frontend_parameters_ros.cpp
+    src/frontend_measurement.cpp src/frontend_export_witness.cpp
+    RUNNER "${FASTLIO_TEST_RUNNER}" TIMEOUT 120)
+  target_include_directories(test_imu_process_validity BEFORE PRIVATE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
+  if(USE_IVOX)
+    target_compile_definitions(test_imu_process_validity PRIVATE USE_IVOX)
+  endif()
   ament_add_gtest(test_imu_0906_timing test/test_imu_0906_timing.cpp TIMEOUT 240)
   target_compile_definitions(test_imu_0906_timing PRIVATE
     FASTLIO_0906_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/test/m20_0906_scan_timing.txt")
@@ -675,6 +675,16 @@ ${sanitizer_tests}
     fastlio_test_sanitize(${export_test})
     fastlio_test_sanitizer_select(${export_test} ${export_test})
   endforeach()
+  # Written after the last selection above, so the manifest names every selected test.
+  if(FASTLIO_TEST_SANITIZER)
+    get_property(sanitizer_tests GLOBAL PROPERTY FASTLIO_TEST_SANITIZER_MANIFEST)
+    string(REPLACE ";" "\n" sanitizer_tests "${sanitizer_tests}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fastlio_test_sanitizer.txt" CONTENT
+      "component fastlio_mapping_test_component $<TARGET_FILE:fastlio_mapping_test_component>
+negative_control fastlio_tsan_negative_control $<TARGET_FILE:fastlio_tsan_negative_control>
+${sanitizer_tests}
+")
+  endif()
   ament_add_pytest_test(test_analyze_kalman_channels
     test/test_analyze_kalman_channels.py
   )

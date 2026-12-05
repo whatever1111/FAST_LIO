@@ -9,9 +9,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <utility>
@@ -815,6 +818,73 @@ TEST(UnwitnessedSourcesTest, RelativeIsUnknownUnlessBothEndsAreOneClone)
   EXPECT_EQ(moved.availability, Availability::kAvailable);
   EXPECT_EQ(moved.stochasticRelationship, SourceRelationship::kUnknown);
   EXPECT_EQ(moved.stochasticBound.kind, BoundKind::kUnknown);
+}
+
+// A frame that hits k keyframes takes their weighted mean, carried to its pose, as one anchor. From the
+// keyframes' blocks held side by side it is two matrix products; summed keyframe pair by keyframe pair it is the
+// same anchor, the same products added in another order. A sum of n products of f factors, added in any order,
+// lies within gamma_m = m u / (1 - m u) of the exact one relative to the sum of its terms' magnitudes, with
+// m = n + f - 2 and u the unit roundoff (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed., 3.1 and
+// 4.2): the two anchors are each that close to the exact one.
+TEST(CollectiveAnchorTest, KeyframesHeldSideBySideGiveTheAnchorSummedPairByPair)
+{
+  using Live = Eigen::Matrix<double, kLiveUpdateDim, kLiveUpdateDim>;
+  constexpr double kUnitRoundoff = 0.5 * std::numeric_limits<double>::epsilon();
+  const auto gamma = [](double m) {
+    return m * kUnitRoundoff / (1.0 - m * kUnitRoundoff);
+  };
+  std::mt19937_64 rng(kSeed);
+  std::uniform_real_distribution<double> share(0.0, 1.0);
+  // One workspace through frames that hit more keyframes than the one before and fewer.
+  lio_slam_core::CollectiveAnchorScratch scratch;
+  for (const int hits : {2, 100, 1, 50}) {
+    SCOPED_TRACE(hits);
+    const int cols = kPoseTangentDim * hits;
+    lio_slam_core::HitKeyframePrior prior;
+    const Eigen::MatrixXd spread = randomPsd(rng, cols, kInitialVariance);
+    prior.anchor = 0.5 * (spread + spread.transpose());  // symmetric entry for entry, as a filter holds it
+    prior.liveAnchor = randomMatrix(rng, kLiveUpdateDim, cols, kInitialVariance);
+    lio_slam_core::SaturatedLidarNormalEquations<kPoseTangentDim> eq;
+    Eigen::MatrixXd weighted(kPoseTangentDim, cols);  // the magnitudes of the weighted transforms
+    for (int r = 0; r < hits; ++r) {
+      eq.hit_weights.push_back(share(rng));
+      prior.gamma.push_back(Matrix6d::Identity() +
+                            randomMatrix(rng, kPoseTangentDim, kPoseTangentDim, kAnchorSpacingM));
+    }
+    const double total = std::accumulate(eq.hit_weights.begin(), eq.hit_weights.end(), 0.0);
+    for (std::size_t r = 0; r < eq.hit_weights.size(); ++r) {
+      eq.hit_weights[r] /= total;
+      weighted.middleCols<kPoseTangentDim>(kPoseTangentDim * static_cast<Eigen::Index>(r)) =
+        (eq.hit_weights[r] * prior.gamma[r]).cwiseAbs();
+    }
+    const Live transport = Live::Identity() + randomMatrix(rng, kLiveUpdateDim, kLiveUpdateDim, kTransitionScale);
+
+    const auto stacked = lio_slam_core::computeCollectiveAnchorBlocks(prior, eq, transport, scratch);
+    auto paired = lio_slam_core::reduceCollectiveAnchor<kLiveUpdateDim>(
+      eq,
+      prior.gamma,
+      [&](std::size_t r) {
+        return prior.liveAnchor.block<kLiveUpdateDim, kPoseTangentDim>(0,
+                                                                       kPoseTangentDim * static_cast<Eigen::Index>(r));
+      },
+      [&](std::size_t r, std::size_t s) {
+        return prior.anchor.block<kPoseTangentDim, kPoseTangentDim>(kPoseTangentDim * static_cast<Eigen::Index>(r),
+                                                                    kPoseTangentDim * static_cast<Eigen::Index>(s));
+      });
+    paired.liveAnchor = (transport * paired.liveAnchor).eval();
+
+    // An entry of the anchor sums cols^2 products of five factors, the two weights among them, and is halved with
+    // its transpose; one of its covariance with the live state sums kLiveUpdateDim * cols products of four.
+    const Eigen::MatrixXd anchorTerms = weighted * prior.anchor.cwiseAbs() * weighted.transpose();
+    const Eigen::MatrixXd liveTerms = transport.cwiseAbs() * prior.liveAnchor.cwiseAbs() * weighted.transpose();
+    const double anchorRounding = 2.0 * gamma(cols * cols + 4);
+    const double liveRounding = 2.0 * gamma(kLiveUpdateDim * cols + 2);
+    EXPECT_TRUE(((stacked.anchor - paired.anchor).cwiseAbs().array() <= anchorRounding * anchorTerms.array()).all())
+      << (stacked.anchor - paired.anchor).cwiseAbs().maxCoeff();
+    EXPECT_TRUE(((stacked.liveAnchor - paired.liveAnchor).cwiseAbs().array() <= liveRounding * liveTerms.array()).all())
+      << (stacked.liveAnchor - paired.liveAnchor).cwiseAbs().maxCoeff();
+    EXPECT_TRUE((stacked.anchor.array() == stacked.anchor.transpose().array()).all());
+  }
 }
 
 }  // namespace

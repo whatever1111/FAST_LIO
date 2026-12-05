@@ -773,8 +773,14 @@ void fillClusterRows(const MeasurementScratch & scratch,
     row.h = data.h_x.template block<1, Dim>(static_cast<Eigen::Index>(r), 0).transpose();
     row.residual = data.h(static_cast<Eigen::Index>(r));
     row.point = rot * (ray + s.offset_T_L_I) + s.pos;
-    const auto [cluster, first] =
-      clusters.cluster_of.try_emplace(lio_slam_core::voxelClusterKeyFromPoint(fit.center), clusters.planes.size());
+    RowAttachment & attachment = clusters.attachments[point];
+    if (attachment.read_under != clusters.attachment_epoch) {
+      attachment.voxel = lio_slam_core::voxelClusterKeyFromPoint(fit.center);
+      attachment.unanchored = false;
+      attachment.slot = rowKeyframe(scratch, point, companion, attachment.unanchored);
+      attachment.read_under = clusters.attachment_epoch;
+    }
+    const auto [cluster, first] = clusters.cluster_of.try_emplace(attachment.voxel, clusters.planes.size());
     if (first)
       clusters.planes.push_back(clusterPlane(fit, noise));
     row.cluster = cluster->second;
@@ -789,33 +795,44 @@ void fillClusterRows(const MeasurementScratch & scratch,
     const double sin_incidence = range > 0.0 ? (rot * ray).cross(normal).norm() / range : 0.0;
     row.diagonalVariance =
       lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, clusters.planes[row.cluster], noise);
-    row.slot = rowKeyframe(scratch, point, companion, clusters.unanchored_rows);
+    row.slot = attachment.slot;
+    clusters.unanchored_rows |= attachment.unanchored;
   }
 }
 
-// The hit keyframes' blocks as the filter's update takes them. A keyframe's slot holds the pose error of its
-// write in the odometry frame; gamma carries it rigidly to the scan's pose in the filter's own coordinates, the
-// rotation error in the body frame. The companion's live rows are the filter's without the lidar extrinsic.
-void readHitKeyframes(const fe::FixedMapSkfCompanion & companion,
-                      const fe::LiveStateMatrix & scan_transition,
-                      const state_ikfom & s,
-                      const std::vector<std::uint16_t> & slots,
-                      lio_slam_core::HitKeyframePrior & prior)
+// A keyframe's slot holds the pose error of its write in the odometry frame; gamma carries it rigidly to the
+// scan's pose in the filter's own coordinates, the rotation error in the body frame. It moves with the iterate.
+void readKeyframeTransforms(const fe::FixedMapSkfCompanion & companion,
+                            const state_ikfom & s,
+                            const std::vector<std::uint16_t> & slots,
+                            std::vector<fe::Matrix6d> & gammas)
+{
+  const M3D to_body = s.rot.toRotationMatrix().transpose();
+  gammas.resize(slots.size());
+  for (std::size_t r = 0; r < slots.size(); ++r) {
+    const V3D arm = s.pos - companion.keyframeManager().anchorRecord(slots[r])->positionOdom;
+    fe::Matrix6d & gamma = gammas[r];
+    gamma.setIdentity();
+    gamma.block<3, 3>(0, 3) << 0.0, arm.z(), -arm.y(), -arm.z(), 0.0, arm.x(), arm.y(), -arm.x(), 0.0;
+    gamma.block<3, 3>(3, 3) = to_body;
+  }
+}
+
+// The hit keyframes' covariance with the filter's prior and among themselves, as the filter's update takes
+// them. The companion's live rows are the filter's without the lidar extrinsic. Neither block depends on the
+// iterate.
+void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
+                            const fe::LiveStateMatrix & scan_transition,
+                            const std::vector<std::uint16_t> & slots,
+                            lio_slam_core::HitKeyframePrior & prior)
 {
   const auto & storage = companion.storage();
   const auto hits = static_cast<Eigen::Index>(slots.size());
-  const M3D to_body = s.rot.toRotationMatrix().transpose();
-  prior.gamma.resize(slots.size());
   prior.liveAnchor.setZero(state_ikfom::DOF, fe::kPoseTangentDim * hits);
   prior.anchor.resize(fe::kPoseTangentDim * hits, fe::kPoseTangentDim * hits);
   Eigen::Matrix<double, fe::kLiveUpdateDim, fe::kPoseTangentDim> live;
   for (Eigen::Index r = 0; r < hits; ++r) {
     const std::uint16_t slot = slots[static_cast<std::size_t>(r)];
-    const V3D arm = s.pos - companion.keyframeManager().anchorRecord(slot)->positionOdom;
-    fe::Matrix6d & gamma = prior.gamma[static_cast<std::size_t>(r)];
-    gamma.setIdentity();
-    gamma.block<3, 3>(0, 3) << 0.0, arm.z(), -arm.y(), -arm.z(), 0.0, arm.x(), arm.y(), -arm.x(), 0.0;
-    gamma.block<3, 3>(3, 3) = to_body;
     live.noalias() = scan_transition * storage.pLb().block<fe::kLiveUpdateDim, fe::kPoseTangentDim>(
                                          0, fe::SkfPackedUpperStorage::poseOffset(slot));
     for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
@@ -849,11 +866,21 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     &std::get<MeasurementClusters::PoseSolver>(clusters_.solver).solve(clusters_.pose_rows, clusters_.planes);
   data.pose_equations = clusters_.pose_equations;
   data.keyframes = nullptr;
-  if (clusters_.pose_equations->hit_slots.empty())
+  const std::vector<std::uint16_t> & slots = clusters_.pose_equations->hit_slots;
+  if (slots.empty())
     return;
-  readHitKeyframes(
-    *clusters_.companion, clusters_.scan_transition, state, clusters_.pose_equations->hit_slots, clusters_.keyframes);
+  readKeyframeTransforms(*clusters_.companion, state, slots, clusters_.keyframes.gamma);
+  if (clusters_.covariance_slots != slots) {
+    readKeyframeCovariance(*clusters_.companion, clusters_.scan_transition, slots, clusters_.keyframes);
+    clusters_.covariance_slots = slots;
+  }
   data.keyframes = &clusters_.keyframes;
+}
+
+std::size_t FrontendMeasurement::committedEffectiveRows(std::uint32_t mapGeneration) const
+{
+  const bool reducible = scratch_.identity_status == MapIdentityStatus::kOk && scratch_.witnessBoundsValid;
+  return reducible && scratch_.linearMapGeneration != mapGeneration ? 0 : scratch_.committedRows.size();
 }
 
 void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframeManager & manager,
@@ -861,21 +888,21 @@ void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframe
 {
   out.hit.clear();
   out.totalRefs = out.priorRefs = out.unmappedRefs = out.distinctWritePoses = 0;
-  out.effectiveRows = scratch_.committedRows.size();
+  out.effectiveRows = committedEffectiveRows(out.mapGeneration);
   if (scratch_.identity_status != MapIdentityStatus::kOk) {
     out.status = scratch_.identity_status == MapIdentityStatus::kDisabled ? WitnessCollectStatus::kIdentityDisabled
                                                                           : WitnessCollectStatus::kUnsupportedBackend;
     return;
   }
-  if (out.effectiveRows == 0 || !scratch_.witnessBoundsValid) {
-    out.status =
-      out.effectiveRows == 0 ? WitnessCollectStatus::kNoCommittedEvaluation : WitnessCollectStatus::kInvalidRowBounds;
+  if (scratch_.committedRows.empty() || !scratch_.witnessBoundsValid) {
+    out.status = scratch_.committedRows.empty() ? WitnessCollectStatus::kNoCommittedEvaluation
+                                                : WitnessCollectStatus::kInvalidRowBounds;
     return;
   }
   if (scratch_.linearMapGeneration != out.mapGeneration) {
-    // The map was rebuilt after this scan matched: its rows describe the previous map, not this one.
+    // The map was rebuilt after this scan matched: its rows describe the previous map, not this one, and
+    // committedEffectiveRows() counted none of them.
     out.status = WitnessCollectStatus::kMapGenerationChanged;
-    out.effectiveRows = 0;
     return;
   }
   out.totalRefs = NUM_MATCH_POINTS * out.effectiveRows;
@@ -914,6 +941,7 @@ void fast_lio::FrontendMeasurement::beginScan()
   scratch_.nn_have_last_search = false;
   for (auto & cached_plane : scratch_.plane_cache)
     cached_plane.invalidate();
+  forgetKeyframeReads();
   telemetry_.nn_max_shift = 0.0;
   telemetry_.nn_skips = 0;
   telemetry_.solve_time = 0;
@@ -930,6 +958,8 @@ bool fast_lio::FrontendMeasurement::prepareScan(std::size_t count, int & point_c
     scratch_.gate_var.resize(count);
     scratch_.gate_nn0.resize(count);
   }
+  if (clusters_.attachments.size() < count)
+    clusters_.attachments.resize(count);
   if (clusters_.capacity < count) {
     // The solver's workspace is sized at construction; doubling keeps a growing scan from rebuilding it often.
     clusters_.capacity = std::max(count, 2 * clusters_.capacity);
@@ -949,6 +979,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
 {
   double match_start = omp_get_wtime();
   const bool searching = decideSearch(scratch_, telemetry_, params_, outputs, state, data);
+  if (searching)
+    ++clusters_.attachment_epoch;  // the points' neighbours are found anew
   Eigen::Matrix<double, 6, 6> gate_P6 = Eigen::Matrix<double, 6, 6>::Zero();
   const bool gate_on = gatePrior(telemetry_, params_, inputs, gate_P6);
   prepareIdentities(scratch_, inputs);

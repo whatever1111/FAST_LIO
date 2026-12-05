@@ -2023,7 +2023,8 @@ private:
     if (data.pose_equations != nullptr) {
       lio_slam_core::CollectiveAnchorBlocks<n> anchor;
       if (data.keyframes != nullptr && !data.keyframes->gamma.empty())
-        anchor = lio_slam_core::computeCollectiveAnchorBlocks(*data.keyframes, *data.pose_equations, transport);
+        anchor = lio_slam_core::computeCollectiveAnchorBlocks(
+          *data.keyframes, *data.pose_equations, transport, anchor_scratch_);
       lio_slam_core::solveCollectiveGain(P_, anchor, *data.pose_equations, keep, pose_update_);
       take_clustered_gain(pose_update_, K_h, K_x, diagnostics);
     } else {
@@ -2263,6 +2264,7 @@ private:
   lio_slam_core::CollectiveSkfUpdate<6, n> pose_update_;
   lio_slam_core::CollectiveSkfUpdate<12, n> extrinsic_update_;
   lio_slam_core::HitKeyframePrior no_keyframes_;
+  lio_slam_core::CollectiveAnchorScratch anchor_scratch_;
   cov update_transport_ = cov::Identity();
   Eigen::Matrix<scalar_type, n, Eigen::Dynamic> transported_anchor_;
   // The linear steps composed since the lidar update, or since the last takeLinearSteps(), and the mark.

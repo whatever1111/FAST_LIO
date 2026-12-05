@@ -35,15 +35,17 @@ inline std::int64_t exportStampNs(double seconds)
   return std::llround(seconds * kNsPerSecond);
 }
 
-/// The companion's block of a matrix over the filter's error state.
+/// The companion's block of a matrix over the filter's error state. An expression is evaluated once, here: read
+/// entry by entry it would be evaluated again for each entry. A matrix is read in place.
 template<typename Derived>
 fe::LiveStateMatrix exportLiveBlock(const Eigen::MatrixBase<Derived> & filter)
 {
+  const auto & evaluated = filter.eval();
   fe::LiveStateMatrix live = fe::LiveStateMatrix::Zero(fe::kLiveDimStage2MainPose, fe::kLiveDimStage2MainPose);
   for (std::size_t column = 0; column < kExportLiveFromFilter.size(); ++column) {
     for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row) {
       live(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column)) =
-        filter(kExportLiveFromFilter[row], kExportLiveFromFilter[column]);
+        evaluated(kExportLiveFromFilter[row], kExportLiveFromFilter[column]);
     }
   }
   return live;

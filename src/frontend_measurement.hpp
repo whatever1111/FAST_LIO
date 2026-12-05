@@ -140,6 +140,17 @@ struct MeasurementScratch
 /// that holds the extrinsic fixed reduces the pose's columns alone.
 inline constexpr int kPoseAndExtrinsicDim = 12;
 
+/// What a point's row takes from the point's neighbours alone: the voxel of their fit's centre, the keyframe the
+/// row is attached to and whether a neighbour is of this session's map and of no keyframe. It holds from the
+/// search that found the neighbours to the next one, within one loan of the companion: read_under names both.
+struct RowAttachment
+{
+  lio_slam_core::VoxelClusterKey voxel;
+  std::uint64_t read_under = 0;
+  std::uint16_t slot = lio_slam_core::kNoAnchorSlot;
+  bool unanchored = false;
+};
+
 /// The rows of one evaluation as the clustered update takes them (cluster_woodbury_solver.hpp): each row with the
 /// plane cluster of its fit, 0.30 m voxels of the fits' centres, and the keyframe that wrote its nearest map
 /// point. Only the solver of the configured width exists, from the first scan on (prepareScan). The buffers keep
@@ -157,6 +168,14 @@ struct MeasurementClusters
   std::size_t capacity = 0;
   const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
   lio_slam_core::HitKeyframePrior keyframes;
+  // The hit keyframes that keyframes.liveAnchor and keyframes.anchor were read for. Neither block moves with the
+  // filter's iterate, so both stand while one scan's evaluations hit the same keyframes in the same order;
+  // empty: none are read.
+  std::vector<std::uint16_t> covariance_slots;
+  // Per point of the scan. An entry stands while attachment_epoch is the one it was read under: a search, a new
+  // scan and a new loan each start another.
+  std::vector<RowAttachment> attachments;
+  std::uint64_t attachment_epoch = 1;
   // A row matched a point of this session's map that no keyframe of the companion holds: the update treats that
   // point as exact.
   bool unanchored_rows = false;
@@ -201,12 +220,14 @@ public:
                 const MeasurementOutputs & outputs);
 
   /// The evaluations from here on name each row's keyframe in this companion, whose covariance scanTransition
-  /// carries to the filter's prior; null ends the loan, and no row has a keyframe.
+  /// carries to the filter's prior; null ends the loan, and no row has a keyframe. Nothing read from an earlier
+  /// loan is kept.
   void lendKeyframes(const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion,
                      const lio_slam_core::fe_export_v2::LiveStateMatrix & scanTransition)
   {
     clusters_.companion = companion;
     clusters_.scan_transition = scanTransition;
+    forgetKeyframeReads();
   }
 
   const MeasurementTelemetry & telemetry() const { return telemetry_; }
@@ -239,9 +260,19 @@ public:
   /// against another generation are not attributed to it (kMapGenerationChanged, no rows, no blocks).
   void collectCompanionLidarWitness(const lio_slam_core::fe_export_v2::SpatialKeyframeManager & manager,
                                     FrameAnchorBlocks & out) const;
+  /// The effectiveRows collectCompanionLidarWitness() reports for a map of that generation, without reducing a
+  /// row: the last valid evaluation's rows, and none of them where it would find them matched against another
+  /// generation.
+  std::size_t committedEffectiveRows(std::uint32_t mapGeneration) const;
 
 private:
   void reduceToClusters(const state_ikfom & state, esekfom::dyn_share_datastruct<double> & data, int rows);
+  // Drops what the evaluations kept of the companion's keyframes and of the points' neighbours.
+  void forgetKeyframeReads()
+  {
+    clusters_.covariance_slots.clear();
+    ++clusters_.attachment_epoch;
+  }
 
   const FrontendParams & params_;
   MeasurementScratch scratch_;

@@ -110,6 +110,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <omp.h>
 #include <openssl/evp.h>
 #include <optional>
 #include <rcl/error_handling.h>
@@ -1459,6 +1460,11 @@ public:
     else
       ::unsetenv("FLIO_MAP_POINT_IDENTITY");
     ::setenv("OMP_NUM_THREADS", "1", 1);
+    // The OpenMP runtime read its environment before this process was forked, and only a build with MP_EN (one
+    // configured on four cores or more) has the front end apply the variable itself. The limit is therefore also
+    // set here, on the thread the scan path runs on: the clustered solve splits its rows by the team size, and
+    // its sums, with the goldens, would otherwise follow the core count of the machine that runs the fixture.
+    omp_set_num_threads(1);
     for (const char * name : {"FLIO_OFFLINE_STEP", "FLIO_LIDAR_QDEPTH", "FLIO_IKD_PROFILE"})
       ::unsetenv(name);
     main_thread_ = std::this_thread::get_id();

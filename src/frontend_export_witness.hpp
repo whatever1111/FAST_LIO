@@ -158,7 +158,11 @@ public:
   bool overflowLatched() const { return overflowLatched_; }
   std::uint64_t exportEpoch() const { return exportEpoch_; }
   std::uint64_t coordinateEpoch() const { return coordinateEpoch_; }
-  const FrameAnchorBlocks & frameBlocks() const { return frameBlocks_; }
+  /// The last published scan's rows by anchor. afterPublished() reduces them for a scan that judges a revisit
+  /// and for a traced one. Any other scan's are reduced here, at the first read, from the measurement model the
+  /// scan was published with and against the keyframes as they are then: read them before that model's next
+  /// scan begins.
+  const FrameAnchorBlocks & frameBlocks() const;
 
 private:
   void resetSlots();
@@ -187,7 +191,9 @@ private:
   bool overflowLatched_ = false;
   std::vector<fe::WritePoseKey> retiredCoreKeys_;
   std::vector<std::uint16_t> retiredSlots_;
-  FrameAnchorBlocks frameBlocks_;
+  mutable FrameAnchorBlocks frameBlocks_;
+  // The measurement model of a published scan whose rows frameBlocks_ does not hold yet; null once it does.
+  mutable const FrontendMeasurement * unreduced_ = nullptr;
   // The producer. The services reach the worker, so they go first; the lease ends before the worker does.
   std::string clockDomain_;
   std::unique_ptr<CompanionAsyncWorker> worker_;

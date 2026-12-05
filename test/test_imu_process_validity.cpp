@@ -1,18 +1,28 @@
 #include <rclcpp/context.hpp>
+#include <rclcpp/node.hpp>
+
+#include <Eigen/Eigenvalues>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <omp.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 
 #include "IMU_Processing.hpp"
+#include "frontend_export_witness.hpp"
+#include "frontend_measurement.hpp"
 #include "frontend_parameters_ros.hpp"
 #include "imu_initialization_validity.hpp"
 #include "reanchor_gate.hpp"
+#include "rp_consider.hpp"
 
 namespace
 {
@@ -1891,4 +1901,406 @@ TEST(ImuProcessValidity, AScanThatPropagatesNothingLeavesNoExportSubstep)
   ASSERT_TRUE(f.process.Process(next, f.filter, f.output));
   EXPECT_EQ(f.process.exportSubsteps().tStartNs, fast_lio::exportStampNs(late.lidar_end_time));
   EXPECT_FALSE(f.process.exportSubsteps().substeps.empty());
+}
+
+namespace
+{
+// The filter's error coordinates the cases below read: the rotation about the body's z, which is the heading of a
+// level platform, and the gyro bias about it.
+constexpr int kHeading = 5;
+constexpr int kHeadingGyroBias = 17;
+constexpr int kImuPerScan = 20;
+constexpr double kImuPeriodS = 0.005;
+
+// The heading's variance with no update at all, from a heading without error: the heading error and the gyro bias
+// about the vertical through each prediction step as the filter's discretisation carries them, the error losing dt
+// times the bias and dt times the gyro noise. While the platform is level and turns about the vertical alone no
+// other state enters, and no update leaves the filter less sure of the heading than this.
+struct OpenLoopHeading
+{
+  double gyroNoise = 0.0, biasNoise = 0.0;
+  double bias = 0.0, cross = 0.0, heading = 0.0;
+  void scan()
+  {
+    for (int i = 0; i < kImuPerScan; ++i) {
+      heading += kImuPeriodS * (kImuPeriodS * (bias + gyroNoise) - 2.0 * cross);
+      cross -= kImuPeriodS * bias;
+      bias += kImuPeriodS * kImuPeriodS * biasNoise;
+    }
+  }
+};
+
+// No update moves a state by more than its prior standard deviation times the innovation's size in units of the
+// innovation's own standard deviation (Cauchy-Schwarz on the gain). A row's variance is at least the lidar's stated
+// range and calibration variances, and its residual at the prior is at most the distance between its point there
+// and where the scan saw it. So this bounds the heading step of rows whose points lie within displacement.
+double headingStepBound(double headingVariance,
+                        int rows,
+                        double displacement,
+                        const lio_slam_core::PhysicalPointNoiseParams & noise)
+{
+  const double rowVariance = noise.sigma_r_m * noise.sigma_r_m + noise.sigma_trans_cal_m * noise.sigma_trans_cal_m;
+  return std::sqrt(headingVariance * rows / rowVariance) * displacement;
+}
+
+// The front end from its still window on, as the node runs it: the IMU initialisation and prediction, the lidar
+// model on a map seeded from the first scan after the window, and the export companion that holds the map's
+// keyframes for the update. The scene is a floor and two walls, seen whole by every scan.
+struct StartFixture
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  std::shared_ptr<rclcpp::Context> context = std::make_shared<rclcpp::Context>();
+  std::unique_ptr<rclcpp::Node> node;
+  fast_lio::FrontendParams params;
+  fast_lio::FrontendMeasurement measurement{params};
+  fast_lio::FrontendExportCompanionHost host;
+  MapBackend map;
+  ImuProcess process;
+  Filter filter;
+  Filter::UpdateDiagnostics lidar;
+  PointVector scene;
+  PointCloudXYZI body, world;
+  PointCloudXYZI::Ptr deskewed = std::make_shared<PointCloudXYZI>();
+  std::ofstream dump;
+  int count = 0, effective = 0, iterations = 0, dumpIteration = 0;
+  double residual = 0.0;
+  double scanBegin = 10.0;
+  std::uint64_t scanSeq = 0;
+  // The last update: the farthest any point lay at the prior from where the scan saw it, and the heading step.
+  double displacement = 0.0, headingStep = 0.0;
+
+  StartFixture(double gyroNoise, double gyroBiasNoise)
+  {
+    context->init(0, nullptr);
+    rclcpp::NodeOptions options;
+    options.context(context);
+    node = std::make_unique<rclcpp::Node>("laser_mapping", options);
+    initializeOnTenStillSamples(process);
+    process.set_acc_cov(V3D::Constant(0.1));
+    process.set_gyr_cov(V3D::Constant(gyroNoise));
+    process.set_gyr_bias_cov(V3D::Constant(gyroBiasNoise));
+    process.coverage_params = {2.0, 0.1};
+    std::array<double, 23> epsilon;
+    epsilon.fill(0.001);
+    filter.init_dyn_share_context(
+      get_f,
+      df_dx,
+      df_dw,
+      [](void * self, state_ikfom & state, esekfom::dyn_share_datastruct<double> & data) {
+        auto & f = *static_cast<StartFixture *>(self);
+        f.measurement.evaluate(state,
+                               data,
+                               {f.filter.get_P(), f.map, f.body, f.world, f.count, f.scanBegin, 0.0, false},
+                               {f.effective, f.iterations, f.residual, false, f.dumpIteration, f.dump, f.dump});
+      },
+      this,
+      4,
+      epsilon.data());
+    host.configure(0.5);
+    fast_lio::ExportProducerSetup setup;
+    setup.offlineStep = true;  // the companion carries out its feeds on this thread
+    host.startProducer(*node, setup);
+    process.export_theta_cols = host.producerThetaCols();
+    // A floor 0.5 m under the platform, a wall 2 m ahead and one 2 m to its left, on a 0.1 m grid.
+    const auto add = [this](float x, float y, float z) {
+      PointType point{};
+      point.x = x, point.y = y, point.z = z;
+      scene.push_back(point);
+    };
+    for (int i = -10; i <= 10; ++i) {
+      for (int j = -10; j <= 10; ++j)
+        add(0.1f * i, 0.1f * j, -0.5f);
+      for (int k = -5; k <= 5; ++k) {
+        add(2.0f, 0.1f * i, 0.1f * k);
+        add(0.1f * i, 2.0f, 0.1f * k);
+      }
+    }
+  }
+  ~StartFixture() { context->shutdown("test complete"); }
+  StartFixture(const StartFixture &) = delete;
+  StartFixture & operator=(const StartFixture &) = delete;
+
+  fast_lio::PublishedFilterState filterState(const state_ikfom & state) const
+  {
+    fast_lio::PublishedFilterState published;
+    published.covariance = &filter.get_P();
+    published.rotationOdom = Eigen::Quaterniond(state.rot.coeffs());
+    published.velocityOdom = state.vel;
+    published.angularVelocityBody = process.lastDeskewAngularVelocity();
+    published.lidarPositionImu = state.offset_T_L_I;
+    published.lidarRotationImu = Eigen::Quaterniond(state.offset_R_L_I.coeffs());
+    return published;
+  }
+
+  // One scan's IMU, the specific force and the angular rate given at each sample's time, through the prediction.
+  template<typename Imu>
+  void predict(const Imu & imuAt)
+  {
+    auto next = scan(scanBegin);
+    for (int i = 0; i < kImuPerScan; ++i) {
+      V3D force = V3D(0.0, 0.0, 9.81), rate = V3D::Zero();
+      imuAt(scanBegin + i * kImuPeriodS, force, rate);
+      addImu(next, scanBegin + i * kImuPeriodS, force, rate);
+    }
+    ASSERT_TRUE(process.Process(next, filter, deskewed));
+    scanBegin = next.lidar_end_time;
+    ++scanSeq;
+  }
+  void predictStill()
+  {
+    predict([](double, V3D &, V3D &) {});
+  }
+
+  // The still window initialises the filter.
+  void initialise()
+  {
+    auto still = scan(scanBegin);
+    for (int i = 0; i < kImuPerScan; ++i)
+      addImu(still, scanBegin + i * kImuPeriodS);
+    ASSERT_FALSE(process.Process(still, filter, deskewed));
+    scanBegin = still.lidar_end_time;
+  }
+
+  // The first scan after the window only predicts: the scene is written to the map as that scan's seed, at the
+  // pose the filter has there, and the companion starts from the filter's state.
+  void seed()
+  {
+    predictStill();
+    map.set_downsample_param(0.05f);
+    ASSERT_EQ(fast_lio::enableMapPointIdentity(map, true), fast_lio::MapIdentityStatus::kOk);
+    fast_lio::buildScanMap(map, scene, scanSeq);
+    const state_ikfom state = filter.get_x();
+    const fast_lio::PublishedFilterState seeded = filterState(state);
+    ASSERT_TRUE(host.onSeedCommitted(
+      scanSeq, *fast_lio::mapGeneration(map), scanBegin, state.pos, Eigen::Quaterniond(state.rot.coeffs()), &seeded));
+    filter.restartLinearSteps();
+  }
+
+  // From the filter's position to the keyframe the last update's rows named.
+  double leverArm() const
+  {
+    const std::uint16_t slot = measurement.poseEquations()->hit_slots.front();
+    return (filter.get_x().pos - host.manager().anchorRecord(slot)->positionOdom).norm();
+  }
+
+  // The scene as the lidar sees it from a level platform at that position and heading, through the iterated
+  // update. considerRollPitch leaves roll and pitch to the gyro, as the node does on a scan it does not trust
+  // the lidar's roll and pitch of.
+  void update(const V3D & position, double heading, bool considerRollPitch)
+  {
+    const state_ikfom prior = filter.get_x();
+    const M3D toBody = Eigen::AngleAxisd(-heading, V3D::UnitZ()).toRotationMatrix();
+    measurement.beginScan();
+    ASSERT_TRUE(measurement.prepareScan(scene.size(), count));
+    measurement.resizeNormals(count);
+    measurement.resizeNeighbours(count);
+    body.resize(count);
+    world.resize(count);
+    displacement = 0.0;
+    for (int i = 0; i < count; ++i) {
+      const V3D mapped = scene[i].getVector3fMap().cast<double>();
+      body[i].getVector3fMap() = (toBody * (mapped - position)).cast<float>();
+      const V3D seen = body[i].getVector3fMap().cast<double>();
+      displacement = std::max(displacement, (prior.rot * seen + prior.pos - mapped).norm());
+    }
+    if (considerRollPitch)
+      filter.setConsiderRotation(
+        3, fast_lio::yawOnlyProjector(prior.rot.toRotationMatrix().transpose() * V3D::UnitZ()).keep);
+    host.beginScanUpdate(measurement, process.exportSubsteps(), filter.linearStepsUntouched());
+    double solveTime = 0.0;
+    filter.update_iterated_dyn_share_modified(0.001, solveTime, &lidar);
+    host.endScanUpdate(measurement);
+    filter.clearConsiderRotation();
+    headingStep = yawOf(filter.get_x()) - yawOf(prior);
+    ASSERT_EQ(effective, count);
+    // The update read the seed's keyframe from the companion: without it no row would name one.
+    ASSERT_NE(measurement.poseEquations(), nullptr);
+    ASSERT_EQ(measurement.poseEquations()->hit_slots.size(), 1U);
+    ASSERT_FALSE(measurement.unanchoredRows());
+  }
+
+  // The scan is published as the node publishes it: the companion takes the filter's steps over the scan.
+  void publish(bool mapWrite)
+  {
+    const state_ikfom state = filter.get_x();
+    fast_lio::PublishedWitnessScan sample;
+    sample.scanSeq = scanSeq;
+    sample.anchor.scanTimeSec = scanBegin;
+    sample.anchor.positionOdom = state.pos;
+    sample.anchor.rotationOdom = Eigen::Quaterniond(state.rot.coeffs());
+    sample.anchor.parked = !mapWrite;
+    sample.anchor.currentMapGeneration = *fast_lio::mapGeneration(map);
+    sample.dtSec = kImuPerScan * kImuPeriodS;
+    sample.meanResidualM = residual;
+    sample.mapWrite = mapWrite;
+    Filter::cov postTransition, postNoise;
+    const auto record = filter.takeLinearSteps(postTransition, postNoise);
+    sample.filter = filterState(state);
+    sample.filter.imuSteps = &process.exportSubsteps();
+    sample.filter.steps.exact = record.exact;
+    if (record.lidar_closed)
+      sample.filter.steps.lidarUpdate = &filter.clusteredPoseUpdate();
+    if (record.stepped) {
+      sample.filter.steps.postTransition = &postTransition;
+      sample.filter.steps.postNoise = &postNoise;
+    }
+    host.afterPublished(measurement, sample, false);
+  }
+
+  double headingVariance() const { return filter.get_P()(kHeading, kHeading); }
+};
+
+// Symmetric and positive semidefinite, to the rounding of a matrix of its size and scale.
+void expectCovariance(const StartFixture::Filter::cov & P)
+{
+  const Eigen::SelfAdjointEigenSolver<StartFixture::Filter::cov> eigen(P, Eigen::EigenvaluesOnly);
+  ASSERT_EQ(eigen.info(), Eigen::Success);
+  const double rounding =
+    static_cast<double>(P.rows()) * std::numeric_limits<double>::epsilon() * eigen.eigenvalues().cwiseAbs().maxCoeff();
+  EXPECT_LE((P - P.transpose()).cwiseAbs().maxCoeff(), rounding);
+  EXPECT_GE(eigen.eigenvalues().minCoeff(), -rounding);
+}
+
+// A drive on level ground from rest: it speeds up straight ahead, turns left at the speed it reached, brakes
+// straight and stands. The specific force and the angular rate are the body's, as an IMU at its origin reads them.
+struct Drive
+{
+  static constexpr double kAccel = 2.0, kTurnRate = 0.5;                 // m/s^2, rad/s
+  static constexpr double kSpeedUpS = 0.3, kTurnS = 0.4, kBrakeS = 0.3;  // whole scans
+  static constexpr double kSpeed = kAccel * kSpeedUpS;
+  double begin = 0.0;
+
+  bool parkedAt(double stamp) const { return stamp - begin >= kSpeedUpS + kTurnS + kBrakeS; }
+  void imuAt(double stamp, V3D & force, V3D & rate) const
+  {
+    const double t = stamp - begin;
+    if (t < kSpeedUpS) {
+      force.x() = kAccel;
+    } else if (t < kSpeedUpS + kTurnS) {
+      force.y() = kSpeed * kTurnRate;
+      rate.z() = kTurnRate;
+    } else if (!parkedAt(stamp)) {
+      force.x() = -kAccel;
+    }
+  }
+  void poseAt(double stamp, V3D & position, double & heading) const
+  {
+    const double t = std::min(stamp - begin, kSpeedUpS + kTurnS + kBrakeS);
+    const double speedUp = std::min(t, kSpeedUpS);
+    const double turn = std::min(std::max(t - kSpeedUpS, 0.0), kTurnS);
+    const double brake = std::max(t - kSpeedUpS - kTurnS, 0.0);
+    heading = kTurnRate * turn;
+    const double braked = kSpeed * brake - 0.5 * kAccel * brake * brake;
+    position = V3D(0.5 * kAccel * speedUp * speedUp, 0.0, 0.0) +
+               kSpeed / kTurnRate * V3D(std::sin(heading), 1.0 - std::cos(heading), 0.0) +
+               braked * V3D(std::cos(heading), std::sin(heading), 0.0);
+  }
+};
+}  // namespace
+
+// The odometry frame is where the platform starts and how it is headed then: those coordinates carry no error,
+// and the first keyframe is written with none. With a variance given to them, a scan a few centimetres from that
+// keyframe read the lever arm times that variance as a correlation of its position with its heading, and a
+// sideways innovation of a centimetre turned the heading by tens of degrees.
+TEST(ImuProcessValidity, AStillStartKeepsTheHeadingWithinItsGyroDriftThroughTheFirstScans)
+{
+  constexpr double kGyroNoise = 1e-4, kGyroBiasNoise = 1e-6;
+  StartFixture f(kGyroNoise, kGyroBiasNoise);
+  const auto noise = f.params.lidar_noise;
+  f.initialise();
+  ASSERT_FALSE(HasFatalFailure());
+  // The frame's own coordinates: no variance, and no covariance with anything.
+  EXPECT_TRUE(f.filter.get_P().topRows<3>().isZero(0.0));
+  EXPECT_TRUE(f.filter.get_P().row(kHeading).isZero(0.0));
+  OpenLoopHeading open{kGyroNoise, kGyroBiasNoise, f.filter.get_P()(kHeadingGyroBias, kHeadingGyroBias)};
+  // The seed is written one scan of prediction later, and the first update comes one scan after that. Until
+  // then the heading has the gyro's drift alone, to the rounding of the IMU stamps each step lies between.
+  const double stampRounding = 4.0 * std::numeric_limits<double>::epsilon() * f.scanBegin / kImuPeriodS;
+  f.seed();
+  ASSERT_FALSE(HasFatalFailure());
+  open.scan();
+  EXPECT_NEAR(f.headingVariance(), open.heading, stampRounding * open.heading);
+  f.predictStill();
+  open.scan();
+  EXPECT_NEAR(f.headingVariance(), open.heading, stampRounding * open.heading);
+
+  // That scan sees the platform 15 mm ahead of the prediction, and leaves roll and pitch to the gyro.
+  constexpr double kSeenAheadM = 0.015;
+  double prior = f.headingVariance();
+  f.update(f.filter.get_x().pos + V3D(kSeenAheadM, 0.0, 0.0), 0.0, true);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_LE(std::abs(f.headingStep), headingStepBound(open.heading, f.count, f.displacement, noise));
+  EXPECT_GT(f.headingVariance(), 0.0);
+  EXPECT_LE(f.headingVariance(), prior);
+  // The keyframe was written one scan after the still window, and this scan ends two after it. All the error the
+  // filter's position has is what an error of its velocity has carried it since the window, so it reads the
+  // 15 mm from the keyframe as one scan's worth of a velocity error that has acted for two, and moves its
+  // position by up to twice the 15 mm. The keyframe is not revised: it is now more than a centimetre and at
+  // most 3 cm away.
+  EXPECT_GT(f.leverArm(), 0.010);
+  EXPECT_LE(f.leverArm(), 2.0 * kSeenAheadM);
+  f.publish(false);
+
+  // The next scan sees the platform 10 mm to the left of the prediction, across that lever arm.
+  f.predictStill();
+  open.scan();
+  prior = f.headingVariance();
+  EXPECT_LE(prior, open.heading);
+  f.update(f.filter.get_x().pos + V3D(0.0, 0.010, 0.0), 0.0, false);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_LE(std::abs(f.headingStep), headingStepBound(open.heading, f.count, f.displacement, noise));
+  // K R K^T <= P: the heading's gain row, in units of the rows' standard deviation, is within the prior's.
+  EXPECT_LE(f.lidar.gain_row_norm(kHeading), std::sqrt(open.heading));
+  EXPECT_GT(f.headingVariance(), 0.0);
+  EXPECT_LE(f.headingVariance(), prior);
+  expectCovariance(f.filter.get_P());
+}
+
+// The same bounds hold scan after scan while the platform drives away from the first keyframe, turns, brakes and
+// stands with its velocity held at zero: the covariance stays a covariance, and the heading is never less sure
+// than the gyro alone would leave it, nor moved by more than that allows.
+TEST(ImuProcessValidity, DrivingTurningAndStandingKeepTheCovarianceAndTheHeadingStepBounded)
+{
+  constexpr double kGyroNoise = 1e-4, kGyroBiasNoise = 1e-6;
+  constexpr double kHeldSpeedSigma = 0.01;  // m/s, of the zero velocity a standing scan is given
+  constexpr int kScans = 13;
+  StartFixture f(kGyroNoise, kGyroBiasNoise);
+  const auto noise = f.params.lidar_noise;
+  f.initialise();
+  ASSERT_FALSE(HasFatalFailure());
+  OpenLoopHeading open{kGyroNoise, kGyroBiasNoise, f.filter.get_P()(kHeadingGyroBias, kHeadingGyroBias)};
+  f.seed();
+  ASSERT_FALSE(HasFatalFailure());
+  open.scan();
+  const Drive drive{f.scanBegin};
+  for (int scan = 0; scan < kScans; ++scan) {
+    SCOPED_TRACE(scan);
+    const bool parked = drive.parkedAt(f.scanBegin);
+    f.predict([&drive](double stamp, V3D & force, V3D & rate) { drive.imuAt(stamp, force, rate); });
+    ASSERT_FALSE(HasFatalFailure());
+    open.scan();
+    expectCovariance(f.filter.get_P());
+    const double prior = f.headingVariance();
+    EXPECT_LE(prior, open.heading);
+    V3D position;
+    double heading = 0.0;
+    drive.poseAt(f.scanBegin, position, heading);
+    f.update(position, heading, parked);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_LE(std::abs(f.headingStep), headingStepBound(open.heading, f.count, f.displacement, noise));
+    EXPECT_LE(f.lidar.gain_row_norm(kHeading), std::sqrt(open.heading));
+    EXPECT_GT(f.headingVariance(), 0.0);
+    EXPECT_LE(f.headingVariance(), prior);
+    if (parked) {
+      Eigen::Matrix<double, Eigen::Dynamic, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
+      H.block<3, 3>(0, 12).setIdentity();
+      const Eigen::VectorXd held = -V3D(f.filter.get_x().vel);
+      f.filter.update_simple(H, held, Eigen::VectorXd::Constant(3, kHeldSpeedSigma * kHeldSpeedSigma));
+    }
+    expectCovariance(f.filter.get_P());
+    f.publish(!parked);
+  }
+  // The drive left the first keyframe behind: by the end its lever arm is the distance driven, less the chord
+  // the turn cut off, which is more than the straight stretches alone.
+  EXPECT_GT(f.leverArm(), Drive::kAccel * Drive::kSpeedUpS * Drive::kSpeedUpS);
 }

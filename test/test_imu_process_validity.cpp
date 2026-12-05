@@ -26,6 +26,19 @@
 
 namespace
 {
+// The one rclcpp::Context of this binary. rclcpp (Humble) leaves every context but the most recent in an
+// unreachable reference cycle once it has hosted a node and been shut down, so a context per case leaks all but
+// the last one. A process has one context anyway; its own destructor shuts it down at exit.
+std::shared_ptr<rclcpp::Context> sharedContext()
+{
+  static const std::shared_ptr<rclcpp::Context> context = [] {
+    auto value = std::make_shared<rclcpp::Context>();
+    value->init(0, nullptr);
+    return value;
+  }();
+  return context;
+}
+
 MeasureGroup scan(double begin)
 {
   MeasureGroup result;
@@ -188,8 +201,7 @@ TEST(ImuProcessValidity, T13SustainedStillInitializesAtFirstOneSecondFrameEnd)
 
 TEST(ImuProcessValidity, RawLivoxProfilesInitializeAtOneSecondWithoutDegradation)
 {
-  auto context = std::make_shared<rclcpp::Context>();
-  context->init(0, nullptr);
+  const auto context = sharedContext();
   for (const char * profile : {"avia.yaml", "horizon.yaml", "mid360.yaml", "mower.yaml", "mower_flat.yaml"}) {
     SCOPED_TRACE(profile);
     rclcpp::NodeOptions options;
@@ -211,7 +223,6 @@ TEST(ImuProcessValidity, RawLivoxProfilesInitializeAtOneSecondWithoutDegradation
     EXPECT_EQ(f.process.lastOutcome().reason, fast_lio::ImuProcessReason::kInitializationComplete);
     EXPECT_FALSE(f.process.initializationDegraded());
   }
-  context->shutdown("test complete");
 }
 
 TEST(ImuProcessValidity, T14MovingTimeoutCompletesWarnsAndDegradationSurvivesReset)
@@ -1949,7 +1960,7 @@ double headingStepBound(double headingVariance,
 struct StartFixture
 {
   using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
-  std::shared_ptr<rclcpp::Context> context = std::make_shared<rclcpp::Context>();
+  std::shared_ptr<rclcpp::Context> context = sharedContext();
   std::unique_ptr<rclcpp::Node> node;
   fast_lio::FrontendParams params;
   fast_lio::FrontendMeasurement measurement{params};
@@ -1971,7 +1982,6 @@ struct StartFixture
 
   StartFixture(double gyroNoise, double gyroBiasNoise)
   {
-    context->init(0, nullptr);
     rclcpp::NodeOptions options;
     options.context(context);
     node = std::make_unique<rclcpp::Node>("laser_mapping", options);
@@ -2016,7 +2026,6 @@ struct StartFixture
       }
     }
   }
-  ~StartFixture() { context->shutdown("test complete"); }
   StartFixture(const StartFixture &) = delete;
   StartFixture & operator=(const StartFixture &) = delete;
 

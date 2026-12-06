@@ -485,14 +485,16 @@ TEST(ImuProcessValidity, GapPriorHoldsTheVelocityRotatesWithTheGyroAndInflatesTh
   EXPECT_EQ(summary.gaps, 1);
   EXPECT_NEAR(summary.longest_s, 0.5, 1e-6);
   // P carries the gap: (a T)^2 = 0.25 horizontally, (0.2 T)^2 = 0.01 vertically, (0.5 a T^2)^2 on position and the
-  // yaw rate's (10 deg/s T)^2 = 0.0076, on top of IKFoM's T^2 Q = 0.025 and the 1e-4 start (without the prior:
-  // about 0.028 / 0.025 / 0.0003 / 0.025). The 0.1 s after the gap adds a few 0.01 to the horizontal velocity
-  // through this test's large gyro noise (0.025 rad^2 of attitude times g).
+  // yaw rate's (10 deg/s T)^2 = 0.0076, on top of the 1e-4 start and the gap's own process noise in closed form
+  // (imu_exact_discretization.hpp) at this test's densities of 0.1 for both sensors: q_a T = 0.05 on every velocity
+  // axis and, horizontally, g^2 q_g T^3 / 3 = 0.40 of the attitude's walk tilting gravity. The 0.1 s after the gap
+  // adds q_a 0.1 = 0.01 on every axis and, horizontally, g^2 (0.05 0.1^2 + q_g 0.1^3 / 3) = 0.05 through the
+  // attitude variance the gap left: about 0.76 horizontally and 0.07 vertically.
   const auto P = f.filter.get_P();
-  EXPECT_GT(P(12, 12), 0.25);
-  EXPECT_LT(P(12, 12), 0.35);
-  EXPECT_GT(P(14, 14), 0.03);
-  EXPECT_LT(P(14, 14), 0.04);
+  EXPECT_GT(P(12, 12), 0.70);
+  EXPECT_LT(P(12, 12), 0.80);
+  EXPECT_GT(P(14, 14), 0.065);
+  EXPECT_LT(P(14, 14), 0.075);
   EXPECT_GT(P(0, 0), 0.0156);
   EXPECT_GT(P(5, 5), 0.03);
   EXPECT_TRUE(P.allFinite());
@@ -1928,19 +1930,22 @@ constexpr int kImuPerScan = 20;
 constexpr double kImuPeriodS = 0.005;
 
 // The heading's variance with no update at all, from a heading without error: the heading error and the gyro bias
-// about the vertical through each prediction step as the filter's discretisation carries them, the error losing dt
-// times the bias and dt times the gyro noise. While the platform is level and turns about the vertical alone no
-// other state enters, and no update leaves the filter less sure of the heading than this.
+// about the vertical through each prediction step in the closed form the filter takes (imu_exact_discretization.hpp).
+// Over a step of length h the error loses h times the bias and gains the gyro's white noise, q_g h; the bias walks
+// q_b h, which within the step adds q_b h^3 / 3 to the error and -q_b h^2 / 2 to its covariance with the bias. While
+// the platform is level and turns about the vertical alone at a rate that holds, no other state enters, and no update
+// leaves the filter less sure of the heading than this.
 struct OpenLoopHeading
 {
-  double gyroNoise = 0.0, biasNoise = 0.0;
+  double gyroNoise = 0.0, biasNoise = 0.0;  // densities, rad^2/s and rad^2/s^3
   double bias = 0.0, cross = 0.0, heading = 0.0;
   void scan()
   {
+    constexpr double h = kImuPeriodS;
     for (int i = 0; i < kImuPerScan; ++i) {
-      heading += kImuPeriodS * (kImuPeriodS * (bias + gyroNoise) - 2.0 * cross);
-      cross -= kImuPeriodS * bias;
-      bias += kImuPeriodS * kImuPeriodS * biasNoise;
+      heading += h * (h * bias - 2.0 * cross + gyroNoise + h * h * biasNoise / 3.0);
+      cross -= h * (bias + 0.5 * h * biasNoise);
+      bias += h * biasNoise;
     }
   }
 };
@@ -2013,10 +2018,11 @@ struct StartFixture
       df_dw,
       [](void * self, state_ikfom & state, esekfom::dyn_share_datastruct<double> & data) {
         auto & f = *static_cast<StartFixture *>(self);
-        f.measurement.evaluate(state,
-                               data,
-                               {f.filter.get_P(), f.map, f.body, f.world, f.count, f.scanBegin, 0.0, false},
-                               {f.effective, f.iterations, f.residual, false, f.dumpIteration, f.dump, f.dump});
+        f.measurement.evaluate(
+          state,
+          data,
+          {f.filter.get_P(), f.map, f.body, f.world, f.count, f.scanBegin, 0.0, false, f.process.scanDeskew()},
+          {f.effective, f.iterations, f.residual, false, f.dumpIteration, f.dump, f.dump});
         if (data.valid && data.keyframes != nullptr)
           f.evaluations.push_back(
             {state.pos, state.rot.toRotationMatrix(), data.pose_equations->hit_slots, data.keyframes->gamma});

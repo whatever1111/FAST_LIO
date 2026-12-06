@@ -587,6 +587,23 @@ inline ScanCheckpoint * CausalCheckpointRing::findMutable(std::uint64_t exportEp
   return nullptr;
 }
 
+inline const ScanCheckpoint *
+CausalCheckpointRing::nearest(std::uint64_t exportEpoch, std::int64_t targetNs, std::int64_t toleranceNs) const noexcept
+{
+  const ScanCheckpoint * best = nullptr;
+  std::int64_t bestGapNs = toleranceNs;
+  for (std::size_t i = 0; i < ckptCount_; ++i) {
+    const ScanCheckpoint & ckpt = ckptAt(i);
+    const std::int64_t gapNs =
+      ckpt.endpoint.stamp.ns > targetNs ? ckpt.endpoint.stamp.ns - targetNs : targetNs - ckpt.endpoint.stamp.ns;
+    if (ckpt.exportEpoch == exportEpoch && gapNs <= bestGapNs) {
+      best = &ckpt;
+      bestGapNs = gapNs;
+    }
+  }
+  return best;
+}
+
 inline void CausalCheckpointRing::dropPinnedCross(const RetiredPinIdentity & retired) noexcept
 {
   for (std::size_t i = 0; i < ckptCount_; ++i) {
@@ -2323,6 +2340,80 @@ inline RelativeEvidenceV2 FixedMapSkfCompanion::queryRelativeToStamp(std::uint64
   EndpointSummary epA = slotA->endpoint;
   epA.pinHandleId = baseHandleId;
   return buildPairwiseEvidence(epA, recon->endpoint, blocks, false);
+}
+
+// Cov(x_L, e_A) of the checkpoint's pose error e_A = F_A x_L(t_A), from P_LL(t_A) F_A^T through every frame
+// since, as for a base pinned at the checkpoint: no step after t_A shares its noise with e_A. A replay of its
+// own, on the stack. False when a frame or an anchor a frame needs is missing.
+inline bool FixedMapSkfCompanion::replayCheckpointColumn(const ScanCheckpoint & ckpt, LiveBy6Matrix & column) const
+{
+  const PassiveReplayFrame * first = replayLog_.find(exportEpoch_, ckpt.scanSequence);
+  if (first == nullptr) {
+    return false;
+  }
+  PassiveColumnReplay replay;
+  replay.begin(storage_.totalSlotCapacity());
+  replay.seedAnchors(*first, ckpt.fBaseLive);
+  column.resize(storage_.liveDim(), kPoseTangentDim);
+  column.noalias() = ckpt.pLl * ckpt.fBaseLive.transpose();
+  const auto noSharedNoise = [](const PassivePredictOp &, LiveBy6Matrix &) {
+  };
+  for (std::uint64_t seq = ckpt.scanSequence; seq <= scanSequence_; ++seq) {
+    const PassiveReplayFrame * frame = replayLog_.find(exportEpoch_, seq);
+    if (frame == nullptr || !replay.applyFrame(*frame, column, noSharedNoise)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline PairwiseCheckpointDiagnostic FixedMapSkfCompanion::queryCheckpointToCurrentDiagnostic(double targetLagSec,
+                                                                                             double toleranceSec) const
+{
+  constexpr double kNsPerSec = 1e9;
+  PairwiseCheckpointDiagnostic out;
+  const ScanCheckpoint * ckpt =
+    ckptRing_.nearest(exportEpoch_,
+                      latestEndpoint_.stamp.ns - static_cast<std::int64_t>(std::llround(targetLagSec * kNsPerSec)),
+                      static_cast<std::int64_t>(std::llround(toleranceSec * kNsPerSec)));
+  if (!initialized_ || ckpt == nullptr || ckpt->scanSequence == scanSequence_ ||
+      liveStateStampNs_ != latestEndpoint_.stamp.ns) {
+    return out;
+  }
+  out.paired = true;
+  out.scanA = ckpt->scanSequence;
+  out.scanB = scanSequence_;
+  out.stampASec = static_cast<double>(ckpt->endpoint.stamp.ns) / kNsPerSec;
+  out.stampBSec = static_cast<double>(latestEndpoint_.stamp.ns) / kNsPerSec;
+  Availability avail = Availability::kNotAvailable;
+  UnavailableReason reason = UnavailableReason::kHistoryIncomplete;
+  computeAvailability(avail, reason);
+  LiveBy6Matrix column;
+  if (avail == Availability::kAvailable && !replayCheckpointColumn(*ckpt, column)) {
+    reason = UnavailableReason::kHistoryIncomplete;
+    avail = Availability::kNotAvailable;
+  }
+  if (avail != Availability::kAvailable) {
+    out.evidence = makeUnavailableEvidence(health_, reason);
+    return out;
+  }
+  PairwiseSlotBlocks & blocks = out.blocksOdom;
+  Row6xLiveMatrix fP(kPoseTangentDim, storage_.liveDim());
+  fP.noalias() = ckpt->fBaseLive * ckpt->pLl;
+  blocks.pAA.noalias() = fP * ckpt->fBaseLive.transpose();
+  blocks.pAA = (0.5 * (blocks.pAA + blocks.pAA.transpose())).eval();
+  blocks.pAB.noalias() = column.transpose() * latestFBaseLive_.transpose();
+  fP.noalias() = latestFBaseLive_ * storage_.pLl();
+  blocks.pBB.noalias() = fP * latestFBaseLive_.transpose();
+  blocks.pBB = (0.5 * (blocks.pBB + blocks.pBB.transpose())).eval();
+  blocks.jA = ckpt->lBaseTheta;
+  blocks.jB = latestLBaseTheta_;
+  if (storage_.thetaDim() > 0) {
+    blocks.jA.noalias() += ckpt->fBaseLive * ckpt->jL;
+    blocks.jB.noalias() += latestFBaseLive_ * storage_.jL();
+  }
+  out.evidence = buildPairwiseEvidence(ckpt->endpoint, latestEndpoint_, blocks, false);
+  return out;
 }
 
 inline EpochHealthSnapshot FixedMapSkfCompanion::queryEpochHealth() const

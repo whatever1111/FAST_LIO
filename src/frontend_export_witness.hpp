@@ -4,6 +4,7 @@
 #include <Eigen/Geometry>
 
 #include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/fe_export_theta_ledger.hpp>
 #include <memory>
 #include <string>
 #include <vector>
@@ -97,13 +98,20 @@ struct ExportProducerSetup
   std::string clockDomain;  // empty: the profile names none, and nothing is exported
   // Nothing runs beside the scan thread: a stepped replay, whose export must not depend on thread timing.
   bool offlineStep = false;
-  // The lidar extrinsic is held fixed at the profile's calibration ledger, whose digest this is (64 hex
-  // digits): the export names its sensitivity to that calibration. Empty without a ledger or while the
-  // extrinsic is estimated.
-  std::string fixedExtrinsicLedgerDigest;
+  // The lidar extrinsic and the head's time offset are held fixed at the profile's calibration ledger (present):
+  // the export names its sensitivity to that calibration, whose digest refTag is (64 hex digits). Not present
+  // without a ledger or while the extrinsic is estimated.
+  lio_slam_core::ThetaLedgerConfig fixedExtrinsicLedger;
   // The filter estimates the lidar extrinsic: its updates move states the companion does not hold.
   bool extrinsicEstimated = false;
+  // Where the companion writes every scan's relative to its checkpoint about a second before
+  // (pairwise_1s_cov.csv); empty: nowhere.
+  std::string pairwiseDiagnosticsFile;
 };
+
+/// The parameter layout with a fixed calibration: the lidar extrinsic's six columns, then the time offset's.
+inline constexpr int kTimeOffsetThetaCol = 6;
+inline constexpr int kLedgerThetaCols = kTimeOffsetThetaCol + 1;
 
 /// Whether the process runs as a stepped replay (FLIO_OFFLINE_STEP set and not "0").
 bool offlineStepRequested();
@@ -111,8 +119,8 @@ bool offlineStepRequested();
 /// The export companion's configuration for a setup. With the lidar extrinsic held fixed the front end hands
 /// the companion every step of the main filter's covariance, and the companion's is the filter's. While the
 /// extrinsic is estimated it hands over the prediction steps only, and every relative exported between two
-/// different states is marked as one whose covariance is not known. Throws std::invalid_argument for a digest
-/// that is not 64 hex digits.
+/// different states is marked as one whose covariance is not known. Throws std::invalid_argument for a ledger
+/// digest that is not 64 hex digits.
 fe::CompanionConfig exportCompanionConfig(const ExportProducerSetup & setup, const fe::B2CappedConfig & keyframes);
 
 class FrontendExportCompanionHost

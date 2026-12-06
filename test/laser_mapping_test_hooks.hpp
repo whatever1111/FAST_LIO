@@ -375,18 +375,18 @@ struct ImuInputSnapshot
   int scanCount;
 };
 ImuInputSnapshot inspectImuInput();
-/// The independent tilt reference as the last scan left it: whether it holds a vertical, and the body-frame
-/// direction of down at the end of that scan (unit). The scan thread owns it: read it between scans on the
+/// The gravity alignment's specific-force window (imu_specific_force_window.hpp) as the last scan left it: the IMU
+/// time it spans (s) and whether every scan of it rested. The scan thread owns it: read it between scans on the
 /// thread that runs them.
-struct TiltReferenceDown
+struct SpecificForceWindowSnapshot
 {
-  bool initialised;
-  double down[3];
+  double duration;
+  bool all_static;
 };
-TiltReferenceDown inspectTiltReferenceDown();
+SpecificForceWindowSnapshot inspectSpecificForceWindow();
 
-// A Kalman channel changed the filter on the scan that ends at the time given: "propagation", "lidar", "gravity",
-// "planar" or "wheel". Called only with diagnostics.kalman_channel_enable.
+// A Kalman channel changed the filter on the scan that ends at the time given: "propagation", "lidar", "zero_rate",
+// "gravity", "gravity_walk", "planar" or "wheel". Called only with diagnostics.kalman_channel_enable.
 extern std::function<void(const char *, double)> afterKalmanChannel;
 
 // The export companion beside the filter, once a published scan has been fed to it and carried out.

@@ -5,10 +5,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <fast_lio_interfaces/fe_export_v2/fe_export_theta_ledger.hpp>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
+#include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <ostream>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -31,6 +37,92 @@ inline constexpr std::size_t kCompanionQueueCapacity = 64;
 // are remembered as taken over.
 inline constexpr std::size_t kSingleInstanceRoles = 2;
 inline constexpr std::size_t kRememberedRoleSessions = 16;
+// The head whose scans stamp the endpoints: its time offset moves every endpoint along the platform's motion.
+inline constexpr std::uint8_t kPrimaryHeadIndex = 1;
+
+// pairwise_1s_cov.csv, one row per scan: the relative of the scan to its checkpoint about a second before.
+// paa, pbb, pab and caa, cbb, cab are the attitude blocks of the two poses' covariance, its stochastic part and
+// the calibration's, each pose's attitude error taken in its own body frame (right perturbation). srel and scal
+// are those of the relative, in the earlier pose's body frame as the export gives it. A symmetric block gives its
+// upper triangle, a cross block all nine entries row by row. status is OK or why no relative is available, then
+// every number is nan; source_state is what the export says of the stochastic part.
+inline constexpr const char * kPairwiseCsvHeader =
+  "scan_a,scan_b,stamp_a,stamp_b,status,source_state,epoch,map_gen,"
+  "paa_00,paa_01,paa_02,paa_11,paa_12,paa_22,pbb_00,pbb_01,pbb_02,pbb_11,pbb_12,pbb_22,"
+  "pab_00,pab_01,pab_02,pab_10,pab_11,pab_12,pab_20,pab_21,pab_22,"
+  "caa_00,caa_01,caa_02,caa_11,caa_12,caa_22,cbb_00,cbb_01,cbb_02,cbb_11,cbb_12,cbb_22,"
+  "cab_00,cab_01,cab_02,cab_10,cab_11,cab_12,cab_20,cab_21,cab_22,"
+  "srel_00,srel_01,srel_02,srel_11,srel_12,srel_22,scal_00,scal_01,scal_02,scal_11,scal_12,scal_22";
+inline constexpr int kPairwiseCsvNumbers = 54;  // the columns after map_gen
+
+inline const char * sourceRelationshipName(fe::SourceRelationship relationship) noexcept
+{
+  switch (relationship) {
+    case fe::SourceRelationship::kKnown:
+      return "kKnown";
+    case fe::SourceRelationship::kProvenIndependent:
+      return "kProvenIndependent";
+    case fe::SourceRelationship::kUnknown:
+      return "kUnknown";
+    case fe::SourceRelationship::kUnspecified:
+      break;
+  }
+  return "kUnspecified";
+}
+
+inline const char * unavailableReasonName(fe::UnavailableReason reason) noexcept
+{
+  switch (reason) {
+    case fe::UnavailableReason::kDeadlineExceeded:
+      return "kDeadlineExceeded";
+    case fe::UnavailableReason::kResourceOverflow:
+      return "kResourceOverflow";
+    case fe::UnavailableReason::kHistoryIncomplete:
+      return "kHistoryIncomplete";
+    case fe::UnavailableReason::kSelfCheckFailed:
+      return "kSelfCheckFailed";
+    case fe::UnavailableReason::kPriorMapSourceUnknown:
+      return "kPriorMapSourceUnknown";
+    case fe::UnavailableReason::kFrontendLost:
+      return "kFrontendLost";
+    case fe::UnavailableReason::kThetaColCapacityExceeded:
+      return "kThetaColCapacityExceeded";
+    case fe::UnavailableReason::kNone:
+      break;
+  }
+  return "kNone";
+}
+
+// The pairwise_1s_cov.csv numbers of one available relative: the attitude blocks of the poses turned from the
+// companion's odometry-frame tangent into each pose's body frame, R^T P R, and those of the relative as they are.
+inline void writePairwiseNumbers(std::ostream & out,
+                                 const fe::PairwiseCheckpointDiagnostic & pair,
+                                 const Eigen::MatrixXd & sigmaTheta)
+{
+  const auto upper = [&out](const Eigen::Matrix3d & m) {
+    out << ',' << m(0, 0) << ',' << m(0, 1) << ',' << m(0, 2) << ',' << m(1, 1) << ',' << m(1, 2) << ',' << m(2, 2);
+  };
+  const auto full = [&out](const Eigen::Matrix3d & m) {
+    for (int row = 0; row < 3; ++row) {
+      out << ',' << m(row, 0) << ',' << m(row, 1) << ',' << m(row, 2);
+    }
+  };
+  const fe::RelativeEvidenceV2 & ev = pair.evidence;
+  const fe::PairwiseSlotBlocks & odom = pair.blocksOdom;
+  const Eigen::Matrix3d ra = ev.endpointA.qOdomBase.normalized().toRotationMatrix();
+  const Eigen::Matrix3d rb = ev.endpointB.qOdomBase.normalized().toRotationMatrix();
+  upper(ra.transpose() * odom.pAA.bottomRightCorner<3, 3>() * ra);
+  upper(rb.transpose() * odom.pBB.bottomRightCorner<3, 3>() * rb);
+  full(ra.transpose() * odom.pAB.bottomRightCorner<3, 3>() * rb);
+  const Eigen::MatrixXd la = ra.transpose() * odom.jA.bottomRows<3>();
+  const Eigen::MatrixXd lb = rb.transpose() * odom.jB.bottomRows<3>();
+  upper(la * sigmaTheta * la.transpose());
+  upper(lb * sigmaTheta * lb.transpose());
+  full(la * sigmaTheta * lb.transpose());
+  upper(ev.sigmaStoch.bottomRightCorner<3, 3>());
+  const Eigen::MatrixXd lrel = ev.jTheta.bottomRows<3>();
+  upper(lrel * sigmaTheta * lrel.transpose());
+}
 
 enum class CompanionFeedKind : std::uint8_t
 {
@@ -226,6 +318,20 @@ public:
     onStatus_ = std::move(onStatus);
     lBase_ = fe::JacobianThetaMatrix::Zero(fe::kPoseTangentDim, config.thetaCols);
     pool_.reserve(kCompanionQueueCapacity + 1);
+  }
+
+  /// After configure(), before the first feed: from then on every scan the companion follows is related to its
+  /// checkpoint about a second before (FixedMapSkfCompanion::queryCheckpointToCurrentDiagnostic()) in one row of
+  /// the file at `path`, written by whoever carries out the feeds; the calibration's part is weighed by the
+  /// ledger. False when the file cannot be opened; std::invalid_argument for a ledger ThetaLedgerProvider
+  /// refuses.
+  bool writePairwiseDiagnostics(const std::string & path, const lio_slam_core::ThetaLedgerConfig & ledger)
+  {
+    pairwiseLedger_ = lio_slam_core::ThetaLedgerProvider(ledger);
+    pairwiseCsv_.open(path, std::ios::out | std::ios::trunc);
+    pairwiseCsv_.precision(std::numeric_limits<double>::max_digits10);
+    pairwiseCsv_ << kPairwiseCsvHeader << '\n';
+    return pairwiseCsv_.good();
   }
 
   int liveDim() const noexcept
@@ -532,7 +638,7 @@ private:
   void applyScan(CompanionFeed & feed)
   {
     const bool follows = companion_.isInitialized() && !restartPending_ && !feed.forceRestart && followFilter(feed) &&
-                         companion_.onScanCommitted(feed.endpoint, feed.fBase, lBase_);
+                         companion_.onScanCommitted(feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint));
     if (!follows && !restartFrom(feed)) {
       return;
     }
@@ -545,6 +651,49 @@ private:
     } else {
       companion_.onNonWriteScan(feed.write.scanTimeSec, feed.dtSec, feed.write.positionOdom, feed.write.parked);
     }
+    if (pairwiseCsv_.is_open()) {
+      writePairwiseRow();
+    }
+  }
+
+  // The endpoint's own sensitivity to the parameters: the primary head's time offset moves it along the
+  // platform's motion; the others reach it only through the filter's state.
+  const fe::JacobianThetaMatrix & endpointSensitivity(const fe::EndpointSummary & endpoint)
+  {
+    for (const fe::ThetaColumnGroup & group : config_.thetaLayout) {
+      if (group.kind == fe::ThetaGroupKind::kHeadTimeOffset && group.headIndex == kPrimaryHeadIndex) {
+        lBase_.col(group.colOffset) = endpoint.timeJacobianOdom;
+      }
+    }
+    return lBase_;
+  }
+
+  // The row of the scan just followed, when a checkpoint about a second before it is in the ring. Without a
+  // prior for a group the relative is sensitive to, the calibration's blocks are nan.
+  void writePairwiseRow()
+  {
+    const fe::PairwiseCheckpointDiagnostic pair = companion_.queryCheckpointToCurrentDiagnostic();
+    if (!pair.paired) {
+      return;
+    }
+    const fe::RelativeEvidenceV2 & ev = pair.evidence;
+    const bool available = ev.availability == fe::Availability::kAvailable;
+    pairwiseCsv_ << pair.scanA << ',' << pair.scanB << ',' << pair.stampASec << ',' << pair.stampBSec << ','
+                 << (available ? "OK" : unavailableReasonName(ev.unavailableReason)) << ','
+                 << sourceRelationshipName(ev.stochasticRelationship) << ',' << ev.exportEpoch << ','
+                 << ev.mapGeneration;
+    if (available) {
+      const std::optional<Eigen::MatrixXd> prior = pairwiseLedger_.priorFor(ev);
+      writePairwiseNumbers(pairwiseCsv_,
+                           pair,
+                           prior.value_or(Eigen::MatrixXd::Constant(
+                             ev.thetaCols, ev.thetaCols, std::numeric_limits<double>::quiet_NaN())));
+    } else {
+      for (int column = 0; column < kPairwiseCsvNumbers; ++column) {
+        pairwiseCsv_ << ",nan";
+      }
+    }
+    pairwiseCsv_ << '\n';
   }
 
   // What the front end published with the scan, also for a scan the companion has just restarted from:
@@ -576,7 +725,8 @@ private:
     restartPending_ = false;
     const fe::LiveThetaMatrix noSensitivity = fe::LiveThetaMatrix::Zero(liveDim(), config_.thetaCols);
     if (!companion_.isInitialized()) {
-      return companion_.initialize(config_, feed.livePLl, noSensitivity, feed.endpoint, feed.fBase, lBase_);
+      return companion_.initialize(
+        config_, feed.livePLl, noSensitivity, feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint));
     }
     fe::EpochTransition change;
     change.kind = fe::EpochTransitionKind::kResetMapAndFilter;
@@ -585,6 +735,7 @@ private:
     change.resetJL = noSensitivity;
     change.resetEndpoint = feed.endpoint;
     change.resetFBaseLive = feed.fBase;
+    change.resetLBaseTheta = endpointSensitivity(feed.endpoint);
     change.unwitnessedHistory = feed.kind == CompanionFeedKind::kScan;
     return companion_.onEpochTransition(change);
   }
@@ -680,12 +831,14 @@ private:
   std::vector<std::unique_ptr<CompanionFeed>> pool_;
   CompanionStatus status_;
 
-  // Read-only after configure().
+  // Read-only after configure() and writePairwiseDiagnostics().
   fe::CompanionConfig config_;
   StatusSink onStatus_;
-  fe::JacobianThetaMatrix lBase_;  // no direct sensitivity of the endpoint to the parameters
+  lio_slam_core::ThetaLedgerProvider pairwiseLedger_;
 
   // Touched only by whoever carries out jobs.
+  fe::JacobianThetaMatrix lBase_;  // the endpoint's own sensitivity to the parameters (endpointSensitivity())
+  std::ofstream pairwiseCsv_;      // open while the pairwise diagnostics are written
   fe::FixedMapSkfCompanion companion_;
   bool restartPending_ = false;
   bool restartIncrementsCoordinateEpoch_ = false;

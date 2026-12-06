@@ -58,10 +58,10 @@
             scan_rate: 10
 
         mapping:
-            acc_cov: 0.01
-            gyr_cov: 0.005
-            b_acc_cov: 0.0001
-            b_gyr_cov: 0.0001
+            acc_cov: 5.0e-5
+            gyr_cov: 2.5e-5
+            b_acc_cov: 5.0e-7
+            b_gyr_cov: 5.0e-7
             det_range:     60.0
             extrinsic_est_en:  false       # LOCKED: 9.36m lever-arm is real (FP_POI/IMU ~9m from baselink, verified); online estimation of a large lever is ill-conditioned — it drifts yaw +22° (non-converging) and makes results worse
             # LiDAR-in-IMU extrinsic. The cloud is in the `baselink` frame, so

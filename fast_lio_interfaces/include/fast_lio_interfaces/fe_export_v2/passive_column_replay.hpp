@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fast_lio_interfaces/fe_export_v2/skf_packed_upper_storage.hpp>
+#include <utility>
 #include <vector>
 
 // The fixed-map SKF companion never updates a slot: every operation on the live state acts linearly on
@@ -181,13 +182,18 @@ public:
   /// The frame of the latest checkpoint; null before the first one.
   PassiveReplayFrame * current() noexcept { return current_; }
 
-  PassiveReplayFrame * find(std::uint64_t exportEpoch, std::uint64_t scanSequence) noexcept
+  const PassiveReplayFrame * find(std::uint64_t exportEpoch, std::uint64_t scanSequence) const noexcept
   {
     if (frames_.empty()) {
       return nullptr;
     }
-    PassiveReplayFrame & frame = frames_[static_cast<std::size_t>(scanSequence % frames_.size())];
+    const PassiveReplayFrame & frame = frames_[static_cast<std::size_t>(scanSequence % frames_.size())];
     return frame.valid && frame.exportEpoch == exportEpoch && frame.scanSequence == scanSequence ? &frame : nullptr;
+  }
+
+  PassiveReplayFrame * find(std::uint64_t exportEpoch, std::uint64_t scanSequence) noexcept
+  {
+    return const_cast<PassiveReplayFrame *>(std::as_const(*this).find(exportEpoch, scanSequence));
   }
 
   std::size_t heapBytes() const noexcept

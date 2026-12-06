@@ -31,9 +31,9 @@ struct ClusterLidarRow
   std::uint16_t slot = kNoAnchorSlot;
 };
 
-// One workspace per concurrent frame. The returned reference lives until the next solve.
-// Stable counting scatter groups rows once per call. A thread reduces every cluster that
-// starts in its share of the grouped rows, so the per-thread sums need no cluster merge.
+// One workspace per concurrent frame. The returned reference lives until the next solve, which overwrites
+// whatever the caller did to it in place. Stable counting scatter groups rows once per call. A thread reduces every
+// cluster that starts in its share of the grouped rows, so the per-thread sums need no cluster merge.
 template<int Dim>
 class ClusterWoodburySolver
 {
@@ -110,7 +110,7 @@ public:
     }
   }
 
-  const Equations & solve(const std::vector<Row> & rows, const std::vector<ClusterPlaneUncertainty> & planes)
+  Equations & solve(const std::vector<Row> & rows, const std::vector<ClusterPlaneUncertainty> & planes)
   {
     prepare(rows, planes.size());
     const int requested = rows.size() >= 256 ? std::min(availableThreads(), static_cast<int>(threads_.size())) : 1;

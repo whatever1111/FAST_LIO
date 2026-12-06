@@ -28,12 +28,14 @@
 #include "gravity_align_kinematics.hpp"
 #include "imu_consumption_policy.hpp"
 #include "imu_coverage_policy.hpp"
+#include "imu_exact_discretization.hpp"
 #include "imu_gap_prior.hpp"
 #include "imu_initialization_validity.hpp"
 #include "imu_process_outcome.hpp"
+#include "imu_specific_force_window.hpp"
 #include "imu_static_init_gate.hpp"
-#include "imu_tilt_reference.hpp"
 #include "population_moments.hpp"
+#include "scan_coherent_pose_noise.hpp"
 #include "scan_history_policy.hpp"
 #include "scan_time_policy.hpp"
 #include "time_admission_accounting.hpp"
@@ -75,7 +77,6 @@ public:
   void set_acc_cov(const V3D & scaler);
   void set_gyr_bias_cov(const V3D & b_g);
   void set_acc_bias_cov(const V3D & b_a);
-  Eigen::Matrix<double, 12, 12> Q;
   bool Process(const MeasureGroup & meas,
                esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                PointCloudXYZI::Ptr pcl_un_,
@@ -142,6 +143,9 @@ public:
   double init_still_timeout_s = 20.0;  // initialise degraded after this
   fast_lio::ImuStaticInitParams init_static_params;
   bool initializationDegraded() const { return initialization_degraded_; }
+  // While initialising, cov_acc and cov_gyr are the window's sample variances; from its end on they are the
+  // continuous densities the prediction integrates (imu_exact_discretization.hpp): cov_acc_scale and cov_gyr_scale,
+  // m^2/s^3 and rad^2/s, beside the bias walks cov_bias_acc and cov_bias_gyr, m^2/s^5 and rad^2/s^3.
   V3D cov_acc;
   V3D cov_gyr;
   V3D cov_acc_scale;
@@ -150,65 +154,86 @@ public:
   V3D cov_bias_acc;
   double first_lidar_time;
 
-  // Magnitude of gravity in the raw IMU-message accel units (||mean_acc|| frozen
-  // after init). Used by the gravity-alignment leveling prior in laserMapping to
-  // gate "linear acceleration ≈ 0" (|‖a_raw‖ − g_raw| small) in a scale-agnostic
-  // way, regardless of whether the IMU reports in m/s² or g.
+  // Magnitude of gravity in the raw IMU-message accel units (||mean_acc|| frozen after init). The filter's input
+  // is the raw reading scaled by G_m_s2 / gravity_norm(), whatever unit the IMU reports in.
   double gravity_norm() const { return mean_acc.norm(); }
-  void configureTiltReference(const fast_lio::ImuTiltReferenceParams & params) { tilt_reference_params_ = params; }
-  const fast_lio::ImuTiltReference & tiltReference() const { return tilt_reference_; }
-  bool tiltReferenceActive() const { return tilt_reference_.active(); }
-  void invalidateTiltReference(const MeasureGroup * meas = nullptr)
+  /// The gyro's single-sample variance, (rad/s)^2: the initialisation window's measured scatter, or before one
+  /// was measured the white-noise density over the nominal sample period.
+  V3D gyroSampleVariance() const
   {
-    tilt_reference_.invalidate();
-    if (meas && !meas->imu.empty() && tilt_reference_.active())
-      tilt_reference_.seedBoundarySample(meas->lidar_end_time, toTiltSample(*meas->imu.back()));
+    return gyro_sample_variance_measured_ ? gyro_sample_variance_ : V3D(cov_gyr_scale / kNominalImuPeriodS);
   }
-  void propagateTiltReference(const MeasureGroup & meas)
-  {
-    if (!tilt_reference_.active())
-      return;
-    std::vector<fast_lio::ImuTiltSample> samples;
-    samples.reserve(meas.imu.size());
-    for (const auto & imu : meas.imu)
-      samples.push_back(toTiltSample(*imu));
-    fast_lio::ImuTiltSample after_sample;
-    const fast_lio::ImuTiltSample * after_ptr = nullptr;
-    double after_stamp = 0.0;
-    if (hasValidFrameTailImu(after_stamp)) {
-      after_sample = toTiltSample(*imu_after_end_);
-      after_sample.t = after_stamp;
-      after_ptr = &after_sample;
-    }
-    tilt_reference_.propagateScan(meas.lidar_end_time, samples, after_ptr);
-  }
-  void closeTiltWindow(const fast_lio::ImuTiltLegEdge & edge, bool scan_static, double t)
-  {
-    tilt_reference_.closeWindow(edge, scan_static, t);
-  }
+  /// The specific force since the gravity alignment's window started (imu_specific_force_window.hpp): every
+  /// prediction step adds to it, an IMU gap restarts it, the end of initialisation starts it, and the scan thread
+  /// closes it.
+  fast_lio::ImuSpecificForceWindow & specificForceWindow() { return specific_force_window_; }
+  const fast_lio::ImuSpecificForceWindow & specificForceWindow() const { return specific_force_window_; }
+  /// What the last Process() propagated, for the scan's shared pose error (scan_coherent_pose_noise.hpp).
+  const fast_lio::ScanDeskewSummary & scanDeskew() const { return scan_deskew_; }
 #ifdef FASTLIO_TEST_HOOKS
   const M3D & lidarRotationForTest() const { return Lidar_R_wrt_IMU; }
   const V3D & lidarTranslationForTest() const { return Lidar_T_wrt_IMU; }
 #endif
 
 private:
-  static fast_lio::ImuTiltSample toTiltSample(const sensor_msgs::msg::Imu & imu)
+  // The IMU period the configurations are written for, s: it turns a density into a single sample's variance.
+  static constexpr double kNominalImuPeriodS = 0.005;
+  // The gyro bias variance of a start in motion, (rad/s)^2, unless the window's own scatter is larger.
+  static constexpr double kDegradedGyroBiasVariance = 0.0001;
+  /// P_bg0: the error of the window's gyro mean as the bias at the window's end. The rate noise averages over
+  /// the window, the bias walks across it (a third of its walk over the span is left at the end), and the
+  /// samples scatter about their mean.
+  V3D initialGyroBiasVariance(std::size_t samples) const
   {
-    const auto & g = imu.angular_velocity;
-    const auto & a = imu.linear_acceleration;
-    return {get_time_sec(imu.header.stamp), V3D(g.x, g.y, g.z), V3D(a.x, a.y, a.z)};
+    const auto count = static_cast<double>(samples);
+    const double span = std::max(init_last_imu_stamp_ - init_first_imu_stamp_, count * kNominalImuPeriodS);
+    return cov_gyr_scale / span + span / 3.0 * cov_bias_gyr + cov_gyr / count;
   }
-  void initialiseTiltReference(const MeasureGroup & meas, bool timed_out)
+  // The initialisation window is done: from here on the noise is the configured densities, and the specific-force
+  // window starts at rest. A start in motion knows the gyro bias no better than kDegradedGyroBiasVariance or its
+  // window's scatter, and the velocity the window would start with not at all.
+  void finishInitialization(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state, bool degraded)
   {
-    if (!(tilt_reference_params_.window_s > 0.0) || meas.imu.empty())
+    if (degraded) {
+      auto P = kf_state.get_P();
+      P.block<3, 3>(15, 15).diagonal() = cov_gyr.cwiseMax(kDegradedGyroBiasVariance);
+      kf_state.change_P(P);
+    }
+    gyro_sample_variance_ = cov_gyr;
+    gyro_sample_variance_measured_ = true;
+    imu_need_init_ = false;
+    cov_acc = cov_acc_scale;
+    cov_gyr = cov_gyr_scale;
+    specific_force_window_.restart(degraded ? fast_lio::SpecificForceEdge{} : fast_lio::restingEdge());
+  }
+  // The raw samples' change per second across the pair the next steps integrate, for their quadrature remainder
+  // (imu_exact_discretization.hpp); over no span (a held or bridged input) the input does not change.
+  void noteSamplePair(const sensor_msgs::msg::Imu & head, const sensor_msgs::msg::Imu & tail, double span)
+  {
+    step_rate_slope_.setZero();
+    step_force_slope_.setZero();
+    if (!(span > 0.0))
       return;
-    tilt_reference_params_.gravity_raw = gravity_norm();
-    const double init_time = std::max(meas.lidar_end_time, get_time_sec(meas.imu.back()->header.stamp));
-    tilt_reference_.initialise(mean_acc, mean_gyr, !timed_out, tilt_reference_params_, init_time);
-    tilt_reference_.seedBoundarySample(init_time, toTiltSample(*meas.imu.back()));
+    const auto & w0 = head.angular_velocity;
+    const auto & w1 = tail.angular_velocity;
+    const auto & a0 = head.linear_acceleration;
+    const auto & a1 = tail.linear_acceleration;
+    step_rate_slope_ = V3D(w1.x - w0.x, w1.y - w0.y, w1.z - w0.z) / span;
+    step_force_slope_ = V3D(a1.x - a0.x, a1.y - a0.y, a1.z - a0.z) * (fast_lio::G_m_s2 / mean_acc.norm() / span);
   }
-  fast_lio::ImuTiltReferenceParams tilt_reference_params_;
-  fast_lio::ImuTiltReference tilt_reference_;
+  void holdSampleInput()
+  {
+    step_rate_slope_.setZero();
+    step_force_slope_.setZero();
+  }
+  fast_lio::ImuSpecificForceWindow specific_force_window_;
+  fast_lio::ScanDeskewSummary scan_deskew_;
+  V3D step_rate_slope_ = V3D::Zero();   // rad/s^2
+  V3D step_force_slope_ = V3D::Zero();  // m/s^3
+  V3D gyro_sample_variance_ = V3D::Zero();
+  bool gyro_sample_variance_measured_ = false;
+  double init_first_imu_stamp_ = 0.0;
+  double init_last_imu_stamp_ = 0.0;
   fast_lio::ScanHistoryAction
   prepareHistoryCloud(const MeasureGroup & meas, PointCloudXYZI::Ptr & history_cloud, fast_lio::ProcessAudit * audit);
   bool hasValidFrameTailImu(double & stamp) const
@@ -251,11 +276,14 @@ private:
   void beginScanReport()
   {
     gap_summary = fast_lio::ImuGapSummary{};
+    scan_deskew_ = fast_lio::ScanDeskewSummary{};
+    specific_force_window_.openScan();
     export_substeps_.substeps.clear();
     export_substeps_.tStartNs = export_cursor_ns_ = fast_lio::exportStampNs(last_lidar_end_time_);
   }
-  // One prediction step of the filter, from `begin` to `end`. Every propagation of a scan goes through here, so
-  // the records for the export companion cover the scan.
+  // One prediction step of the filter, from `begin` to `end`, in closed form (imu_exact_discretization.hpp). Every
+  // propagation of a scan goes through here, so the filter, the export companion's records, the specific-force
+  // window and the scan's deskew summary all take the one step.
   void predictStep(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                    double begin,
                    double end,
@@ -263,17 +291,29 @@ private:
                    const input_ikfom & in)
   {
     integration_ledger_.observe(begin, end);
-    kf_state.predict(dt, Q, in);
+    const state_ikfom & before = kf_state.get_x();
+    fast_lio::ImuStepInput step_in;
+    step_in.h = dt;
+    step_in.rotation = before.rot.toRotationMatrix();
+    step_in.rate = V3D(in.gyro) - before.bg;
+    step_in.specific_force = V3D(in.acc) - before.ba;
+    S2 gravity = before.grav;
+    const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+    gravity.S2_Mx(step_in.gravity_tangent, no_step);
+    step_in.rate_change = step_rate_slope_ * dt;
+    step_in.force_change = step_force_slope_ * dt;
+    const fast_lio::ExactImuStep23 step =
+      fast_lio::computeExactImuDiscretization(step_in, {cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc});
+    specific_force_window_.accumulateSubstep(step_in.rate, V3D(in.gyro), V3D(in.acc), dt);
+    scan_deskew_.addStep(step.qd.block<3, 3>(3, 3), step_in.rate, dt);
+    kf_state.predict_exact_step(dt, in, step.phi, step.qd);
     const state_ikfom & state = kf_state.get_x();
-    const Eigen::Matrix<double, fast_lio::kExportFilterDim, 12> gain = dt * kf_state.predict_noise_gain();
-    const Eigen::Matrix<double, fast_lio::kExportFilterDim, fast_lio::kExportFilterDim> step_noise =
-      gain * Q * gain.transpose();
     const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};
     fast_lio::stageExportSubstep(export_substeps_,
                                  export_cursor_ns_,
                                  fast_lio::exportStampNs(end),
                                  kf_state.predict_transition(),
-                                 step_noise,
+                                 kf_state.predict_step_noise(),
                                  step_end,
                                  export_theta_cols);
   }
@@ -314,11 +354,11 @@ private:
 ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true), start_timestamp_(-1)
 {
   init_iter_num = 0;
-  Q = process_noise_cov();
-  cov_acc = V3D(0.1, 0.1, 0.1);
-  cov_gyr = V3D(0.1, 0.1, 0.1);
-  cov_bias_gyr = V3D(0.0001, 0.0001, 0.0001);
-  cov_bias_acc = V3D(0.0001, 0.0001, 0.0001);
+  // Densities until the node configures them: 0.1 (m/s^2)^2, (rad/s)^2 and 1e-4 for the biases per 5 ms sample.
+  cov_acc = cov_acc_scale = V3D(5.0e-4, 5.0e-4, 5.0e-4);
+  cov_gyr = cov_gyr_scale = V3D(5.0e-4, 5.0e-4, 5.0e-4);
+  cov_bias_gyr = V3D(5.0e-7, 5.0e-7, 5.0e-7);
+  cov_bias_acc = V3D(5.0e-7, 5.0e-7, 5.0e-7);
   mean_acc = V3D(0, 0, -1.0);
   mean_gyr = V3D(0, 0, 0);
   angvel_last = Zero3d;
@@ -337,7 +377,6 @@ void ImuProcess::Reset()
   mean_gyr = V3D(0, 0, 0);
   angvel_last = Zero3d;
   imu_need_init_ = true;
-  tilt_reference_ = {};
   start_timestamp_ = -1;
   initialization_attempt_start_ = 0.0;
   has_initialization_attempt_start_ = false;
@@ -412,7 +451,9 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
     N = 0;
     b_first_frame_ = false;
     first_lidar_time = meas.lidar_beg_time;
+    init_first_imu_stamp_ = get_time_sec(meas.imu.front()->header.stamp);
   }
+  init_last_imu_stamp_ = get_time_sec(meas.imu.back()->header.stamp);
 
   for (const auto & imu : meas.imu) {
     const auto & imu_acc = imu->linear_acceleration;
@@ -449,7 +490,7 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
   init_P.setIdentity();
   init_P(6, 6) = init_P(7, 7) = init_P(8, 8) = 0.00001;
   init_P(9, 9) = init_P(10, 10) = init_P(11, 11) = 0.00001;
-  init_P(15, 15) = init_P(16, 16) = init_P(17, 17) = 0.0001;
+  init_P.block<3, 3>(15, 15).diagonal() = initialGyroBiasVariance(N);
   init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = 0.001;
   // Until a scan seeds the local map the frame is the one this state lays down: its vertical is the gravity
   // itself, which so carries no uncertainty of its own, and what the accelerometer mean left in the levelling
@@ -506,6 +547,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
   fast_lio::countImuFrameTail(&frame_tail_counts_, frame_tail);
   double dt = frame_tail.dt;
   state_ikfom imu_state;
+  holdSampleInput();
   if (frame_tail.bracketed) {
     // The scan end lies inside the interval from the last sample to the next one: integrate the tail with that pair
     // exactly as the loop above integrates a pair. The next scan integrates the rest of the interval from its head
@@ -518,10 +560,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
       0.5 * (head->linear_acceleration.y + after_end->linear_acceleration.y),
       0.5 * (head->linear_acceleration.z + after_end->linear_acceleration.z);
     acc_avr = acc_avr * fast_lio::G_m_s2 / mean_acc.norm();
-    Q.block<3, 3>(0, 0).diagonal() = cov_gyr;
-    Q.block<3, 3>(3, 3).diagonal() = cov_acc;
-    Q.block<3, 3>(6, 6).diagonal() = cov_bias_gyr;
-    Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
+    noteSamplePair(*head, *after_end, frame_tail.gap ? 0.0 : frame_tail.interval);
     if (frame_tail.gap) {
       in = gap_input(angvel_avr);
       predictStep(kf_state, frame_tail.begin, pcl_end_time, dt, in);
@@ -645,6 +684,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     if (fast_lio::applyImuGapInflation(P, inflation))
       kf_state.change_P(P);
     fast_lio::recordImuGap(&gap_summary, inflation, gap_interval);
+    specific_force_window_.restart(fast_lio::SpecificForceEdge{});  // no window spans a gap
     gap_run = 0.0;
     gap_interval = 0.0;
   };
@@ -661,10 +701,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
         const auto & w0 = v_imu[i - 1]->angular_velocity;
         const auto & w1 = v_imu[i]->angular_velocity;
         const V3D gyro_avr(0.5 * (w0.x + w1.x), 0.5 * (w0.y + w1.y), 0.5 * (w0.z + w1.z));
-        Q.block<3, 3>(0, 0).diagonal() = cov_gyr;
-        Q.block<3, 3>(3, 3).diagonal() = cov_acc;
-        Q.block<3, 3>(6, 6).diagonal() = cov_bias_gyr;
-        Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
+        holdSampleInput();
         in = gap_input(gyro_avr);
         double dt_start = pcl_beg_time - prop_time;
         predictStep(kf_state, prop_time, pcl_beg_time, dt_start, in);
@@ -712,10 +749,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     }
 
     const bool gap = fast_lio::isImuGap(tail_stamp - head_stamp, gap_params);
-    Q.block<3, 3>(0, 0).diagonal() = cov_gyr;
-    Q.block<3, 3>(3, 3).diagonal() = cov_acc;
-    Q.block<3, 3>(6, 6).diagonal() = cov_bias_gyr;
-    Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
+    noteSamplePair(*head, *tail, gap ? 0.0 : tail_stamp - head_stamp);
     if (gap) {
       // Gyro average as upstream; the bracketing accelerometer mean is NOT integrated over the gap.
       in = gap_input(angvel_avr);
@@ -1002,12 +1036,7 @@ bool ImuProcess::Process(const MeasureGroup & meas,
         std::cerr << "[IMU-INIT] WARN still-gate timeout after " << init_still_timeout_s
                   << " s — initializing from a MOVING mean (gravity may be tilted; scatter " << still_ratio << ")"
                   << std::endl;
-      cov_acc *= pow(fast_lio::G_m_s2 / mean_acc.norm(), 2);
-      imu_need_init_ = false;
-      initialiseTiltReference(meas, timed_out);
-
-      cov_acc = cov_acc_scale;
-      cov_gyr = cov_gyr_scale;
+      finishInitialization(kf_state, sustained == fast_lio::ImuStaticInitDecision::kDegraded);
       std::cout << "IMU Initial Done" << std::endl;
       // ROS_INFO("IMU Initial Done: Gravity: %.4f %.4f %.4f %.4f; state.bias_g: %.4f %.4f %.4f; acc covarience: %.8f %.8f %.8f; gry covarience: %.8f %.8f %.8f",\
       //          imu_state.grav[0], imu_state.grav[1], imu_state.grav[2], mean_acc.norm(), cov_bias_gyr[0], cov_bias_gyr[1], cov_bias_gyr[2], cov_acc[0], cov_acc[1], cov_acc[2], cov_gyr[0], cov_gyr[1], cov_gyr[2]);

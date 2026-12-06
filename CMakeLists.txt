@@ -602,8 +602,8 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   target_link_libraries(test_frontend_observation OpenSSL::Crypto)
   ament_add_gtest(test_imu_coverage_policy test/test_imu_coverage_policy.cpp)
   target_include_directories(test_imu_coverage_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # A still start through the IMU processing: the dependencies are the timing tests' below.
   ament_add_gtest(test_imu_process_outcome test/test_imu_process_outcome.cpp)
-  target_include_directories(test_imu_process_outcome PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   ament_add_gtest(test_imu_consumption_policy test/test_imu_consumption_policy.cpp)
   target_include_directories(test_imu_consumption_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   ament_add_gtest(test_scan_time_policy test/test_scan_time_policy.cpp)
@@ -649,7 +649,7 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   # the consider update on the real estimator (use-ikfom.hpp pulls in the same dependencies);
   # the corridor runs (some 26000 predictions and 1750 lidar updates) need about a minute at -O0
   ament_add_gtest(test_rp_consider_filter test/test_rp_consider_filter.cpp TIMEOUT 300)
-  foreach(timing_test test_plane_fit test_simple_update_tangent test_imu_process_validity test_imu_0906_timing test_preprocess_timing test_rp_consider_filter)
+  foreach(timing_test test_plane_fit test_simple_update_tangent test_imu_process_validity test_imu_0906_timing test_preprocess_timing test_rp_consider_filter test_imu_process_outcome)
     target_include_directories(${timing_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
     target_link_libraries(${timing_test} ${PCL_LIBRARIES} Eigen3::Eigen)

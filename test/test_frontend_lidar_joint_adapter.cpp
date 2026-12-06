@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <iomanip>
@@ -16,10 +17,12 @@
 #include <random>
 #include <sstream>
 #include <sys/resource.h>
+#include <vector>
 
 #include "IMU_Processing.hpp"
 #include "frontend_lidar_joint_adapter.hpp"
 #include "plane_fit.hpp"
+#include "scan_coherent_pose_noise.hpp"
 
 namespace fastlio::lidar_joint
 {
@@ -1216,6 +1219,181 @@ TEST(FrontendLidarJointAdapter, DISABLED_SyntheticFrameResourceDistribution)
                 << " support=" << *result.counts.supportPoints << " factor_nnz=" << *result.counts.nnzFactor << '\n';
     }
   }
+}
+
+// A frame's 48 point-to-plane rows (scan_coherent_pose_noise.hpp): six planes 3 to 13 m from the body, eight points
+// on each, every point with its own noise and the points of a plane sharing its offset's error. Rows [0, 16), [16,
+// 32) and [32, 40) hit keyframes 3, 7 and 11, the last eight the prior map. The columns are the position and the
+// attitude's right perturbation and, with ActiveDim 12, the lidar extrinsic's rotation and translation; the residuals
+// those of a pose error, give or take half a millimetre.
+template<int ActiveDim>
+struct SharedPoseErrorFrame
+{
+  static constexpr int kRows = 48;
+  Eigen::Matrix<double, Eigen::Dynamic, ActiveDim> H =
+    Eigen::Matrix<double, Eigen::Dynamic, ActiveDim>::Zero(kRows, ActiveDim);
+  Eigen::VectorXd residual = Eigen::VectorXd::Zero(kRows);
+  Eigen::MatrixXd noise = Eigen::MatrixXd::Zero(kRows, kRows);
+  std::vector<std::uint16_t> slots{3, 7, 11};
+  std::array<Eigen::Index, 4> slot_rows{0, 16, 32, 40};  // slot r's rows are [slot_rows[r], slot_rows[r + 1])
+};
+
+template<int ActiveDim>
+SharedPoseErrorFrame<ActiveDim> sharedPoseErrorFrame()
+{
+  const std::array<Eigen::Vector3d, 6> normals{Eigen::Vector3d(0.0, 0.0, 1.0),
+                                               Eigen::Vector3d(1.0, 0.0, 0.0),
+                                               Eigen::Vector3d(0.0, 1.0, 0.0),
+                                               Eigen::Vector3d(-1.0, 0.2, 0.0).normalized(),
+                                               Eigen::Vector3d(0.3, -1.0, 0.1).normalized(),
+                                               Eigen::Vector3d(0.5, 0.5, 0.7).normalized()};
+  const std::array<Eigen::Vector3d, 6> centers{Eigen::Vector3d(4.0, 2.0, -0.6),
+                                               Eigen::Vector3d(12.0, 0.0, 1.0),
+                                               Eigen::Vector3d(2.0, 9.0, 0.5),
+                                               Eigen::Vector3d(-8.0, 1.0, 1.0),
+                                               Eigen::Vector3d(1.0, -6.0, 0.8),
+                                               Eigen::Vector3d(5.0, 5.0, 6.0)};
+  const Eigen::Matrix3d lidar_rotation(Eigen::AngleAxisd(0.1, Eigen::Vector3d(1.0, 1.0, 0.0).normalized()));
+  const Eigen::Vector3d lidar_translation(0.3, -0.1, 0.2);
+  Eigen::Matrix<double, 6, 1> pose_error;
+  pose_error << 0.01, -0.02, 0.015, 0.002, -0.001, 0.003;
+  SharedPoseErrorFrame<ActiveDim> frame;
+  Eigen::Index row = 0;
+  for (std::size_t plane = 0; plane < normals.size(); ++plane) {
+    const Eigen::Vector3d & normal = normals[plane];
+    const Eigen::Vector3d across = normal.cross(Eigen::Vector3d(0.3, 0.5, 0.8)).normalized();
+    const Eigen::Vector3d along = normal.cross(across);
+    for (const double a : {-1.5, -0.5, 0.5, 1.5}) {
+      for (const double b : {-0.5, 0.5}) {
+        const Eigen::Vector3d point = centers[plane] + a * across + b * along;
+        frame.H.template block<1, 3>(row, 0) = normal.transpose();
+        frame.H.template block<1, 3>(row, 3) = point.cross(normal).transpose();
+        if constexpr (ActiveDim == 12) {
+          const Eigen::Vector3d in_lidar = lidar_rotation.transpose() * (point - lidar_translation);
+          frame.H.template block<1, 3>(row, 6) = in_lidar.cross(lidar_rotation.transpose() * normal).transpose();
+          frame.H.template block<1, 3>(row, 9) = normal.transpose();
+        }
+        const double sigma = 0.0005 + 0.0002 * static_cast<double>(row % 3);
+        frame.noise(row, row) = sigma * sigma;
+        frame.residual(row) = (frame.H.template block<1, 6>(row, 0) * pose_error).value() +
+                              0.0005 * std::sin(1.7 * static_cast<double>(row));
+        ++row;
+      }
+    }
+    const double shared = 0.0005 * static_cast<double>(1 + plane % 2);
+    const auto first = static_cast<Eigen::Index>(8 * plane);
+    frame.noise.block(first, first, 8, 8).array() += shared * shared;
+  }
+  return frame;
+}
+
+// The rows' normal equations under their noise R and a pose error Sigma they all share, from their whole noise
+// M = R + H6 Sigma H6^T: G = H^T M^-1 H, b = H^T M^-1 r, and for keyframe r the block H^T M^-1 E_r H6 of the rows
+// that hit it. Sigma zero gives the clustered equations alone.
+template<int ActiveDim>
+lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> normalEquations(const SharedPoseErrorFrame<ActiveDim> & frame,
+                                                                        const Eigen::Matrix<double, 6, 6> & shared)
+{
+  const Eigen::MatrixXd pose = frame.H.template leftCols<6>();
+  const Eigen::LDLT<Eigen::MatrixXd> whole(frame.noise + pose * shared * pose.transpose());
+  lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> equations;
+  equations.G = frame.H.transpose() * whole.solve(frame.H);
+  equations.b = frame.H.transpose() * whole.solve(frame.residual);
+  equations.hit_slots = frame.slots;
+  for (std::size_t r = 0; r < frame.slots.size(); ++r) {
+    Eigen::MatrixXd hit = Eigen::MatrixXd::Zero(pose.rows(), 6);
+    const Eigen::Index first = frame.slot_rows[r];
+    const Eigen::Index count = frame.slot_rows[r + 1] - first;
+    hit.middleRows(first, count) = pose.middleRows(first, count);
+    equations.slot_G.emplace_back(frame.H.transpose() * whole.solve(hit));
+  }
+  return equations;
+}
+
+// Sigma_scan of the frame: the M20's angular noise (config/profiles/m20/fast_lio.yaml), a scan's gyro noise, a 2 ms
+// head time offset over a rate that changes by 0.3 rad/s about the vertical across the scan, and the deskew shear.
+// The position's block is zero, so it is of rank 3.
+Eigen::Matrix<double, 6, 6> scanSharedPoseError(double shear_variance)
+{
+  Eigen::Matrix3d scan_rot_noise = Eigen::Vector3d(2.5e-8, 3.0e-8, 2.0e-8).asDiagonal();
+  scan_rot_noise(0, 1) = scan_rot_noise(1, 0) = 0.4e-8;
+  Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
+  shared.bottomRightCorner<3, 3>() = fast_lio::computeScanCoherentRotCov(
+    0.05003 * M_PI / 180.0, scan_rot_noise, 2e-3, Eigen::Vector3d(0.05, -0.08, 0.3), shear_variance);
+  return shared;
+}
+
+double relativeError(const Eigen::MatrixXd & actual, const Eigen::MatrixXd & expected)
+{
+  return (actual - expected).cwiseAbs().maxCoeff() / expected.cwiseAbs().maxCoeff();
+}
+
+double smallestEigenvalue(const Eigen::Matrix3d & symmetric)
+{
+  return Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(symmetric, Eigen::EigenvaluesOnly).eigenvalues()(0);
+}
+
+constexpr double kShearVariance = 3e-8;  // rad^2
+
+template<int ActiveDim>
+void expectTheTurnedEquationsOfTheWholeNoise()
+{
+  const SharedPoseErrorFrame<ActiveDim> frame = sharedPoseErrorFrame<ActiveDim>();
+  const Eigen::Matrix<double, 6, 6> shared = scanSharedPoseError(kShearVariance);
+  const auto clustered = normalEquations(frame, Eigen::Matrix<double, 6, 6>::Zero());
+  const auto whole = normalEquations(frame, shared);
+  ASSERT_GT(relativeError(clustered.G, whole.G), 0.5);  // the shared error is no rounding of the equations
+  auto turned = clustered;
+  fast_lio::applyScanCoherentWoodbury6x6(shared, turned);
+  EXPECT_LT(relativeError(turned.G, whole.G), 1e-13) << ActiveDim;
+  EXPECT_LT(relativeError(turned.b, whole.b), 1e-13) << ActiveDim;
+  ASSERT_EQ(turned.slot_G.size(), whole.slot_G.size());
+  for (std::size_t r = 0; r < whole.slot_G.size(); ++r)
+    EXPECT_LT(relativeError(turned.slot_G[r], whole.slot_G[r]), 1e-13) << ActiveDim << " keyframe " << frame.slots[r];
+}
+
+// Turned by (I + G0 Sigma)^-1, the clustered normal equations are those of the rows' whole noise R + H6 Sigma H6^T,
+// the keyframes' blocks with them, however singular Sigma or G0 are (the extrinsic's translation is the position's
+// within one frame).
+TEST(ScanCoherentPoseNoise, TheTurnedEquationsAreThoseOfTheRowsWholeNoise)
+{
+  expectTheTurnedEquationsOfTheWholeNoise<6>();
+  expectTheTurnedEquationsOfTheWholeNoise<12>();
+}
+
+// One frame knows its attitude no better than the error all its rows share: the posterior of the turned equations is
+// the clustered one plus Sigma, G^-1 = G0^-1 + E Sigma E^T, so its attitude exceeds Sigma_rot. The clusters alone
+// claim it more than ten times better.
+TEST(ScanCoherentPoseNoise, AFramesAttitudeIsNoBetterKnownThanTheErrorItsRowsShare)
+{
+  const SharedPoseErrorFrame<6> frame = sharedPoseErrorFrame<6>();
+  const Eigen::Matrix<double, 6, 6> shared = scanSharedPoseError(kShearVariance);
+  const Eigen::Matrix3d floor = shared.bottomRightCorner<3, 3>();
+  const auto attitudeCovariance = [](const Eigen::Matrix<double, 6, 6> & information) -> Eigen::Matrix3d {
+    const Eigen::Matrix<double, 6, 6> covariance = information.inverse();
+    return covariance.bottomRightCorner<3, 3>();
+  };
+  auto equations = normalEquations(frame, Eigen::Matrix<double, 6, 6>::Zero());
+  const Eigen::Matrix3d clustered = attitudeCovariance(equations.G);
+  ASSERT_GT(smallestEigenvalue(floor - 10.0 * clustered), 0.0);
+  fast_lio::applyScanCoherentWoodbury6x6(shared, equations);
+  const Eigen::Matrix3d posterior = attitudeCovariance(equations.G);
+  EXPECT_GT(smallestEigenvalue(posterior - floor), 0.0);
+  EXPECT_LT(relativeError(posterior - floor, clustered), 1e-9);
+}
+
+// The deskew shear tilts the sweep and does not turn it: it adds to roll and pitch alone, and Sigma_rot's yaw row and
+// column are those without it, bit for bit.
+TEST(ScanCoherentPoseNoise, TheDeskewShearAddsToRollAndPitchAlone)
+{
+  const Eigen::Matrix3d without = scanSharedPoseError(0.0).bottomRightCorner<3, 3>();
+  const Eigen::Matrix3d with = scanSharedPoseError(kShearVariance).bottomRightCorner<3, 3>();
+  EXPECT_TRUE((with.row(2).array() == without.row(2).array()).all());
+  EXPECT_TRUE((with.col(2).array() == without.col(2).array()).all());
+  EXPECT_EQ(with(0, 1), without(0, 1));
+  EXPECT_EQ(with(1, 0), without(1, 0));
+  EXPECT_NEAR(with(0, 0) - without(0, 0), kShearVariance, 1e-21);
+  EXPECT_NEAR(with(1, 1) - without(1, 1), kShearVariance, 1e-21);
 }
 
 }  // namespace

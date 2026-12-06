@@ -22,10 +22,10 @@ laser_mapping:
       timestamp_unit: 0
       scan_rate: 10
     mapping:
-      acc_cov: 0.1
-      gyr_cov: 0.05
-      b_acc_cov: 6.435665935353257e-05
-      b_gyr_cov: 3.564031869636761e-05
+      acc_cov: 5.0e-4
+      gyr_cov: 2.5e-4
+      b_acc_cov: 3.2178329676766285e-7
+      b_gyr_cov: 1.7820159348183808e-7
       det_range: 60.0
       extrinsic_est_en: true
       extrinsic_T:

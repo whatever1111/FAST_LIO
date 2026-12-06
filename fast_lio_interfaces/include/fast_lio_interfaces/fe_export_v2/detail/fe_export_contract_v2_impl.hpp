@@ -498,7 +498,7 @@ makeFixedExtrinsicThetaLayout(const Hash256 & ledgerDigest, bool secondHead, Sou
     group.relationship = relationship;
     layout.push_back(group);
   };
-  add(ThetaGroupKind::kPrimaryLidarImuExtrinsic, 0);
+  add(ThetaGroupKind::kPrimaryLidarImuExtrinsic, 1);
   if (secondHead) {
     constexpr std::uint8_t kSecondHeadIndex = 2;
     add(ThetaGroupKind::kSecondaryHeadExtrinsic, kSecondHeadIndex);

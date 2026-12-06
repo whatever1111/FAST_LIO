@@ -61,7 +61,8 @@ protected:
     esekfom::dyn_share_datastruct<double> data;
     data.converge = search;
     data.valid = true;
-    const fast_lio::MeasurementInputs inputs{prior_, map_, body_, world_, point_count_, scan_end_time_, 0.0, false};
+    const fast_lio::MeasurementInputs inputs{
+      prior_, map_, body_, world_, point_count_, scan_end_time_, 0.0, false, deskew_};
     const fast_lio::MeasurementOutputs outputs{
       effective_rows_, iterations_, mean_residual_, false, dump_iteration_, dump_rows_, dump_iterations_};
     measurement_.evaluate(state_, data, inputs, outputs);
@@ -82,6 +83,7 @@ protected:
   fast_lio::FrontendMeasurement measurement_{params_};
   MapBackend map_;
   fast_lio::PriorCovariance prior_;
+  const fast_lio::ScanDeskewSummary deskew_{};  // no IMU step: no deskew noise
   PointCloudXYZI body_, world_;
   state_ikfom state_;
   int point_count_ = 0, effective_rows_ = 0, iterations_ = 0, dump_iteration_ = 0;
@@ -184,6 +186,7 @@ SheetEquations sheetEquations(double lift)
   world.resize(count);
   fast_lio::PriorCovariance prior;
   prior.setIdentity();
+  const fast_lio::ScanDeskewSummary deskew{};
   state_ikfom state;
   state.pos[2] = lift;
   int point_count = 0, effective_rows = 0, iterations = 0, dump_iteration = 0;
@@ -196,7 +199,7 @@ SheetEquations sheetEquations(double lift)
   esekfom::dyn_share_datastruct<double> data;
   data.converge = true;
   data.valid = true;
-  const fast_lio::MeasurementInputs inputs{prior, map, body, world, point_count, 1.0, 0.0, false};
+  const fast_lio::MeasurementInputs inputs{prior, map, body, world, point_count, 1.0, 0.0, false, deskew};
   const fast_lio::MeasurementOutputs outputs{
     effective_rows, iterations, mean_residual, false, dump_iteration, dump_rows, dump_iterations};
   measurement.evaluate(state, data, inputs, outputs);
@@ -290,7 +293,7 @@ struct FloorScan
     esekfom::dyn_share_datastruct<double> data;
     data.converge = search;
     data.valid = true;
-    const fast_lio::MeasurementInputs inputs{prior, map, body, world, point_count, 1.0, 0.0, false};
+    const fast_lio::MeasurementInputs inputs{prior, map, body, world, point_count, 1.0, 0.0, false, deskew};
     const fast_lio::MeasurementOutputs outputs{
       effective_rows, iterations, mean_residual, false, dump_iteration, dump_rows, dump_iterations};
     measurement.evaluate(state, data, inputs, outputs);
@@ -310,6 +313,7 @@ struct FloorScan
   fast_lio::FrontendMeasurement measurement{params};
   MapBackend map;
   fast_lio::PriorCovariance prior;
+  const fast_lio::ScanDeskewSummary deskew{};
   PointCloudXYZI body, world;
   int point_count = 0, effective_rows = 0, iterations = 0, dump_iteration = 0;
   double mean_residual = 0.0;

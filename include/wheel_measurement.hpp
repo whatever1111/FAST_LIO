@@ -108,8 +108,9 @@ struct WheelAngularEndpoint
   Eigen::Vector2d weights = Eigen::Vector2d::Constant(std::numeric_limits<double>::quiet_NaN());
 };
 
-/// Endpoint of a locally affine raw rate, using only this scan's samples. gyro_variance is cov_gyr's
-/// diagonal in (rad/s)^2, shared by the independent samples. Equal timestamps use the last raw sample.
+/// Endpoint of a locally affine raw rate, using only this scan's samples. gyro_variance is one raw sample's
+/// variance in (rad/s)^2 (ImuProcess::gyroSampleVariance), shared by the independent samples. Equal timestamps use
+/// the last raw sample.
 inline WheelAngularEndpoint
 angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, const Eigen::Vector3d & gyro_variance)
 {

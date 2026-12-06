@@ -1178,6 +1178,73 @@ TEST(WheelSpeedInput, WithoutAVarianceTopicAnEndpointSamplePreservesTodaysUnits)
   EXPECT_TRUE(H.middleCols(fast_lio::kWheelGyroBiasIndex, 3).isZero(0.0));
 }
 
+// The legs' speed as the M20 profile measures it: no variance topic, so every gated sample carries the parameter
+// sigmas in the output's units; the lever arm with its uncertainty; and the endpoint rate between two raw gyro samples,
+// each with one sample's variance in (rad/s)^2. A speed scale other than one multiplies the speed and not those
+// variances, whichever source the model's flag names: the input's configuration decides. The rate's covariance reaches
+// the speed through the lever, A C_omega A^T with C_omega = (w0^2 + w1^2) times the sample variance.
+TEST(WheelSpeedInput, ParameterSigmasAndOneGyroSamplesVarianceMakeTheNoise)
+{
+  const double sigma_vx = 0.075;
+  const double sigma_vy = 0.15;
+  const double sigma_vz = 0.20;
+  const double sigma_lever = 0.04;
+  const double scale = 1.25;
+  const double v = 0.83;
+  WheelSpeedInput input;
+  input.configure(false, sigma_vx, sigma_vy);
+  addTwistAt(input, kEpochNs + 100000000, v);  // one sample, at the scan's end
+  const fast_lio::WheelRingRead ring = input.read(kScanEnd, kScanEnd);
+  ASSERT_TRUE(ring.fit.has_value());
+
+  // Raw samples 2/1024 s before and 3/1024 s after the end, exact at the epoch: the end takes 0.6 and 0.4 of them.
+  const ModelState s;
+  const double tick = 1.0 / 1024.0;
+  const Eigen::Vector3d sample_variance(4.1e-5, 5.3e-5, 3.7e-5);
+  const Eigen::Vector3d trend(0.03, -0.01, 0.02);
+  const WheelAngularEndpoint angular =
+    angularRateAtEnd({{kScanEnd - 2.0 * tick, Eigen::Vector3d(s.omega_raw - 0.4 * trend)},
+                      {kScanEnd + 3.0 * tick, Eigen::Vector3d(s.omega_raw + 0.6 * trend)}},
+                     kScanEnd,
+                     sample_variance);
+  ASSERT_EQ(angular.status, WheelAngularStatus::kValid);
+  ASSERT_EQ(angular.weights, Eigen::Vector2d(0.6, 0.4));
+
+  const Eigen::Vector3d lever_arm(0.3238, 0.0, 0.2793);
+  const Eigen::Matrix3d A = s.R_robot_to_imu.transpose() * skew(lever_arm);
+  const Eigen::Matrix3d gyro = A * (0.52 * sample_variance).asDiagonal() * A.transpose();
+  const double lever = (angular.raw - s.gyro_bias).norm() * sigma_lever;
+  Eigen::Matrix3d R = gyro;
+  R.diagonal() += Eigen::Vector3d(sigma_vx * sigma_vx, sigma_vy * sigma_vy, sigma_vz * sigma_vz);
+  R.diagonal().array() += lever * lever;
+  for (const bool variances_from_topic : {true, false}) {
+    WheelModelParams params;
+    params.variances_from_topic = variances_from_topic;
+    params.speed_scale = scale;
+    params.sigma_vx_floor = sigma_vx;
+    params.sigma_vz = sigma_vz;
+    params.sigma_lever = sigma_lever;
+    params.lever_arm = lever_arm;
+    const fast_lio::WheelStep wheel = input.step(ring,
+                                                 kScanEnd,
+                                                 angular,
+                                                 s.R_world_imu,
+                                                 s.velocity_world,
+                                                 s.gyro_bias,
+                                                 s.R_robot_to_imu,
+                                                 params,
+                                                 Eigen::Matrix<double, 23, 23>::Identity());
+    ASSERT_EQ(wheel.outcome, WheelOutcome::kUpdate) << variances_from_topic;
+    const fast_lio::WheelNoise & noise = wheel.measurement->noise;
+    EXPECT_EQ(bits(wheel.measurement->z(0)), bits(v * scale));
+    EXPECT_EQ(bits(noise.fit_vx), bits(sigma_vx * sigma_vx)) << variances_from_topic;
+    EXPECT_EQ(bits(noise.fit_vy), bits(sigma_vy * sigma_vy)) << variances_from_topic;
+    EXPECT_TRUE(noise.lateral);
+    EXPECT_LT((noise.gyro - gyro).norm(), 1e-14 * gyro.norm()) << variances_from_topic;
+    EXPECT_LT((noise.R - R).norm(), 1e-14 * R.norm()) << variances_from_topic;
+  }
+}
+
 TEST(WheelSpeedInput, AScanWithoutAPairedSampleInItsSpanMakesNoUpdate)
 {
   WheelSpeedInput input;

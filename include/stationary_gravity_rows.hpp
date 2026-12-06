@@ -13,6 +13,7 @@
 
 #include "export_imu_substep.hpp"
 #include "ikfom_types.hpp"
+#include "imu_specific_force_window.hpp"
 
 namespace fast_lio
 {
@@ -43,6 +44,24 @@ inline StationaryGravityRows stationaryGravityRows(const state_ikfom & state)
   rows.jacobian.block<3, 3>(0, kRotation) = model.attitude;
   rows.jacobian.block<3, 3>(0, kAccelBias) = model.accelBias;
   rows.jacobian.block<3, 2>(0, kGravity) = model.gravity;
+  return rows;
+}
+
+/// The same reading over a window the body turned in (imu_specific_force_window.hpp): the bias stands in the
+/// window's mean through bias_map, f = bias_map b_a - R^T g. With the identity this is stationaryGravityRows().
+inline StationaryGravityRows specificForceRows(const state_ikfom & state, const Eigen::Matrix3d & bias_map)
+{
+  S2 gravity = state.grav;
+  const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+  Eigen::Matrix<double, 3, 2> gravity_tangent;
+  gravity.S2_Mx(gravity_tangent, no_step);
+  const SpecificForceDirectionModel model = specificForceDirectionModel(
+    state.rot.toRotationMatrix(), state.grav.get_vect(), state.ba, gravity_tangent, bias_map);
+  StationaryGravityRows rows;
+  rows.predicted = model.predicted;
+  rows.jacobian.block<3, 3>(0, decltype(state_ikfom::rot)::IDX) = model.attitude;
+  rows.jacobian.block<3, 3>(0, decltype(state_ikfom::ba)::IDX) = model.accel_bias;
+  rows.jacobian.block<3, 2>(0, decltype(state_ikfom::grav)::IDX) = model.gravity;
   return rows;
 }
 }  // namespace fast_lio

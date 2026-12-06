@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <omp.h>
 #include <robin_hood/robin_hood.h>
 #include <so3_math.h>
@@ -953,27 +954,68 @@ void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
         storage.getBbBlock(slot, slots[static_cast<std::size_t>(c)]);
   }
 }
+
+// The pose error every row of this evaluation shares (scan_coherent_pose_noise.hpp), in the rows' order: the
+// position, then the attitude in the body frame. The deskew shear takes the prior's vertical velocity in the body
+// frame over the roll/pitch lever of this evaluation's own rows.
+Eigen::Matrix<double, 6, 6> scanSharedPoseError(const FrontendParams & params,
+                                                const MeasurementInputs & inputs,
+                                                const MeasurementTelemetry & telemetry,
+                                                const state_ikfom & state,
+                                                int rows)
+{
+  constexpr int kVelocity = decltype(state_ikfom::vel)::IDX;
+  const ScanDeskewSummary & deskew = inputs.scan_deskew;
+  const M3D to_body = state.rot.toRotationMatrix().transpose();
+  const M3D body_velocity = to_body * inputs.prior_covariance.block<3, 3>(kVelocity, kVelocity) * to_body.transpose();
+  const double shear = deskewShearVariance(deskew.duration, telemetry.lidar_rot_obs_rp_min, rows, body_velocity(2, 2));
+  const double tau = params.fe_calibration_ledger.present ? params.fe_calibration_ledger.tau_s : 0.0;
+  Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
+  shared.bottomRightCorner<3, 3>() =
+    computeScanCoherentRotCov(params.lidar_noise.alpha_bin_rad, deskew.rot_noise, tau, deskew.rateChange(), shear);
+  return shared;
+}
+
+// The last reduction's rotation information and clusters, for the node's channel trace.
+template<int Dim>
+void noteRotationInformation(const lio_slam_core::SaturatedLidarNormalEquations<Dim> & equations,
+                             std::size_t clusters,
+                             MeasurementTelemetry & telemetry)
+{
+  const Eigen::Vector3d eig =
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(equations.G.template block<3, 3>(3, 3), Eigen::EigenvaluesOnly)
+      .eigenvalues();
+  telemetry.g_rot_eig = {eig(0), eig(1), eig(2)};
+  telemetry.cluster_count = clusters;
+}
 }  // namespace
 
 // One of the two solvers reduces the rows, as the configuration estimates the lidar extrinsic or not. Only the
 // pose equations name keyframes: the companion holds no extrinsic for them to correlate with.
 void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
                                            esekfom::dyn_share_datastruct<double> & data,
-                                           int rows)
+                                           int rows,
+                                           const Eigen::Matrix<double, 6, 6> & shared_pose_error)
 {
   const auto count = static_cast<std::size_t>(rows);
   clusters_.linearization_rot = Eigen::Quaterniond(state.rot.coeffs());
   if (params_.extrinsic_est_en) {
     clusters_.extrinsic_rows.resize(count);
     fillClusterRows(scratch_, params_.lidar_noise, nullptr, state, data, clusters_, clusters_.extrinsic_rows);
-    data.extrinsic_equations = &std::get<MeasurementClusters::ExtrinsicSolver>(clusters_.solver)
-                                  .solve(clusters_.extrinsic_rows, clusters_.planes);
+    auto & equations = std::get<MeasurementClusters::ExtrinsicSolver>(clusters_.solver)
+                         .solve(clusters_.extrinsic_rows, clusters_.planes);
+    applyScanCoherentWoodbury6x6(shared_pose_error, equations);
+    noteRotationInformation(equations, clusters_.planes.size(), telemetry_);
+    data.extrinsic_equations = &equations;
     return;
   }
   clusters_.pose_rows.resize(count);
   fillClusterRows(scratch_, params_.lidar_noise, clusters_.companion, state, data, clusters_, clusters_.pose_rows);
-  clusters_.pose_equations =
-    &std::get<MeasurementClusters::PoseSolver>(clusters_.solver).solve(clusters_.pose_rows, clusters_.planes);
+  auto & equations =
+    std::get<MeasurementClusters::PoseSolver>(clusters_.solver).solve(clusters_.pose_rows, clusters_.planes);
+  applyScanCoherentWoodbury6x6(shared_pose_error, equations);
+  noteRotationInformation(equations, clusters_.planes.size(), telemetry_);
+  clusters_.pose_equations = &equations;
   data.pose_equations = clusters_.pose_equations;
   data.keyframes = nullptr;
   // The hit keyframes come in slot order, so one set of them is one list: what was read for it stands until the
@@ -1067,6 +1109,8 @@ void fast_lio::FrontendMeasurement::beginScan()
   telemetry_.nn_max_shift = 0.0;
   telemetry_.nn_skips = 0;
   telemetry_.solve_time = 0;
+  telemetry_.g_rot_eig.fill(std::numeric_limits<double>::quiet_NaN());  // until a solve of this scan
+  telemetry_.cluster_count = 0;
 }
 
 // Called once at the real downsampled-scan boundary, before any int-indexed
@@ -1162,7 +1206,10 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   V3D up_body = V3D::Zero();
   observeRollPitch(scratch_, telemetry_, outputs, state, up_body);
   buildRows(scratch_, params_, outputs, state, data);
-  reduceToClusters(state, data, outputs.effective_rows);
+  reduceToClusters(state,
+                   data,
+                   outputs.effective_rows,
+                   scanSharedPoseError(params_, inputs, telemetry_, state, outputs.effective_rows));
   if (params_.degeneracy_spectrum_trace) {
     traceSpectrum(params_, spectrum_clock_, inputs, outputs, data);
   }

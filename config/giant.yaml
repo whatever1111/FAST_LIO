@@ -34,10 +34,10 @@
             # IMU noise: leave Livox-tuned values until characterised against
             # the CGI-610 unit. They are conservative for an automotive-grade
             # MEMS but should still let the iEKF converge.
-            acc_cov: 0.01
-            gyr_cov: 0.005
-            b_acc_cov: 0.0001
-            b_gyr_cov: 0.0001
+            acc_cov: 5.0e-5
+            gyr_cov: 2.5e-5
+            b_acc_cov: 5.0e-7
+            b_gyr_cov: 5.0e-7
             det_range:     60.0
             extrinsic_est_en:  true        # online refine — recommended for first-pass tuning
             # LiDAR-in-IMU extrinsic — computed from camera_lidar_baselink.txt:

@@ -284,6 +284,10 @@ public:
   ScanCheckpoint * latestMutable() noexcept { return (ckptCount_ == 0) ? nullptr : &ckptAt(ckptCount_ - 1); }
   /// The checkpoint of this scan sequence and epoch; null once it left the ring.
   ScanCheckpoint * findMutable(std::uint64_t exportEpoch, std::uint64_t scanSequence) noexcept;
+  /// The checkpoint of this epoch whose stamp lies nearest targetNs, no further from it than toleranceNs; null
+  /// when none does.
+  const ScanCheckpoint *
+  nearest(std::uint64_t exportEpoch, std::int64_t targetNs, std::int64_t toleranceNs) const noexcept;
   /// A released base leaves every checkpoint, so its entries are free for a base pinned afterwards.
   void dropPinnedCross(const RetiredPinIdentity & retired) noexcept;
   std::int64_t earliestStampNs() const noexcept;
@@ -442,6 +446,20 @@ struct EpochHealthSnapshot
   bool overflowLatched = false;
 };
 
+/// The relative from a checkpoint about a lag before the latest committed scan to that scan, for the producer's
+/// diagnostics: the evidence a consumer whose base was pinned at the checkpoint would be given, and the blocks it
+/// was made of, in the tangent the companion holds them in (exportPoseJacobian()).
+struct PairwiseCheckpointDiagnostic
+{
+  bool paired = false;      // a checkpoint of the epoch stood within the tolerance of the lag
+  std::uint64_t scanA = 0;  // the companion's committed-scan sequence of the checkpoint
+  std::uint64_t scanB = 0;  // and of the latest committed scan
+  double stampASec = 0.0;
+  double stampBSec = 0.0;
+  RelativeEvidenceV2 evidence;
+  PairwiseSlotBlocks blocksOdom;  // set when the evidence is available
+};
+
 class FixedMapSkfCompanion
 {
 public:
@@ -504,6 +522,12 @@ public:
   RelativeEvidenceV2 queryRelativeBetweenPins(std::uint64_t baseHandleId, std::uint64_t targetHandleId) const;
   RelativeEvidenceV2 queryRelativeToStamp(std::uint64_t baseHandleId, const ClockStamp & targetStamp) const;
   RelativeEvidenceV2 queryRelativeToCurrent(std::uint64_t baseHandleId) const;
+  /// The relative from the checkpoint whose stamp lies nearest targetLagSec before the latest committed scan,
+  /// within toleranceSec, to that scan: what queryRelativeToCurrent() gives a base pinned at the checkpoint.
+  /// The checkpoint's column runs through the journal here, on the stack: no slot is taken and nothing of the
+  /// companion changes. Not paired while the live state has moved past the latest committed scan.
+  PairwiseCheckpointDiagnostic queryCheckpointToCurrentDiagnostic(double targetLagSec = 1.0,
+                                                                  double toleranceSec = 0.05) const;
 
   EpochHealthSnapshot queryEpochHealth() const;
 
@@ -586,6 +610,7 @@ private:
                                            const EndpointSummary & epB,
                                            const PairwiseSlotBlocks & blocks,
                                            bool sameLiveClone) const;
+  bool replayCheckpointColumn(const ScanCheckpoint & ckpt, LiveBy6Matrix & column) const;
   bool hitsUnknownStochasticAnchor(const LidarUpdateWitness & witness) const noexcept;
   void clearUnknownStochasticAnchors() noexcept;
   void computeAvailability(Availability & outAvail, UnavailableReason & outReason) const noexcept;

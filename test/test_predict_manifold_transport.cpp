@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <iterator>
 
+#include "imu_exact_discretization.hpp"
 #include "use-ikfom.hpp"
 
 namespace
@@ -239,4 +240,192 @@ TEST(PredictManifoldTransport, ImuModelTurnsTheCovarianceOfARotatingBody)
 
   const Prediction actual = predictOnce(before, prior, input, kDt, get_f, df_dx, df_dw);
   expectTransported(actual, before, input, kDt, get_f, expected);
+}
+
+namespace
+{
+// The error states an IMU step drives, in the filter's order: position, attitude, velocity, gyro bias,
+// accelerometer bias and the gravity's tangent. The lidar extrinsic (6..11) neither moves nor takes noise.
+constexpr int kDrivenDim = 17;
+constexpr std::array<int, kDrivenDim> kDriven = {0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+// Where each driven block starts in that order.
+constexpr int kDrivenPos = 0;
+constexpr int kDrivenRot = 3;
+constexpr int kDrivenVel = 6;
+constexpr int kDrivenGyroBias = 9;
+constexpr int kDrivenAccelBias = 12;
+constexpr int kDrivenGravity = 15;
+using Driven = Eigen::Matrix<double, kDrivenDim, kDrivenDim>;
+using VanLoan = Eigen::Matrix<double, 2 * kDrivenDim, 2 * kDrivenDim>;
+
+// Below this the closed form and the exponential agree: what is left is the rounding of the series' sums of products
+// of numbers under one.
+constexpr double kExactTolerance = 1e-13;
+
+// The continuous error dynamics of a step the body does not turn in, the attitude, the specific force and the
+// gravity's tangent held: dp = v, dtheta = -b_g - n_g, dv = -R [a]x theta - R b_a + B_g xi - R n_a, db_g = n_bg and
+// db_a = n_ba. F and G Qc G^T over the driven states.
+struct ContinuousDynamics
+{
+  Driven f = Driven::Zero();
+  Driven noise = Driven::Zero();
+};
+
+ContinuousDynamics continuousDynamics(const fast_lio::ImuStepInput & in, const fast_lio::ImuContinuousPsd & psd)
+{
+  const Eigen::Vector3d & a = in.specific_force;
+  Eigen::Matrix3d force_cross;
+  force_cross << 0.0, -a.z(), a.y(), a.z(), 0.0, -a.x(), -a.y(), a.x(), 0.0;
+  ContinuousDynamics dynamics;
+  dynamics.f.block<3, 3>(kDrivenPos, kDrivenVel).setIdentity();
+  dynamics.f.block<3, 3>(kDrivenRot, kDrivenGyroBias) = -Eigen::Matrix3d::Identity();
+  dynamics.f.block<3, 3>(kDrivenVel, kDrivenRot) = -in.rotation * force_cross;
+  dynamics.f.block<3, 3>(kDrivenVel, kDrivenAccelBias) = -in.rotation;
+  dynamics.f.block<3, 2>(kDrivenVel, kDrivenGravity) = in.gravity_tangent;
+  dynamics.noise.block<3, 3>(kDrivenRot, kDrivenRot) = psd.gyr.asDiagonal();
+  dynamics.noise.block<3, 3>(kDrivenVel, kDrivenVel) = in.rotation * psd.acc.asDiagonal() * in.rotation.transpose();
+  dynamics.noise.block<3, 3>(kDrivenGyroBias, kDrivenGyroBias) = psd.b_gyr.asDiagonal();
+  dynamics.noise.block<3, 3>(kDrivenAccelBias, kDrivenAccelBias) = psd.b_acc.asDiagonal();
+  return dynamics;
+}
+
+// exp(M) of Van Loan's matrix M = [[-F, G Qc G^T], [0, F^T]] h: its blocks give the step's transition, the transpose
+// of the lower right one, and its noise, the transition times the upper right one. A body that does not turn makes
+// F nilpotent (the gyro bias drives the attitude, the attitude the velocity, the velocity the position: F^4 = 0), so
+// M^8 vanishes and the exponential is the series' first eight terms, exact but for rounding.
+VanLoan vanLoanExponential(const ContinuousDynamics & dynamics, double h)
+{
+  VanLoan m = VanLoan::Zero();
+  m.topLeftCorner<kDrivenDim, kDrivenDim>() = -h * dynamics.f;
+  m.topRightCorner<kDrivenDim, kDrivenDim>() = h * dynamics.noise;
+  m.bottomRightCorner<kDrivenDim, kDrivenDim>() = h * dynamics.f.transpose();
+  VanLoan term = VanLoan::Identity();
+  VanLoan sum = VanLoan::Identity();
+  constexpr int kTerms = 8;
+  for (int k = 1; k < kTerms; ++k) {
+    term = (term * m / static_cast<double>(k)).eval();
+    sum += term;
+  }
+  EXPECT_EQ((term * m).cwiseAbs().maxCoeff(), 0.0) << "the series has more terms";
+  return sum;
+}
+
+Driven drivenBlock(const fast_lio::ExactImuStep23::Matrix & full)
+{
+  Driven block;
+  for (int row = 0; row < kDrivenDim; ++row)
+    for (int col = 0; col < kDrivenDim; ++col)
+      block(row, col) = full(kDriven[row], kDriven[col]);
+  return block;
+}
+
+// A step at a tilted attitude, with a specific force off every axis and the gravity tangent of a leaning gravity,
+// the body not turning. A long step, so that every power of h up to the seventh weighs above the tolerance.
+fast_lio::ImuStepInput steadyStep(double h)
+{
+  fast_lio::ImuStepInput in;
+  in.h = h;
+  in.rotation = Eigen::AngleAxisd(0.4, Eigen::Vector3d(1.0, -2.0, 3.0).normalized()).toRotationMatrix();
+  in.specific_force = Eigen::Vector3d(0.7, -1.3, 9.6);
+  S2 gravity(Eigen::Vector3d(2.0, -1.0, -9.0));
+  const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+  gravity.S2_Mx(in.gravity_tangent, no_step);
+  return in;
+}
+
+// Densities that differ per axis, so that each block shows which axis of which noise it carries.
+fast_lio::ImuContinuousPsd anisotropicDensities()
+{
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr = Eigen::Vector3d(0.02, 0.03, 0.05);
+  psd.acc = Eigen::Vector3d(0.4, 0.25, 0.6);
+  psd.b_gyr = Eigen::Vector3d(0.07, 0.04, 0.09);
+  psd.b_acc = Eigen::Vector3d(0.3, 0.5, 0.2);
+  return psd;
+}
+}  // namespace
+
+// Over a step the body does not turn in, the closed form is the exponential of the error dynamics, every cross
+// block included, and the extrinsic neither moves nor takes noise.
+TEST(ExactImuDiscretization, IsTheVanLoanExponentialOfTheErrorDynamics)
+{
+  constexpr double kH = 0.1;
+  const fast_lio::ImuStepInput in = steadyStep(kH);
+  const fast_lio::ImuContinuousPsd psd = anisotropicDensities();
+  const VanLoan e = vanLoanExponential(continuousDynamics(in, psd), kH);
+  const Driven phi = e.bottomRightCorner<kDrivenDim, kDrivenDim>().transpose();
+  const Driven qd = phi * e.topRightCorner<kDrivenDim, kDrivenDim>();
+  // The seventh power of h, through the gyro bias's walk into the position's variance, weighs far above the bound.
+  const double position_variance = qd.block<3, 3>(kDrivenPos, kDrivenPos).cwiseAbs().maxCoeff();
+  ASSERT_GT(position_variance, 1e3 * kExactTolerance);
+
+  const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
+  EXPECT_LT((drivenBlock(step.phi) - phi).cwiseAbs().maxCoeff(), kExactTolerance);
+  EXPECT_LT((drivenBlock(step.qd) - qd).cwiseAbs().maxCoeff(), kExactTolerance);
+  const fast_lio::ExactImuStep23::Matrix identity = fast_lio::ExactImuStep23::Matrix::Identity();
+  EXPECT_TRUE((step.phi.middleRows<6>(6).array() == identity.middleRows<6>(6).array()).all());
+  EXPECT_TRUE((step.phi.middleCols<6>(6).array() == identity.middleCols<6>(6).array()).all());
+  EXPECT_TRUE(step.qd.middleRows<6>(6).isZero(0.0));
+  EXPECT_TRUE(step.qd.middleCols<6>(6).isZero(0.0));
+}
+
+// A step split anywhere composes to the whole: the parts' transitions multiply to the whole's, and the first part's
+// noise carried through the second adds to the second's to give the whole's. Noise taken per sample,
+// (h f_w) Q (h f_w)^T, shrinks to alpha^2 + (1 - alpha)^2 of itself under such a split.
+TEST(ExactImuDiscretization, AStepSplitAnywhereComposesToTheWholeStep)
+{
+  constexpr double kH = 0.1;
+  constexpr double kAlpha = 0.37;
+  const fast_lio::ImuContinuousPsd psd = anisotropicDensities();
+  const fast_lio::ExactImuStep23 whole = fast_lio::computeExactImuDiscretization(steadyStep(kH), psd);
+  const fast_lio::ExactImuStep23 first = fast_lio::computeExactImuDiscretization(steadyStep(kAlpha * kH), psd);
+  const fast_lio::ExactImuStep23 second = fast_lio::computeExactImuDiscretization(steadyStep((1.0 - kAlpha) * kH), psd);
+  EXPECT_LT((second.phi * first.phi - whole.phi).cwiseAbs().maxCoeff(), kExactTolerance);
+  EXPECT_LT((second.phi * first.qd * second.phi.transpose() + second.qd - whole.qd).cwiseAbs().maxCoeff(),
+            kExactTolerance);
+}
+
+// The filter takes a step's pair as it is given and keeps it: the export companion's records of the step
+// (ImuProcess::predictStep stages predict_transition() and predict_step_noise()) are the step the filter took.
+TEST(ExactImuDiscretization, TheFilterTakesThePairItKeepsForTheExport)
+{
+  Filter filter;
+  std::array<double, state_ikfom::DOF> epsilon;
+  epsilon.fill(0.001);
+  filter.init_dyn_share(
+    get_f, df_dx, df_dw, [](state_ikfom &, esekfom::dyn_share_datastruct<double> &) {}, 5, epsilon.data());
+  const state_ikfom before = initialState();
+  state_ikfom start = before;
+  filter.change_x(start);
+  Cov prior = correlatedPrior();
+  filter.change_P(prior);
+  input_ikfom input;
+  input.gyro = Eigen::Vector3d(0.9, -0.6, 1.2);
+  input.acc = Eigen::Vector3d(0.3, -0.2, 9.9);
+  constexpr double kDt = 0.005;
+  fast_lio::ImuStepInput in;
+  in.h = kDt;
+  in.rotation = before.rot.toRotationMatrix();
+  in.rate = Eigen::Vector3d(input.gyro) - before.bg;
+  in.specific_force = Eigen::Vector3d(input.acc) - before.ba;
+  S2 gravity = before.grav;
+  const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+  gravity.S2_Mx(in.gravity_tangent, no_step);
+  in.rate_change = Eigen::Vector3d(0.4, -0.1, 0.2);  // a footfall between the step's samples
+  in.force_change = Eigen::Vector3d(-2.0, 1.5, 3.0);
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr.setConstant(2.5e-7);
+  psd.acc.setConstant(2.3e-5);
+  psd.b_gyr.setConstant(2.0e-10);
+  psd.b_acc.setConstant(1.0e-7);
+  const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
+
+  filter.predict_exact_step(kDt, input, step.phi, step.qd);
+  EXPECT_TRUE((filter.predict_transition().array() == step.phi.array()).all());
+  EXPECT_TRUE((filter.predict_step_noise().array() == step.qd.array()).all());
+  const Cov expected = (step.phi * prior * step.phi.transpose() + step.qd).eval();
+  EXPECT_LT((filter.get_P() - expected).cwiseAbs().maxCoeff(), 1e-15);
+  Delta state_error;
+  filter.get_x().boxminus(state_error, propagate(before, Delta::Zero(), input, kDt, get_f));
+  EXPECT_LT(state_error.cwiseAbs().maxCoeff(), 1e-12);
 }

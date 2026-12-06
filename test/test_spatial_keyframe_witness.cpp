@@ -302,6 +302,7 @@ struct WitnessScanFixture
   MapBackend map;
   esekfom::esekf<state_ikfom, 12, input_ikfom> filter;
   PointCloudXYZI body, world;
+  const fast_lio::ScanDeskewSummary deskew{};  // no IMU step: no deskew noise
   int count = 0, effective = 0, iterations = 0, dumpIteration = 0;
   double residual = 0.0;
   std::ofstream dump;
@@ -320,7 +321,7 @@ struct WitnessScanFixture
   {
     measurement.evaluate(state,
                          data,
-                         {filter.get_P(), map, body, world, count, 1.0, 0.0, false},
+                         {filter.get_P(), map, body, world, count, 1.0, 0.0, false, deskew},
                          {effective, iterations, residual, false, dumpIteration, dump, dump});
     if (!data.valid)
       return;
@@ -744,21 +745,33 @@ TEST(ExportProducerSetup, AFixedExtrinsicIsExportedAgainstTheLedgerItIsHeldAt)
   // scan's own rotation.
   EXPECT_TRUE(bare.bodyFrameAttitudeError);
 
+  // With the ledger: the extrinsic's six columns, then the head's time offset, both known at that calibration.
   constexpr std::size_t kDigestHexDigits = 64;
-  setup.fixedExtrinsicLedgerDigest = std::string(kDigestHexDigits, 'a');
+  setup.fixedExtrinsicLedger.present = true;
+  setup.fixedExtrinsicLedger.refTag = std::string(kDigestHexDigits, 'a');
   fe::Hash256 digest{};
-  ASSERT_TRUE(fe::parseHash256Hex(setup.fixedExtrinsicLedgerDigest, digest));
+  ASSERT_TRUE(fe::parseHash256Hex(setup.fixedExtrinsicLedger.refTag, digest));
   const fe::CompanionConfig fixed = exportCompanionConfig(setup, keyframes);
-  ASSERT_EQ(fixed.thetaLayout.size(), 1U);
-  EXPECT_EQ(fixed.thetaCols, fe::kPoseTangentDim);
-  const fe::ThetaColumnGroup & group = fixed.thetaLayout.front();
-  EXPECT_EQ(group.kind, fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
-  EXPECT_EQ(group.colOffset, 0U);
-  EXPECT_EQ(group.colDim, fe::kPoseTangentDim);
-  EXPECT_EQ(group.relationship, fe::SourceRelationship::kKnown);
-  EXPECT_EQ(group.calibrationRef, fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic, digest));
+  ASSERT_EQ(fixed.thetaLayout.size(), 2U);
+  EXPECT_EQ(fixed.thetaCols, fe::kPoseTangentDim + 1);
+  EXPECT_EQ(fe::validateThetaLayout(fixed.thetaCols, fixed.thetaLayout), fe::ValidateStatus::kOk);
+  const fe::ThetaColumnGroup & extrinsic = fixed.thetaLayout.front();
+  EXPECT_EQ(extrinsic.kind, fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
+  EXPECT_EQ(extrinsic.headIndex, 1U);
+  EXPECT_EQ(extrinsic.colOffset, 0U);
+  EXPECT_EQ(extrinsic.colDim, fe::kPoseTangentDim);
+  EXPECT_EQ(extrinsic.relationship, fe::SourceRelationship::kKnown);
+  EXPECT_EQ(extrinsic.calibrationRef,
+            fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic, digest));
+  const fe::ThetaColumnGroup & timeOffset = fixed.thetaLayout.back();
+  EXPECT_EQ(timeOffset.kind, fe::ThetaGroupKind::kHeadTimeOffset);
+  EXPECT_EQ(timeOffset.headIndex, 1U);
+  EXPECT_EQ(timeOffset.colOffset, fe::kPoseTangentDim);
+  EXPECT_EQ(timeOffset.colDim, 1U);
+  EXPECT_EQ(timeOffset.relationship, fe::SourceRelationship::kKnown);
+  EXPECT_EQ(timeOffset.calibrationRef, fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset, digest));
 
-  setup.fixedExtrinsicLedgerDigest = "not a digest";
+  setup.fixedExtrinsicLedger.refTag = "not a digest";
   EXPECT_THROW(exportCompanionConfig(setup, keyframes), std::invalid_argument);
 }
 }  // namespace

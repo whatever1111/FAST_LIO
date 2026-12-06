@@ -40,10 +40,10 @@
             scan_rate: 10
 
         mapping:
-            acc_cov: 0.003993957088823881
-            gyr_cov: 0.0015636343949698187
-            b_acc_cov: 6.435665935353257e-05
-            b_gyr_cov: 3.564031869636761e-05
+            acc_cov: 1.9969785444119405e-5
+            gyr_cov: 7.818171974849094e-6
+            b_acc_cov: 3.2178329676766285e-7
+            b_gyr_cov: 1.7820159348183808e-7
             det_range:     60.0
             extrinsic_est_en:  true
             extrinsic_T: [ -0.023944, 0.001915, -0.004262 ]

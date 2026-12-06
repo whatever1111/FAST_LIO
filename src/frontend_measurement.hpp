@@ -21,6 +21,7 @@
 #include "frontend_point_types.hpp"
 #include "ikfom_types.hpp"
 #include "map_backend_reference.hpp"
+#include "scan_coherent_pose_noise.hpp"
 
 namespace lio_slam_core::fe_export_v2
 {
@@ -44,6 +45,7 @@ struct MeasurementInputs
   double scan_end_time;                      // the scan's end time; it keys the ground-plane cache
   double far_fraction;                       // fraction of the raw points beyond far_range, for the spectrum trace
   bool degeneracy_debug;                     // fill the residual range bins
+  const ScanDeskewSummary & scan_deskew;     // the scan's IMU propagation, for the error its points share
 };
 
 /// Where one evaluation writes the node's per-scan values. The references write through at the statements that wrote
@@ -86,6 +88,10 @@ struct MeasurementTelemetry
   double corr_gate_scan_sigma = 0.0;
   // The roll/pitch information of the last evaluation that built rows, which the roll/pitch consider rule reads.
   double lidar_rot_obs_rp_min = 0.0;
+  // The last reduction's rotation information, the attitude block of its normal equations once the scan's shared
+  // error is in them (scan_coherent_pose_noise.hpp): its eigenvalues ascending, rad^-2. And its plane clusters.
+  std::array<double, 3> g_rot_eig{0.0, 0.0, 0.0};
+  std::size_t cluster_count = 0;
   // [RES] trace: the converged point-to-plane residual by body-range bin, count and sum of squares, from the last
   // evaluation (only while the node's degeneracy_debug is on).
   int res_bin_n[kResBins] = {0};
@@ -294,7 +300,12 @@ public:
   std::size_t committedEffectiveRows(std::uint32_t mapGeneration) const;
 
 private:
-  void reduceToClusters(const state_ikfom & state, esekfom::dyn_share_datastruct<double> & data, int rows);
+  // Reduces the rows to the normal equations of their clusters, with the pose error they all share in them
+  // (scan_coherent_pose_noise.hpp; 6x6, position then the attitude in the body frame).
+  void reduceToClusters(const state_ikfom & state,
+                        esekfom::dyn_share_datastruct<double> & data,
+                        int rows,
+                        const Eigen::Matrix<double, 6, 6> & shared_pose_error);
   // Drops what the evaluations kept of the companion's keyframes, of the points' neighbours and of the pose the
   // update started from.
   void forgetKeyframeReads()

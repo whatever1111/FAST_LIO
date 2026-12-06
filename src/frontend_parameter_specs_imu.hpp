@@ -28,10 +28,11 @@ struct ImuParameterSpecs
     "imu_init_still_gravity_tol", ImuStaticInitParams{}.gravityTol, ImuStaticInitParams{}.gravityTol};
   const ParameterSpec<double> imu_init_still_max_gap_s{
     "imu_init_still_max_gap_s", ImuStaticInitParams{}.maxGapS, ImuStaticInitParams{}.maxGapS};
-  const ParameterSpec<double> mapping_gyr_cov{"mapping.gyr_cov", 0.1, 0.1};
-  const ParameterSpec<double> mapping_acc_cov{"mapping.acc_cov", 0.1, 0.1};
-  const ParameterSpec<double> mapping_b_gyr_cov{"mapping.b_gyr_cov", 0.0001, 0.0001};
-  const ParameterSpec<double> mapping_b_acc_cov{"mapping.b_acc_cov", 0.0001, 0.0001};
+  // Continuous noise densities (imu_exact_discretization.hpp): rad^2/s, m^2/s^3, rad^2/s^3 and m^2/s^5.
+  const ParameterSpec<double> mapping_gyr_cov{"mapping.gyr_cov", 5.0e-4, 5.0e-4};
+  const ParameterSpec<double> mapping_acc_cov{"mapping.acc_cov", 5.0e-4, 5.0e-4};
+  const ParameterSpec<double> mapping_b_gyr_cov{"mapping.b_gyr_cov", 5.0e-7, 5.0e-7};
+  const ParameterSpec<double> mapping_b_acc_cov{"mapping.b_acc_cov", 5.0e-7, 5.0e-7};
   const ParameterSpec<double> imu_coverage_max_gap_s{"imu_coverage.max_gap_s", 0.0, 0.0};
   const ParameterSpec<double> imu_coverage_max_extrapolation_s{"imu_coverage.max_extrapolation_s", 0.0, 0.0};
   const ParameterSpec<bool> imu_gap_prior_en{"imu_gap_prior_en", false, false};

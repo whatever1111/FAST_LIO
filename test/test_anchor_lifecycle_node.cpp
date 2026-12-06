@@ -5455,13 +5455,13 @@ TEST(AnchorLifecycleInputs, CustodyFailureDoesNotMaskLatchedInputEpochFault)
 
 namespace
 {
-// The three events of the gap run that end the tilt reference, in their order.
-enum TiltEvent : std::size_t
+// The three events of the gap run, in their order.
+enum GapRunEvent : std::size_t
 {
   kBridgedGap,
   kRebuild,
   kCoverageGap,
-  kTiltEvents
+  kGapRunEvents
 };
 
 /// What a tilt run measured; plain data, read back through a pipe whole.
@@ -5478,26 +5478,16 @@ struct TiltNodeReadings
   /// The rebuilt seed's normals from the vertical of the attitude the fixture set the filter to.
   double max_rebuild_pitched_diff = 1.0;
   double max_rebuild_witness_diff = 1.0;
-  // The tilt reference around each event: held before it, gone after it, and its angle from down once a second at
-  // rest has closed a window (rad).
-  bool tilt_held_before[kTiltEvents] = {false, false, false};
-  bool tilt_gone_after[kTiltEvents] = {false, false, false};
-  double tilt_reanchor_angle[kTiltEvents] = {1.0, 1.0, 1.0};
+  // How long the specific-force window of the gravity alignment had run before each event and right after the
+  // event's scan (s).
+  double window_before[kGapRunEvents] = {0.0, 0.0, 0.0};
+  double window_after[kGapRunEvents] = {0.0, 0.0, 0.0};
 };
 
 struct TiltNodeResult : TiltNodeReadings
 {
   std::string error;
 };
-
-// Whether the tilt reference holds a vertical, and its angle from the level body's down (rad; pi without one).
-std::pair<bool, double> tiltReferenceFromDown()
-{
-  const fast_lio_test::TiltReferenceDown tilt = fast_lio_test::inspectTiltReferenceDown();
-  const Eigen::Vector3d down(tilt.down[0], tilt.down[1], tilt.down[2]);
-  const Eigen::Vector3d level(0.0, 0.0, -1.0);
-  return {tilt.initialised, tilt.initialised ? std::atan2(down.cross(level).norm(), down.dot(level)) : M_PI};
-}
 
 // The largest distance of the rows' normals from the vertical of `rotation`, signs dropped.
 double normalsFromVertical(const std::vector<fast_lio_test::HModelRow> & rows, const Eigen::Quaterniond & rotation)
@@ -5573,14 +5563,12 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
         if (rec.published)
           ++completed_scans;
       };
-      // A second at rest closes one window of the tilt reference: its angle from down afterwards.
-      const auto note_tilt_gone = [&](TiltEvent event, bool held_before) {
-        child.tilt_held_before[event] = held_before;
-        child.tilt_gone_after[event] = !tiltReferenceFromDown().first;
+      const auto window_span = [] {
+        return fast_lio_test::inspectSpecificForceWindow().duration;
       };
-      const auto note_tilt_reanchored = [&](TiltEvent event) {
-        const auto tilt = tiltReferenceFromDown();
-        child.tilt_reanchor_angle[event] = tilt.first ? tilt.second : M_PI;
+      const auto note_window = [&](GapRunEvent event, double before) {
+        child.window_before[event] = before;
+        child.window_after[event] = window_span();
       };
       fast_lio_test::beforeAnchorStep = [&](double end, fast_lio_test::AnchorFixtureState & fixture) {
         if (rebuild_trip_end > 0.0 && std::abs(end - rebuild_trip_end) < 1e-3) {
@@ -5742,41 +5730,36 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
         wait_for([&] { return seed_witness_count >= 1; }, "initial level seed did not write initial map");
 
         // (a) The IMU is silent from 1.26 to 2.76: longer than imu_gap_min_s and shorter than
-        // imu_coverage.max_gap_s, a gap the scan at [2.75, 2.80] bridges, and the end of the tilt reference. That
-        // scan sees the patch at x_base=14, floor no earlier scan wrote, before rest is proven
+        // imu_coverage.max_gap_s, a gap the scan at [2.75, 2.80] bridges, and a new start of the specific-force
+        // window. That scan sees the patch at x_base=14, floor no earlier scan wrote, before rest is proven
         // (parked_map_write.hpp): the patch goes into the map, and the scan at [2.85, 2.90] finds it there at the
-        // filter's attitude of the scan that wrote it. The twelve scans at rest over [2.85, 4.00] hold a whole 1.0 s
-        // window and bring the tilt reference back onto down.
-        const bool held_before_bridge = tiltReferenceFromDown().first;
+        // filter's attitude of the scan that wrote it. The scans at rest over [2.85, 4.00] run the window on.
+        const double window_before_bridge = window_span();
         publish_imu_range(2.76, 4.01, 0.0, false);
         const int before_bridge = completed_scans;
         publish_floor_scan(2.75, 0.05, 14.0f);
         wait_for([&] { return completed_scans > before_bridge; }, "bridged gap scan did not complete");
-        note_tilt_gone(kBridgedGap, held_before_bridge);
+        note_window(kBridgedGap, window_before_bridge);
         const Eigen::Quaterniond bridged_write_rot = filter_rot;
         match_scan(2.85, 14.0f, "the scan after the bridged gap found no rows on the patch that gap's scan wrote");
         child.max_bridged_normal_diff = normalsFromVertical(latest_rows, bridged_write_rot);
         rest_through(2.95, 3.95);
-        note_tilt_reanchored(kBridgedGap);
 
         // (b) The IMU is silent from 4.01 to 6.26, longer than imu_coverage.max_gap_s: the scan at [6.25, 6.30] is
-        // refused for it and the tilt reference ends again; the twelve scans at rest over [6.35, 7.50] bring it
-        // back. The body is proven at rest by now and writes nothing more to the map, so this gap is read on the
-        // tilt reference alone.
-        const bool held_before_gap = tiltReferenceFromDown().first;
+        // refused for it, and the window starts again. The body is proven at rest by now and writes nothing more to
+        // the map, so this gap is read on the window alone.
+        const double window_before_gap = window_span();
         publish_imu_range(6.26, 7.51, 0.0, false);
         publish_floor_scan(6.25);
         wait_for([&] { return gap_scans >= 1; }, "expected coverage gap scan");
-        note_tilt_gone(kCoverageGap, held_before_gap);
+        note_window(kCoverageGap, window_before_gap);
         rest_through(6.35, 7.45);
-        note_tilt_reanchored(kCoverageGap);
 
         // (c) A rebuild of the local map without a prior, at [7.55, 7.60], where the anchor-step hook sets the
-        // filter's attitude to a pitch of 0.18 rad on the level body: the rebuild ends the tilt reference, and the
-        // seed witness and the rebuilt map's normals carry the pitched attitude. No input put the filter there, so
-        // nothing follows but the twelve scans at rest over [7.75, 8.90], which bring the reference back onto down
-        // whatever the filter holds.
-        const bool held_before_rebuild = tiltReferenceFromDown().first;
+        // filter's attitude to a pitch of 0.18 rad on the level body: the seed witness and the rebuilt map's normals
+        // carry the pitched attitude. The window runs on through the rebuild: what it measures is the body's, not
+        // the map's.
+        const double window_before_rebuild = window_span();
         publish_imu_range(7.515, 8.91, 0.0, false);
         const int seeds_before_rebuild = seed_witness_count;
         rebuild_trip_end = 7.60;
@@ -5784,14 +5767,12 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
         publish_floor_scan(7.55);
         wait_for([&] { return completed_scans > before_rebuild; }, "rebuild scan did not complete");
         rebuild_trip_end = -1.0;
-        note_tilt_gone(kRebuild, held_before_rebuild);
+        note_window(kRebuild, window_before_rebuild);
         child.has_rebuild_seed_witness = (seed_witness_count > seeds_before_rebuild && latest_seed_gen >= 2);
         child.rebuild_witness_state_angle = latest_seed_rot.angularDistance(filter_rot);
         match_scan(7.65, 2.0f, "post-rebuild match scan produced no H-model rows");
         child.max_rebuild_pitched_diff = normalsFromVertical(latest_rows, rebuild_pitch_rot);
         child.max_rebuild_witness_diff = normalsFromVertical(latest_rows, latest_seed_rot);
-        rest_through(7.75, 8.85);
-        note_tilt_reanchored(kRebuild);
       }
 
       if (subject)
@@ -5866,8 +5847,8 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
 
 // The map takes every scan at the filter's own attitude. A pending seed and a rebuilt seed carry state_point.rot in
 // their normals and their witness where the accelerometer shows another vertical, and so does the floor the scan
-// that bridges a gap writes, where the body at rest leaves the two no room to differ. The tilt reference beside the
-// filter ends at a bridged gap, at a coverage gap and at the rebuild, and a second at rest brings it back onto down.
+// that bridges a gap writes, where the body at rest leaves the two no room to differ. The specific-force window of
+// the gravity alignment starts afresh at a bridged gap and at a coverage gap, and runs on through the rebuild.
 TEST(AnchorLifecycleInputs, PendingRelocalizationSeedAndCoverageGapKeepTiltInsertionConsistent)
 {
   ASSERT_TRUE(writePriorMap(priorMapPath()));
@@ -5883,12 +5864,13 @@ TEST(AnchorLifecycleInputs, PendingRelocalizationSeedAndCoverageGapKeepTiltInser
   EXPECT_LT(gap.rebuild_witness_state_angle, 1e-3);
   EXPECT_LT(gap.max_rebuild_pitched_diff, 0.02);
   EXPECT_LT(gap.max_rebuild_witness_diff, 0.02);
-  for (const TiltEvent event : {kBridgedGap, kRebuild, kCoverageGap}) {
-    SCOPED_TRACE("tilt event " + std::to_string(event));
-    EXPECT_TRUE(gap.tilt_held_before[event]);
-    EXPECT_TRUE(gap.tilt_gone_after[event]);
-    EXPECT_LT(gap.tilt_reanchor_angle[event], 1e-3);
-  }
+  // After a gap the window holds no more than the samples of the event's 0.05 s scan past the gap; the window the
+  // coverage gap ended had run over the second at rest since the bridged one.
+  EXPECT_LT(gap.window_after[kBridgedGap], 0.05);
+  EXPECT_GT(gap.window_before[kCoverageGap], 1.0);
+  EXPECT_LT(gap.window_after[kCoverageGap], 0.05);
+  EXPECT_GT(gap.window_before[kRebuild], 1.0);
+  EXPECT_GT(gap.window_after[kRebuild], gap.window_before[kRebuild]);
 }
 
 // Missing evidence, an expired/non-finite newest causal sample, or only another epoch inside the freshness window is
@@ -8776,6 +8758,9 @@ constexpr double kAgreementRamp = 1.0;         // s
 // its range squared), and the cap on a stretch ends each one, so that the full update takes its turn as well.
 constexpr double kAgreementConsiderBelowInfo = static_cast<double>(kScanPoints) * 10.0 * 10.0;  // m^2
 constexpr double kAgreementConsiderStretch = 0.5;                                               // s
+// The specific-force windows run back to back from the IMU's initialisation, and the first one holds the scans
+// before the map's seed, which say nothing of rest. Half a second, so that each rest holds whole windows at rest.
+constexpr double kAgreementGravityWindow = 0.5;  // s
 // Up to the first update attached to two keyframes the two covariances part by the rounding of their steps: below
 // 1e-13 where this was measured (x86_64, -O1), with room here for a build that contracts or orders them otherwise.
 constexpr double kAgreementCovarianceTolerance = 1e-12;
@@ -8822,6 +8807,7 @@ struct ExportAgreementResult
   int moving_two_keyframes = 0;        ///< scans under way whose pose update was attached to two keyframes or more
   int considered = 0;                  ///< scans whose update left roll and pitch to the gyro
   int levelled = 0;                    ///< stationary gravity alignments
+  int zero_rate = 0;                   ///< gyro bias measurements of windows at rest
   int wheel_updates = 0;
   int zero_velocity = 0;  ///< zero-velocity writes on a healthy scan at rest
   int post_steps = 0;     ///< followed scans on which something moved the covariance after the lidar update
@@ -8932,7 +8918,7 @@ private:
     Scenario cfg = baseParams("export_agreement_node", false);
     for (const auto & parameter : {rclcpp::Parameter("publish.frontend_clock_domain", kAgreementClockDomain),
                                    rclcpp::Parameter("gravity_align_en", true),
-                                   rclcpp::Parameter("gravity_align_window_s", 1.0),
+                                   rclcpp::Parameter("gravity_align_window_s", kAgreementGravityWindow),
                                    rclcpp::Parameter("lidar_consider_rp_en", true),
                                    rclcpp::Parameter("lidar_consider_rp_min_info", kAgreementConsiderBelowInfo),
                                    rclcpp::Parameter("lidar_consider_rp_max_s", kAgreementConsiderStretch),
@@ -8962,6 +8948,7 @@ private:
     };
     fast_lio_test::afterKalmanChannel = [this](const char * channel, double) {
       levelled_ += std::strcmp(channel, "gravity") == 0 ? 1 : 0;
+      zero_rate_ += std::strcmp(channel, "zero_rate") == 0 ? 1 : 0;
       wheel_updates_ += std::strcmp(channel, "wheel") == 0 ? 1 : 0;
     };
     fast_lio_test::afterExportCompanionScan = [this](const fast_lio_test::ExportCompanionScan & seen) {
@@ -9149,6 +9136,7 @@ private:
     }
     out.considered = static_cast<int>(considered_.size());
     out.levelled = levelled_;
+    out.zero_rate = zero_rate_;
     out.wheel_updates = wheel_updates_;
     out.zero_velocity = zero_velocity_;
     out.asked = asked_;
@@ -9190,6 +9178,7 @@ private:
   int published_ = 0;
   int zero_velocity_ = 0;
   int levelled_ = 0;
+  int zero_rate_ = 0;
   int wheel_updates_ = 0;
   std::set<double> considered_;
   std::vector<fast_lio_test::ExportCompanionScan> scans_;
@@ -9262,10 +9251,10 @@ ExportAgreementResult runExportAgreementChild()
 
 // The export companion takes every step the main filter takes. Over a body that rests, drives across keyframes and
 // rests again, with the wheel update, the zero-velocity write, the roll/pitch consider and the stationary gravity
-// alignment each taking their turn, its live covariance is the filter's own from the seed to the last scan: to
-// the rounding of the steps while an update is attached to one keyframe, the wheel update among them, and to the
-// rounding of the shared-voxel products from there on. Every relative a consumer is given meanwhile, on a thread
-// beside the scan thread, names a known stochastic relationship.
+// alignment with its gyro bias measurement each taking their turn, its live covariance is the filter's own from the
+// seed to the last scan: to the rounding of the steps while an update is attached to one keyframe, the wheel update
+// among them, and to the rounding of the shared-voxel products from there on. Every relative a consumer is given
+// meanwhile, on a thread beside the scan thread, names a known stochastic relationship.
 TEST(AnchorLifecycleExport, TheCompanionCovarianceIsTheFiltersThroughEveryStepOfADrive)
 {
   const ExportAgreementResult run = runExportAgreementChild();
@@ -9282,6 +9271,7 @@ TEST(AnchorLifecycleExport, TheCompanionCovarianceIsTheFiltersThroughEveryStepOf
   EXPECT_GT(run.considered, 0);
   EXPECT_LT(run.considered, run.followed) << "no update estimated roll and pitch";
   EXPECT_GE(run.levelled, 2) << "one stationary gravity alignment per rest";
+  EXPECT_GE(run.zero_rate, 2) << "one gyro bias measurement per rest";
   EXPECT_GT(run.wheel_updates, 0);
   EXPECT_GT(run.zero_velocity, 0);
   EXPECT_GT(run.post_steps, 0);

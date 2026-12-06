@@ -3196,6 +3196,76 @@ TEST(FrontendPipelineContract, KalmanChannelsLidarRowsEndWithThePosteriorVelocit
   EXPECT_EQ(actual, expected);
 }
 
+// After rot_obs_rp_min a kalman_channels.csv row gives the gain on the gyro bias and, on a lidar row, the rotation
+// block of the scan's normal equations with its shared pose error in them, as ascending eigenvalues, and the clusters
+// that formed them. The row has 102 columns and still ends with the velocity block.
+TEST(FrontendPipelineContract, KalmanChannelsLidarRowsCarryTheScansRotationInformation)
+{
+  Scenario scenario = matchScenario();
+  scenario.name = "kalman_rotation_information";
+  scenario.kalman = true;
+  setParam(scenario, rclcpp::Parameter("diagnostics.kalman_channel_enable", true));
+  const ChildRun run = runScenario(scenario);
+  ASSERT_TRUE(run.ok()) << run.describe();
+
+  std::string text;
+  const std::string path = std::string(FASTLIO_CONTRACT_RESULTS) + "/frontend_contract/" + kFixture + "/" +
+                           scenario.name + ".dump/kalman_channels.csv";
+  ASSERT_TRUE(readFile(path, &text)) << path;
+  const auto fields = [](const std::string & line) {
+    std::vector<std::string> out;
+    std::istringstream in(line);
+    for (std::string field; std::getline(in, field, ',');)
+      out.push_back(field);
+    return out;
+  };
+  const auto lines = splitLines(text);
+  ASSERT_FALSE(lines.empty());
+  const auto header = fields(lines.front());
+  EXPECT_EQ(header.size(), 102U);
+  EXPECT_EQ(header.back(), "p_vel_zz");
+  const std::vector<std::string> names = {
+    "rot_obs_rp_min", "gain_bg", "g_rot_eig0", "g_rot_eig1", "g_rot_eig2", "cluster_count"};
+  const auto first = std::find(header.begin(), header.end(), names.front());
+  ASSERT_GE(header.end() - first, static_cast<std::ptrdiff_t>(names.size()));
+  EXPECT_EQ(std::vector<std::string>(first, first + static_cast<std::ptrdiff_t>(names.size())), names);
+  const auto gain = static_cast<std::size_t>(first - header.begin()) + 1;
+  const auto column = [&header](const char * name) {
+    return static_cast<std::size_t>(std::find(header.begin(), header.end(), name) - header.begin());
+  };
+  const std::size_t channel = column("channel");
+  const std::size_t valid = column("valid");
+  ASSERT_LT(channel, header.size());
+  ASSERT_LT(valid, header.size());
+  // A lidar row whose update solved (valid) carries that scan's rotation information and the clusters behind it; a
+  // lidar row without a solve has no eigenvalues (nan) and no clusters (0); every other channel's row carries nan in
+  // all four. The gyro bias gain is a number on every row.
+  std::size_t solved_lidar_rows = 0;
+  for (std::size_t i = 1; i < lines.size(); ++i) {
+    const auto row = fields(lines[i]);
+    ASSERT_EQ(row.size(), header.size()) << "row " << i << ": " << lines[i];
+    std::vector<double> values;
+    for (std::size_t k = gain; k < gain + names.size() - 1; ++k)
+      values.push_back(std::strtod(row[k].c_str(), nullptr));
+    EXPECT_TRUE(std::isfinite(values[0])) << "gain_bg on row " << i << ": " << lines[i];
+    const bool lidar = row[channel] == "lidar";
+    const bool solved = lidar && row[valid] == "1";
+    for (std::size_t k = 1; k < 4; ++k)
+      EXPECT_EQ(std::isfinite(values[k]), solved) << names[k + 1] << " on row " << i << ": " << lines[i];
+    EXPECT_EQ(std::isfinite(values[4]), lidar) << "cluster_count on row " << i << ": " << lines[i];
+    if (!solved) {
+      if (lidar)
+        EXPECT_EQ(values[4], 0.0) << "row " << i;
+      continue;
+    }
+    ++solved_lidar_rows;
+    EXPECT_LE(values[1], values[2]) << "row " << i;
+    EXPECT_LE(values[2], values[3]) << "row " << i;
+    EXPECT_GE(values[4], 1.0) << "row " << i;
+  }
+  EXPECT_GT(solved_lidar_rows, 0U);
+}
+
 // The pipeline driver fixes its IMU grid/rates, and its wheel samples are zeros for the static evidence with the
 // wheel update off. Exercise the pure MeasureGroup input conversion used by updateWheelSpeed with real timestamped ROS
 // messages, without adding a stand-in node hook.

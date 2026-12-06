@@ -679,3 +679,231 @@ TEST(ImuTiltReference, ScanBoundaryIntegrationAlignsForceAndLegVelocityHorizons)
   split.propagateScan(h, std::vector<fast_lio::ImuTiltSample>{s1});
   EXPECT_LE((unsplit.covariance() - split.covariance()).lpNorm<Eigen::Infinity>(), 1e-15);
 }
+
+namespace
+{
+using fast_lio::ImuSpecificForceWindow;
+using fast_lio::SpecificForceClosure;
+using fast_lio::SpecificForceEdge;
+using fast_lio::SpecificForceWindowParams;
+
+// The gravity of the walks below, world frame.
+const Eigen::Vector3d kWorldGravity(0.0, 0.0, -fast_lio::G_m_s2);
+// The leg edges' velocity variance, (m/s)^2: the M20's lateral sigma of 0.15 m/s.
+constexpr double kEdgeVariance = 0.15 * 0.15;
+constexpr int kWindowSteps = kImuHz;  // one second
+
+// A walk as the filter's steps take it: the attitude turns by the gyro's rate over each step, and the world velocity
+// changes by the specific force turned by the step's midpoint attitude, gravity added. The readings are the ones
+// that make that exact, so the trapezoid's error is in none of them: whatever the window leaves of the vertical is
+// its own.
+struct WindowWalk
+{
+  std::vector<Eigen::Vector3d> forces;                       // m/s^2, body frame, without bias
+  Eigen::Vector3d rate = Eigen::Vector3d::Zero();            // rad/s, body frame
+  Eigen::Matrix3d end_attitude;                              // body to world at the window's end
+  Eigen::Vector3d start_velocity = Eigen::Vector3d::Zero();  // the IMU point's, body frame
+  Eigen::Vector3d end_velocity = Eigen::Vector3d::Zero();
+
+  Eigen::Vector3d endVertical() const { return -(end_attitude.transpose() * kWorldGravity).normalized(); }
+};
+
+template<typename BodyVelocity>
+WindowWalk walk(const Eigen::Matrix3d & start, const Eigen::Vector3d & rate, const BodyVelocity & velocity)
+{
+  const double turn_rate = rate.norm();
+  const Eigen::Vector3d axis = turn_rate > 0.0 ? Eigen::Vector3d(rate / turn_rate) : Eigen::Vector3d::UnitZ();
+  const auto attitude = [&](double t) -> Eigen::Matrix3d {
+    return start * Eigen::AngleAxisd(turn_rate * t, axis);
+  };
+  WindowWalk w;
+  w.rate = rate;
+  for (int k = 0; k < kWindowSteps; ++k) {
+    const double t0 = k * kDt;
+    const double t1 = (k + 1) * kDt;
+    const Eigen::Vector3d change = attitude(t1) * velocity(t1) - attitude(t0) * velocity(t0);
+    w.forces.push_back(attitude(t0 + 0.5 * kDt).transpose() * (change / kDt - kWorldGravity));
+  }
+  w.end_attitude = attitude(kWindowSteps * kDt);
+  w.start_velocity = velocity(0.0);
+  w.end_velocity = velocity(kWindowSteps * kDt);
+  return w;
+}
+
+// The window over the walk, its edges the legs' velocity times leg_scale, the readings with the biases in them.
+SpecificForceClosure closeWindow(const WindowWalk & w,
+                                 double leg_scale,
+                                 const Eigen::Vector3d & accel_bias = kZero,
+                                 const Eigen::Vector3d & gyro_bias = kZero)
+{
+  ImuSpecificForceWindow window;
+  window.restart({leg_scale * w.start_velocity, kEdgeVariance, true});
+  window.openScan();
+  for (const Eigen::Vector3d & force : w.forces)
+    window.accumulateSubstep(w.rate, w.rate + gyro_bias, force + accel_bias, kDt);
+  window.noteScan(false);
+  SpecificForceWindowParams params;
+  params.lin_accel_comp = true;
+  return window.evaluateClosure({leg_scale * w.end_velocity, kEdgeVariance, true}, params);
+}
+
+// Walking up a 10 degree slope at 1 m/s and turning about the slope's normal at 25 deg/s: a centripetal 0.436 m/s^2,
+// and a gravity that turns in the body frame as the heading on the slope changes.
+WindowWalk turnOnASlope()
+{
+  const Eigen::Matrix3d on_slope(Eigen::AngleAxisd(-10.0 * M_PI / 180.0, Eigen::Vector3d::UnitY()));
+  return walk(
+    on_slope, Eigen::Vector3d(0.0, 0.0, 25.0 * M_PI / 180.0), [](double) { return Eigen::Vector3d(1.0, 0.0, 0.0); });
+}
+
+// The same slope walked straight, the gait surging 0.2 m/s about 1 m/s at 2 Hz: the window spans two strides.
+WindowWalk straightUpASlope()
+{
+  const Eigen::Matrix3d on_slope(Eigen::AngleAxisd(-10.0 * M_PI / 180.0, Eigen::Vector3d::UnitY()));
+  return walk(
+    on_slope, kZero, [](double t) { return Eigen::Vector3d(1.0 + 0.2 * std::sin(4.0 * M_PI * t), 0.0, 0.0); });
+}
+
+// Dense, correlated and positive definite, with variances near `scale`.
+Eigen::Matrix<double, state_ikfom::DOF, state_ikfom::DOF> correlatedCovariance(double scale)
+{
+  Eigen::Matrix<double, state_ikfom::DOF, state_ikfom::DOF> lower =
+    Eigen::Matrix<double, state_ikfom::DOF, state_ikfom::DOF>::Zero();
+  for (int row = 0; row < state_ikfom::DOF; ++row) {
+    lower(row, row) = 0.3 + 0.01 * row;
+    for (int col = 0; col < row; ++col)
+      lower(row, col) = 0.035 * std::sin(1.0 + row + 2.0 * col);
+  }
+  return scale * lower * lower.transpose();
+}
+}  // namespace
+
+// The window carries every reading into the body frame at its end by the gyro's own rotation and takes off the
+// linear acceleration of the legs' two edges: what is left is gravity and the bias, J b_a - R^T g, exactly. A mean of
+// the readings in the body frame of each instant is degrees off on the same walk.
+TEST(ImuSpecificForceWindow, ATurnOnASlopeLeavesTheVerticalAndTheBiasExactly)
+{
+  const WindowWalk w = turnOnASlope();
+  const Eigen::Vector3d vertical = w.endVertical();
+  Eigen::Vector3d body_mean = kZero;
+  for (const Eigen::Vector3d & force : w.forces)
+    body_mean += force / static_cast<double>(w.forces.size());
+  ASSERT_GT(angle(body_mean, vertical), 0.3 * M_PI / 180.0);
+
+  const SpecificForceClosure plain = closeWindow(w, 1.0);
+  ASSERT_TRUE(plain.valid);
+  EXPECT_FALSE(plain.all_static);
+  EXPECT_LT(angle(plain.up, vertical), 1e-12);
+  EXPECT_GT(plain.linear_acceleration.norm(), 0.4);  // the centripetal part, 0.436 m/s^2
+
+  // With biases in the readings: the gyro's leaves the rotation alone, and the accelerometer's stands in the net
+  // force through the window's mean of the rotation it rode through.
+  const Eigen::Vector3d accel_bias(0.03, -0.02, 0.05);
+  const SpecificForceClosure biased = closeWindow(w, 1.0, accel_bias, Eigen::Vector3d(0.004, -0.003, 0.002));
+  ASSERT_TRUE(biased.valid);
+  const Eigen::Vector3d net = biased.bias_map * accel_bias - w.end_attitude.transpose() * kWorldGravity;
+  EXPECT_LT(angle(biased.up, net), 1e-12);
+  S2 gravity(kWorldGravity);
+  Eigen::Matrix<double, 3, 2> tangent;
+  const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+  gravity.S2_Mx(tangent, no_step);
+  const fast_lio::SpecificForceDirectionModel model =
+    fast_lio::specificForceDirectionModel(w.end_attitude, kWorldGravity, accel_bias, tangent, biased.bias_map);
+  EXPECT_LT(angle(biased.up, model.predicted), 1e-12);
+  EXPECT_GT((biased.bias_map - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(), 0.1);  // the turn is in J
+}
+
+// On a straight stretch whose edges walk at one speed, any constant scale of the legs' speed cancels in the difference
+// of the edges: legs that read half or twice the speed leave the vertical where true ones do.
+TEST(ImuSpecificForceWindow, AConstantLegScaleCancelsOnAStraightStretch)
+{
+  const WindowWalk w = straightUpASlope();
+  for (const double leg_scale : {1.0, 0.5, 2.0}) {
+    const SpecificForceClosure closure = closeWindow(w, leg_scale);
+    ASSERT_TRUE(closure.valid) << leg_scale;
+    EXPECT_LT(angle(closure.up, w.endVertical()), 1e-12) << leg_scale;
+  }
+}
+
+// The walking update's rows are the derivative of the window's predicted direction, (J b_a - R^T g) / |...|, over
+// the filter's own boxplus: a right perturbation of the attitude, a step of the bias, a step along the gravity's
+// tangent basis. Nothing else moves it.
+TEST(ImuSpecificForceWindow, TheRowsAreThePredictedDirectionsDerivativeOverTheFiltersTangent)
+{
+  const Eigen::Matrix3d bias_map = closeWindow(turnOnASlope(), 1.0).bias_map;
+  const state_ikfom state = restState(leaningAttitude(), leaningGravity(), Eigen::Vector3d(0.3, -0.2, 0.5));
+  const auto predicted = [&bias_map](const state_ikfom & at) -> Eigen::Vector3d {
+    const Eigen::Vector3d bias = at.ba;
+    return (bias_map * bias - at.rot.toRotationMatrix().transpose() * at.grav.get_vect()).normalized();
+  };
+  const fast_lio::StationaryGravityRows rows = fast_lio::specificForceRows(state, bias_map);
+  EXPECT_LE((rows.predicted - predicted(state)).norm(), 1e-15);
+  // Central differences: the step's square bounds what they leave out, the rounding over the step what they add.
+  constexpr double step = 1e-5;
+  for (int column = 0; column < state_ikfom::DOF; ++column) {
+    Eigen::Matrix<double, state_ikfom::DOF, 1> delta = Eigen::Matrix<double, state_ikfom::DOF, 1>::Zero();
+    delta(column) = step;
+    state_ikfom ahead = state;
+    state_ikfom behind = state;
+    ahead.boxplus(delta);
+    behind.boxplus(delta, -1.0);
+    const Eigen::Vector3d numeric = (predicted(ahead) - predicted(behind)) / (2.0 * step);
+    EXPECT_LE((rows.jacobian.col(column) - numeric).lpNorm<Eigen::Infinity>(), 10.0 * step * step)
+      << "column " << column;
+  }
+}
+
+// Under way the window corrects the attitude and what is tied to it, and only considers the accelerometer bias and
+// the gravity's direction: their rows of the gain are zero, so they keep their estimate and their variance, while
+// the innovation still counts their uncertainty. The covariance is the Joseph step of the gain applied, carried
+// into the tangent at the corrected state.
+TEST(ImuSpecificForceWindow, AWalkingWindowConsidersTheBiasAndTheGravity)
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+  using Delta = Filter::vectorized_state;
+  constexpr int kExtrinsicRotation = decltype(state_ikfom::offset_R_L_I)::IDX;
+  const Eigen::Matrix3d bias_map = closeWindow(turnOnASlope(), 1.0).bias_map;
+  state_ikfom before = restState(leaningAttitude(), leaningGravity(), Eigen::Vector3d(0.03, -0.02, 0.05));
+  Cov prior = correlatedCovariance(0.01);
+  const fast_lio::StationaryGravityRows rows = fast_lio::specificForceRows(before, bias_map);
+  const Eigen::Matrix<double, Eigen::Dynamic, state_ikfom::DOF> H = rows.jacobian;
+  const Eigen::VectorXd residual = Eigen::Vector3d(1.5e-3, -2.0e-3, 0.5e-3);
+  const Eigen::VectorXd noise = Eigen::Vector3d::Constant(4e-6);
+  Delta gain_rows = Delta::Ones();
+  gain_rows.segment<3>(kAccelBias).setZero();
+  gain_rows.segment<2>(kGravity).setZero();
+
+  Filter filter;
+  filter.change_x(before);
+  filter.change_P(prior);
+  filter.update_simple_consider(H, residual, noise, gain_rows);
+  const state_ikfom after = filter.get_x();
+  EXPECT_LT((Eigen::Vector3d(after.ba) - Eigen::Vector3d(before.ba)).norm(), 1e-16);
+  Eigen::Matrix<double, 2, 1> gravity_step;
+  after.grav.boxminus(gravity_step, before.grav);
+  EXPECT_LT(gravity_step.norm(), 1e-16);
+
+  // The dense Schmidt-Kalman step: the gain with the considered rows zeroed, the Joseph form, and the reset into the
+  // tangent at the corrected state, A(dx)^T on each rotation (the gravity's correction is zero, so is its reset).
+  const Eigen::MatrixXd innovation = H * prior * H.transpose() + noise.asDiagonal().toDenseMatrix();
+  const Eigen::Matrix<double, state_ikfom::DOF, Eigen::Dynamic> gain =
+    gain_rows.asDiagonal() * innovation.ldlt().solve(H * prior).transpose();
+  const Delta correction = gain * residual;
+  ASSERT_GT(correction.segment<3>(kRotation).norm(), 1e-4);  // the attitude is corrected
+  const Cov keep = Cov::Identity() - gain * H;
+  const Cov joseph = keep * prior * keep.transpose() + gain * noise.asDiagonal() * gain.transpose();
+  Cov reset = Cov::Identity();
+  for (const int rotation : {kRotation, kExtrinsicRotation}) {
+    const MTK::vect<3, double> turn = correction.segment<3>(rotation);
+    reset.block<3, 3>(rotation, rotation) = MTK::A_matrix(turn).transpose();
+  }
+  const Cov expected = reset * joseph * reset.transpose();
+  EXPECT_LT((filter.get_P() - expected).cwiseAbs().maxCoeff(), 1e-14);
+  // A considered state keeps its variance: exactly for the bias, whose reset is the identity, and for the gravity
+  // to the rounding of its direction's tangent transport Nx Mx.
+  const Eigen::Matrix3d bias_after = filter.get_P().block<3, 3>(kAccelBias, kAccelBias);
+  EXPECT_TRUE((bias_after.array() == prior.block<3, 3>(kAccelBias, kAccelBias).array()).all());
+  const Eigen::Matrix2d gravity_after = filter.get_P().block<2, 2>(kGravity, kGravity);
+  EXPECT_LT((gravity_after - prior.block<2, 2>(kGravity, kGravity)).cwiseAbs().maxCoeff(), 1e-16);
+}

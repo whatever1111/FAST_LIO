@@ -476,6 +476,18 @@ public:
 #endif
   }
 
+  // One prediction step whose transition and step noise the caller holds in closed form: the state moves by the
+  // process model over dt, the covariance by exactly P = transition P transition^T + step_noise. Both are kept
+  // for whoever follows this covariance (predict_transition(), predict_step_noise()).
+  void predict_exact_step(double dt, const input & i_in, const cov & transition, const cov & step_noise)
+  {
+    const flatted_state f_ = f(x_, i_in);
+    x_.oplus(f_, dt);
+    F_x1 = transition;
+    predict_noise_ = step_noise;
+    P_ = (transition * P_ * transition.transpose() + step_noise).eval();
+  }
+
   // iterated error state EKF update for measurement as a manifold.
   void update_iterated(measurement & z, measurementnoisecovariance & R)
   {
@@ -2083,6 +2095,19 @@ public:
                      const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & R_diag,
                      UpdateDiagnostics * diagnostics = nullptr)
   {
+    update_simple_consider(H, r, R_diag, vectorized_state::Ones(), diagnostics);
+  }
+
+  // update_simple() as a consider (Schmidt-Kalman) update. gain_rows scales each state's row of the gain: 1 for
+  // a state the measurement corrects, 0 for one whose uncertainty it only takes into account. The innovation
+  // covariance is the full H P H^T + R either way, and the covariance takes the Joseph step of the gain that was
+  // applied, so a considered state keeps its estimate and its variance while its correlations follow the others.
+  void update_simple_consider(const Eigen::Matrix<scalar_type, Eigen::Dynamic, n> & H,
+                              const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & r,
+                              const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & R_diag,
+                              const vectorized_state & gain_rows,
+                              UpdateDiagnostics * diagnostics = nullptr)
+  {
     int m = H.rows();
     if (diagnostics != nullptr) {
       *diagnostics = UpdateDiagnostics();
@@ -2097,7 +2122,7 @@ public:
     Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> S = H * P_ * H.transpose();
     for (int i = 0; i < m; i++)
       S(i, i) += R_diag(i);
-    Eigen::Matrix<scalar_type, n, Eigen::Dynamic> K = P_ * H.transpose() * S.inverse();
+    Eigen::Matrix<scalar_type, n, Eigen::Dynamic> K = gain_rows.asDiagonal() * (P_ * H.transpose() * S.inverse());
     vectorized_state dx = K * r;
     if (diagnostics != nullptr) {
       diagnostics->last_dx = dx;
@@ -2200,9 +2225,12 @@ public:
 
   const state & get_x() const { return x_; }
   const cov & get_P() const { return P_; }
-  /// The last predict() over dt: P = F P F^T + (dt G) Q (dt G)^T with this F and this G.
+  /// The last predict() over dt: P = F P F^T + (dt G) Q (dt G)^T with this F and this G. After
+  /// predict_exact_step() the transition is the one it was given.
   const cov & predict_transition() const { return F_x1; }
   const Matrix<scalar_type, n, process_noise_dof> & predict_noise_gain() const { return f_w_final; }
+  /// The step noise of the last predict_exact_step().
+  const cov & predict_step_noise() const { return predict_noise_; }
 
   /// Consider (Schmidt-Kalman) update for the rotation block at `index`: the next
   /// update_iterated_dyn_share_modified() applies `keep` to the rotation rows of its gain (u uᵀ keeps yaw only),
@@ -2229,6 +2257,7 @@ private:
   spMt f_x_2;
   cov F_x1 = cov::Identity();
   Matrix<scalar_type, n, process_noise_dof> f_w_final = Matrix<scalar_type, n, process_noise_dof>::Zero();
+  cov predict_noise_ = cov::Zero();
   cov F_x2 = cov::Identity();
   cov L_ = cov::Identity();
 

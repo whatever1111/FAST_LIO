@@ -238,7 +238,8 @@ struct FrontendParams
 
   // The profile's calibration ledger as the launch passes it (fe_calibration_ledger.*). The front end uses the
   // digest: while the lidar extrinsic is held fixed, the Export Contract v2 producer names that calibration as
-  // the one its export is sensitive to. The scales are the consumer's to weigh that sensitivity with.
+  // the one its export is sensitive to. The scales are the consumer's to weigh that sensitivity with, except the
+  // head's time offset sigma tau_s: the deskew turns every point of a scan by it (scan_coherent_pose_noise.hpp).
   struct CalibrationLedger
   {
     bool present = false;

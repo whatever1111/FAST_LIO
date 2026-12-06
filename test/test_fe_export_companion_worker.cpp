@@ -5,15 +5,23 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace
@@ -88,6 +96,43 @@ CompanionConfig config(bool liveSourcesWitnessed)
   return cfg;
 }
 
+// The calibration ledger's seven parameter columns as the front end lays them out (frontend_export_witness.cpp):
+// the primary head's extrinsic, then its time offset, both linearized at one ledger.
+constexpr int kLedgerCols = 7;
+constexpr int kExtrinsicCols = 6;
+constexpr std::uint16_t kTimeOffsetCol = 6;
+constexpr std::uint64_t kLedgerSeedOffset = 104729U;
+constexpr const char * kLedgerRefTag = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+lio_slam_core::ThetaLedgerConfig calibrationLedger()
+{
+  lio_slam_core::ThetaLedgerConfig ledger;
+  ledger.present = true;
+  ledger.refTag = kLedgerRefTag;
+  ledger.transSigmaM = 0.01;
+  ledger.rotSigmaDeg = 0.2;
+  ledger.tauSigmaS = 0.002;
+  return ledger;
+}
+
+CompanionConfig ledgerConfig()
+{
+  CompanionConfig cfg = config(true);
+  Hash256 digest{};
+  EXPECT_TRUE(parseHash256Hex(kLedgerRefTag, digest));
+  cfg.thetaLayout = makeFixedExtrinsicThetaLayout(digest, false, SourceRelationship::kKnown);
+  ThetaColumnGroup timeOffset;
+  timeOffset.kind = ThetaGroupKind::kHeadTimeOffset;
+  timeOffset.headIndex = fast_lio::kPrimaryHeadIndex;
+  timeOffset.colOffset = kTimeOffsetCol;
+  timeOffset.colDim = 1;
+  timeOffset.calibrationRef = makeLedgerCalibrationRef(ThetaGroupKind::kHeadTimeOffset, digest);
+  timeOffset.relationship = SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(timeOffset);
+  cfg.thetaCols = kLedgerCols;
+  return cfg;
+}
+
 /// The feed of the scan that ends at scanStampNs(scan); it depends on the scan index only.
 void fillScan(CompanionFeed & feed, int scan)
 {
@@ -122,15 +167,22 @@ void fillScan(CompanionFeed & feed, int scan)
   feed.write.useCompanionRelCovForRevisit = false;
 }
 
-/// One worker and the statuses it announced.
+/// One worker and the statuses it announced. With pairwisePath it writes the pairwise diagnostics there, weighed by
+/// calibrationLedger().
 struct Producer
 {
-  explicit Producer(bool threaded, bool liveSourcesWitnessed = true)
+  explicit Producer(bool threaded, bool liveSourcesWitnessed = true) : Producer(threaded, config(liveSourcesWitnessed))
+  {}
+
+  Producer(bool threaded, const CompanionConfig & cfg, const std::string & pairwisePath = {})
   {
-    worker.configure(config(liveSourcesWitnessed), kBootId, [this](const CompanionStatus & status) {
+    worker.configure(cfg, kBootId, [this](const CompanionStatus & status) {
       const std::lock_guard<std::mutex> lock(mutex);
       statuses.push_back(status);
     });
+    if (!pairwisePath.empty()) {
+      EXPECT_TRUE(worker.writePairwiseDiagnostics(pairwisePath, calibrationLedger())) << pairwisePath;
+    }
     if (threaded) {
       worker.start();
     }
@@ -141,6 +193,14 @@ struct Producer
     auto feed = worker.acquireFeed(CompanionFeedKind::kScan);
     fillScan(*feed, index);
     feed->lost = lost;
+    worker.submit(std::move(feed));
+  }
+
+  template<typename Fill>
+  void scanWith(int index, const Fill & fill)
+  {
+    auto feed = worker.acquireFeed(CompanionFeedKind::kScan);
+    fill(*feed, index);
     worker.submit(std::move(feed));
   }
 
@@ -747,6 +807,276 @@ TEST(CompanionWorkerTest, LostAndARebuiltMapEndTheEpochAndAreAnnouncedAtOnce)
   EXPECT_EQ(rebuilt.health, FrontendHealth::kHealthy);
   EXPECT_EQ(rebuilt.exportEpoch, 3U);
   EXPECT_EQ(rebuilt.oldestCheckpointNs, scanStampNs(kFirstPinScan + 3));
+}
+
+/// The scan's feed for the ledger's columns: the extrinsic moves the live state through every step, the time offset
+/// through none, as it moves the endpoints alone; a map write carries the endpoint's own sensitivity.
+void fillLedgerScan(CompanionFeed & feed, int scan)
+{
+  fillScan(feed, scan);
+  std::mt19937_64 rng(kSeed + kLedgerSeedOffset + static_cast<std::uint64_t>(scan) * kScanSeedStride);
+  for (ImuSubstepRecord & sub : feed.imu.substeps) {
+    sub.bThetaStep = Eigen::MatrixXd::Zero(kDim, kLedgerCols);
+    sub.bThetaStep.leftCols(kExtrinsicCols) = randomMatrix(rng, kDim, kExtrinsicCols, kTransitionScale);
+  }
+  feed.write.lWriteTheta.setZero(kPoseTangentDim, kLedgerCols);
+  feed.write.lWriteTheta.col(kTimeOffsetCol) = feed.endpoint.timeJacobianOdom;
+}
+
+/// A scan of the body at rest where it stood at the end of scan `rest`: the steps change the live state's
+/// covariance alone, and the time offset moves no endpoint.
+void fillRestScan(CompanionFeed & feed, int scan, int rest)
+{
+  fillLedgerScan(feed, scan);
+  const EndpointSummary still = endpointAt(scanStampNs(rest));
+  for (ImuSubstepRecord & sub : feed.imu.substeps) {
+    sub.phiStep.setIdentity();
+    sub.bThetaStep.setZero();
+    sub.pEndOdom = still.pOdomBase;
+    sub.qEndOdom = still.qOdomBase;
+    sub.timeJacobianEndOdom.setZero();
+  }
+  feed.endpoint.pOdomBase = still.pOdomBase;
+  feed.endpoint.qOdomBase = still.qOdomBase;
+  feed.endpoint.timeJacobianOdom.setZero();
+  feed.write.positionOdom = still.pOdomBase;
+  feed.write.rotationOdom = still.qOdomBase;
+  feed.write.lWriteTheta.setZero();
+}
+
+Eigen::Matrix3d rotationAt(std::int64_t ns)
+{
+  return endpointAt(ns).qOdomBase.normalized().toRotationMatrix();
+}
+
+/// The relative's attitude block in the earlier pose's body frame from the two poses' blocks in their own:
+/// aa - ab R^T - R ab^T + R bb R^T, with R = R_a^T R_b.
+Eigen::Matrix3d relativeAttitudeBlock(const Eigen::Matrix3d & aa,
+                                      const Eigen::Matrix3d & bb,
+                                      const Eigen::Matrix3d & ab,
+                                      const Eigen::Matrix3d & rel)
+{
+  return aa - ab * rel.transpose() - rel * ab.transpose() + rel * bb * rel.transpose();
+}
+
+double relativeError(const Eigen::MatrixXd & actual, const Eigen::MatrixXd & expected)
+{
+  return (actual - expected).cwiseAbs().maxCoeff() / expected.cwiseAbs().maxCoeff();
+}
+
+/// A file of this process in the tests' scratch directory: LIO_TEST_TMPDIR, else TMPDIR, else gtest's.
+std::string scratchFile(const std::string & name)
+{
+  const std::string own = std::to_string(::getpid()) + "_" + name;
+  for (const char * variable : {"LIO_TEST_TMPDIR", "TMPDIR"}) {
+    const char * dir = std::getenv(variable);
+    if (dir != nullptr && dir[0] != '\0') {
+      return std::string(dir) + "/" + own;
+    }
+  }
+  return ::testing::TempDir() + own;
+}
+
+std::vector<std::string> csvFields(const std::string & line)
+{
+  std::vector<std::string> fields;
+  std::stringstream text(line);
+  std::string field;
+  while (std::getline(text, field, ',')) {
+    fields.push_back(field);
+  }
+  return fields;
+}
+
+/// One row of pairwise_1s_cov.csv: its two stamps, status and source_state, and the 54 numbers after map_gen.
+struct PairwiseRow
+{
+  std::int64_t stampANs = 0;
+  std::int64_t stampBNs = 0;
+  std::string status;
+  std::string sourceState;
+  std::vector<double> numbers;
+
+  /// A symmetric block from its upper triangle at `at`, or a cross block from nine entries row by row.
+  Eigen::Matrix3d upper(std::size_t at) const
+  {
+    Eigen::Matrix3d m;
+    m << numbers[at], numbers[at + 1], numbers[at + 2], numbers[at + 1], numbers[at + 3], numbers[at + 4],
+      numbers[at + 2], numbers[at + 4], numbers[at + 5];
+    return m;
+  }
+  Eigen::Matrix3d full(std::size_t at) const
+  {
+    Eigen::Matrix3d m;
+    for (std::size_t row = 0; row < 3; ++row) {
+      for (std::size_t col = 0; col < 3; ++col) {
+        m(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(col)) = numbers[at + 3 * row + col];
+      }
+    }
+    return m;
+  }
+};
+
+// Where the blocks start among a row's numbers, in the header's order.
+constexpr std::size_t kPaa = 0, kPbb = 6, kPab = 12, kCaa = 21, kCbb = 27, kCab = 33, kSrel = 42, kScal = 48;
+
+struct PairwiseCsv
+{
+  std::vector<std::string> header;
+  std::vector<PairwiseRow> rows;
+};
+
+PairwiseCsv readPairwiseCsv(const std::string & path)
+{
+  constexpr double kNsPerSec = 1e9;
+  constexpr std::size_t kFirstNumber = 8;
+  PairwiseCsv csv;
+  std::ifstream in(path);
+  std::string line;
+  if (!std::getline(in, line)) {
+    return csv;
+  }
+  csv.header = csvFields(line);
+  while (std::getline(in, line)) {
+    const std::vector<std::string> fields = csvFields(line);
+    PairwiseRow row;
+    if (fields.size() != csv.header.size()) {
+      ADD_FAILURE() << "a row of " << fields.size() << " fields: " << line;
+      continue;
+    }
+    row.stampANs = std::llround(std::stod(fields[2]) * kNsPerSec);
+    row.stampBNs = std::llround(std::stod(fields[3]) * kNsPerSec);
+    row.status = fields[4];
+    row.sourceState = fields[5];
+    for (std::size_t i = kFirstNumber; i < fields.size(); ++i) {
+      row.numbers.push_back(std::stod(fields[i]));
+    }
+    csv.rows.push_back(row);
+  }
+  return csv;
+}
+
+// Under the ledger's seven columns, two endpoints of one pose at rest, of one sensitivity, relate through no
+// parameter: the time offset moves neither, and the rest cancels. Under way the time offset's column is the
+// relative's derivative along the motion of both ends, J_ab [v_a, R_a w_a; v_b, R_b w_b].
+TEST(CompanionWorkerTest, TheTimeOffsetColumnIsTheRelativesDerivativeAlongBothEndsMotion)
+{
+  constexpr int kLastMovingScan = 6;
+  constexpr int kFirstBase = 1;
+  constexpr int kSecondBase = 5;
+  constexpr int kRestBase = 8;
+  constexpr int kLastScan = 14;
+  Producer producer(false, ledgerConfig());
+  CompanionRequest first;
+  CompanionRequest second;
+  CompanionRequest rest;
+  for (int scan = 0; scan <= kLastScan; ++scan) {
+    if (scan <= kLastMovingScan) {
+      producer.scanWith(scan, fillLedgerScan);
+    } else {
+      producer.scanWith(scan, [](CompanionFeed & feed, int index) { fillRestScan(feed, index, kLastMovingScan); });
+    }
+    if (scan == kFirstBase) {
+      first = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(scan));
+    } else if (scan == kSecondBase) {
+      second = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(scan));
+    } else if (scan == kRestBase) {
+      rest = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(scan));
+    }
+  }
+  ASSERT_EQ(first.pin.error, PinError::kNone);
+  ASSERT_EQ(second.pin.error, PinError::kNone);
+  ASSERT_EQ(rest.pin.error, PinError::kNone);
+
+  const RelativeEvidenceV2 still = producer.toCurrent(rest.pin.receipt.pinHandleId).evidence;
+  ASSERT_EQ(still.availability, Availability::kAvailable);
+  ASSERT_EQ(still.jTheta.cols(), kLedgerCols);
+  EXPECT_LT(still.jTheta.cwiseAbs().maxCoeff(), 1e-15);
+
+  const RelativeEvidenceV2 walked =
+    producer.between(first.pin.receipt.pinHandleId, second.pin.receipt.pinHandleId).evidence;
+  ASSERT_EQ(walked.availability, Availability::kAvailable);
+  ASSERT_EQ(walked.jTheta.cols(), kLedgerCols);
+  const std::int64_t aNs = scanStampNs(kFirstBase);
+  const std::int64_t bNs = scanStampNs(kSecondBase);
+  const Eigen::Vector3d velocity(kSpeedMps, 0.0, 0.0);
+  const Eigen::Vector3d bodyRate(0.0, 0.0, kYawRateRadps);
+  Eigen::Matrix<double, 2 * kPoseTangentDim, 1> ends;
+  ends << velocity, rotationAt(aNs) * bodyRate, velocity, rotationAt(bNs) * bodyRate;
+  const Eigen::Matrix<double, kPoseTangentDim, 1> expected =
+    makeRelativePoseJacobian(rotationAt(aNs), endpointAt(aNs).pOdomBase, endpointAt(bNs).pOdomBase) * ends;
+  // At one world velocity and one yaw rate a common shift of both ends leaves the relative attitude and turns the
+  // chord between them by the yaw rate: the column's norm is |w| |p_b - p_a|.
+  const double chord = kSpeedMps * static_cast<double>(bNs - aNs) * kNsToSec;
+  ASSERT_NEAR(expected.norm(), kYawRateRadps * chord, 1e-12);
+  EXPECT_LT((walked.jTheta.col(kTimeOffsetCol) - expected).cwiseAbs().maxCoeff(), 1e-12);
+  // The extrinsic's columns carry what the steps gave the live state: the cancellation at rest is not of zeros.
+  EXPECT_GT(walked.jTheta.leftCols(kExtrinsicCols).cwiseAbs().maxCoeff(), 1e-6);
+}
+
+// Each scan the companion follows is related to its checkpoint a second before in pairwise_1s_cov.csv, by the
+// worker's own thread and without a slot, so every slot stays the export's consumers'. The poses' blocks are in their
+// own body frames and the relative's in the earlier one's, so the relative's follow from the poses' through
+// R_a^T R_b; and the relative is the one a consumer whose base was pinned at the checkpoint is given.
+TEST(CompanionWorkerTest, ThePairwiseDiagnosticsTakeNoSlotAndGiveWhatAPinnedBaseIsGiven)
+{
+  constexpr int kScans = 25;
+  constexpr int kLagScans = 10;
+  const std::string path = scratchFile("pairwise_1s_cov.csv");
+  {
+    Producer producer(true, ledgerConfig(), path);
+    for (int scan = 0; scan < kScans; ++scan) {
+      producer.scanWith(scan, fillLedgerScan);
+    }
+    producer.worker.drainPendingBeforeNextScan();
+    const EpochHealthSnapshot health = producer.worker.companion().queryEpochHealth();
+    EXPECT_EQ(health.activePinnedSlots, 0U);
+    EXPECT_EQ(health.activePinHandles, 0U);
+  }  // the worker's thread has ended and the file is closed
+  const PairwiseCsv csv = readPairwiseCsv(path);
+  std::remove(path.c_str());
+  ASSERT_EQ(csv.header, csvFields(fast_lio::kPairwiseCsvHeader));
+  ASSERT_EQ(csv.header.size(), 62U);
+  ASSERT_EQ(csv.rows.size(), static_cast<std::size_t>(kScans - kLagScans));
+  for (const PairwiseRow & row : csv.rows) {
+    ASSERT_EQ(row.status, "OK");
+    ASSERT_EQ(row.sourceState, "kKnown");
+    EXPECT_EQ(row.stampBNs - row.stampANs, kLagScans * kScanNs);
+    for (const double number : row.numbers) {
+      ASSERT_TRUE(std::isfinite(number)) << row.stampBNs;
+    }
+    const Eigen::Matrix3d rel = rotationAt(row.stampANs).transpose() * rotationAt(row.stampBNs);
+    EXPECT_LT(
+      relativeError(row.upper(kSrel), relativeAttitudeBlock(row.upper(kPaa), row.upper(kPbb), row.full(kPab), rel)),
+      1e-13)
+      << row.stampBNs;
+    EXPECT_LT(
+      relativeError(row.upper(kScal), relativeAttitudeBlock(row.upper(kCaa), row.upper(kCbb), row.full(kCab), rel)),
+      1e-13)
+      << row.stampBNs;
+  }
+
+  constexpr int kBaseScan = 12;
+  constexpr int kLatestScan = kBaseScan + kLagScans;
+  Producer pinned(false, ledgerConfig());
+  CompanionRequest base;
+  for (int scan = 0; scan <= kLatestScan; ++scan) {
+    pinned.scanWith(scan, fillLedgerScan);
+    if (scan == kBaseScan) {
+      base = pinned.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(scan));
+    }
+  }
+  ASSERT_EQ(base.pin.error, PinError::kNone);
+  const RelativeEvidenceV2 given = pinned.toCurrent(base.pin.receipt.pinHandleId).evidence;
+  ASSERT_EQ(given.availability, Availability::kAvailable);
+  const PairwiseRow & row = csv.rows[kLatestScan - kLagScans];
+  ASSERT_EQ(row.stampANs, scanStampNs(kBaseScan));
+  ASSERT_EQ(row.stampBNs, scanStampNs(kLatestScan));
+  EXPECT_LT(relativeError(row.upper(kSrel), given.sigmaStoch.bottomRightCorner<3, 3>()), 1e-13);
+  const std::optional<Eigen::MatrixXd> prior = lio_slam_core::ThetaLedgerProvider(calibrationLedger()).priorFor(given);
+  ASSERT_TRUE(prior.has_value());
+  const Eigen::MatrixXd attitude = given.jTheta.bottomRows<3>();
+  EXPECT_LT(relativeError(row.upper(kScal), attitude * *prior * attitude.transpose()), 1e-13);
 }
 
 }  // namespace

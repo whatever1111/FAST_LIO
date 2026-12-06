@@ -22,10 +22,10 @@
             blind: 4.0
 
         mapping:
-            acc_cov: 0.1
-            gyr_cov: 0.1
-            b_acc_cov: 0.0001
-            b_gyr_cov: 0.0001
+            acc_cov: 5.0e-4
+            gyr_cov: 5.0e-4
+            b_acc_cov: 5.0e-7
+            b_gyr_cov: 5.0e-7
             det_range:     260.0
             extrinsic_est_en:  true      # true: enable the online estimation of IMU-LiDAR extrinsic
             extrinsic_T: [ 0.05512, 0.02226, -0.0297 ]

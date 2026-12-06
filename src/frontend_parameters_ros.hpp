@@ -34,6 +34,7 @@ struct FrontendStartup
   std::string lid_topic, imu_topic, imu_input_type = "sensor_msgs", imu_bias_topic = "/fixposition/fpa/imubias";
   // continuous densities, always read: rad^2/s, m^2/s^3, rad^2/s^3, m^2/s^5 (frontend_parameter_specs_imu.hpp)
   double gyr_cov = 0.0, acc_cov = 0.0, b_gyr_cov = 0.0, b_acc_cov = 0.0;
+  double init_ba_cov = 1.0e-3;  // (m/s^2)^2, initial accel bias prior variance P_ba(0)
   std::vector<double> extrinT = std::vector<double>(3, 0.0);
   std::vector<double> extrinR = std::vector<double>(9, 0.0);
   std::string wheel_topic = "/lio/twist";

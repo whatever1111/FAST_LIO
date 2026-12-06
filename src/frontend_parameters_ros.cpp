@@ -235,6 +235,7 @@ void FrontendParameters::declareRunawayToPreprocess(rclcpp::Node & node)
   declareOnly(node, imu.mapping_acc_cov);
   declareOnly(node, imu.mapping_b_gyr_cov);
   declareOnly(node, imu.mapping_b_acc_cov);
+  declareOnly(node, imu.mapping_init_ba_cov);
   declareOnly(node, input.preprocess_blind);
   declareOnly(node, input.preprocess_lidar_type);
   declareOnly(node, input.preprocess_scan_line);
@@ -660,11 +661,17 @@ void FrontendParameters::readMapAndNoise(const rclcpp::Node & node,
   readInto(node, imu.mapping_acc_cov, startup.acc_cov);
   readInto(node, imu.mapping_b_gyr_cov, startup.b_gyr_cov);
   readInto(node, imu.mapping_b_acc_cov, startup.b_acc_cov);
+  readInto(node, imu.mapping_init_ba_cov, startup.init_ba_cov);
+  if (!std::isfinite(startup.init_ba_cov) || startup.init_ba_cov < 0.0) {
+    RCLCPP_FATAL(node.get_logger(), "mapping.init_ba_cov must be finite and non-negative, got %g", startup.init_ba_cov);
+    throw std::invalid_argument("invalid mapping.init_ba_cov");
+  }
 #ifdef FASTLIO_TEST_HOOKS
   locals_for_test_.value("mapping.gyr_cov", startup.gyr_cov);
   locals_for_test_.value("mapping.acc_cov", startup.acc_cov);
   locals_for_test_.value("mapping.b_gyr_cov", startup.b_gyr_cov);
   locals_for_test_.value("mapping.b_acc_cov", startup.b_acc_cov);
+  locals_for_test_.value("mapping.init_ba_cov", startup.init_ba_cov);
 #endif
 }
 

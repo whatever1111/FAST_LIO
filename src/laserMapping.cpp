@@ -3875,6 +3875,7 @@ public:
     p_imu->set_acc_cov(V3D(startup.acc_cov, startup.acc_cov, startup.acc_cov));
     p_imu->set_gyr_bias_cov(V3D(startup.b_gyr_cov, startup.b_gyr_cov, startup.b_gyr_cov));
     p_imu->set_acc_bias_cov(V3D(startup.b_acc_cov, startup.b_acc_cov, startup.b_acc_cov));
+    p_imu->set_init_ba_cov(startup.init_ba_cov);
     warnWithoutSpecificForceWindow();
 
     fill(epsi, epsi + 23, 0.001);

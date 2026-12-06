@@ -77,6 +77,7 @@ public:
   void set_acc_cov(const V3D & scaler);
   void set_gyr_bias_cov(const V3D & b_g);
   void set_acc_bias_cov(const V3D & b_a);
+  void set_init_ba_cov(double variance);
   bool Process(const MeasureGroup & meas,
                esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                PointCloudXYZI::Ptr pcl_un_,
@@ -152,6 +153,7 @@ public:
   V3D cov_gyr_scale;
   V3D cov_bias_gyr;
   V3D cov_bias_acc;
+  double init_ba_cov = 1.0e-3;  // (m/s^2)^2, initial accel bias prior variance P_ba(0)
   double first_lidar_time;
 
   // Magnitude of gravity in the raw IMU-message accel units (||mean_acc|| frozen after init). The filter's input
@@ -435,6 +437,12 @@ void ImuProcess::set_acc_bias_cov(const V3D & b_a)
   cov_bias_acc = b_a;
 }
 
+void ImuProcess::set_init_ba_cov(double variance)
+{
+  if (std::isfinite(variance) && variance >= 0.0)
+    init_ba_cov = variance;
+}
+
 fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
                                                  esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                                                  std::size_t & N)
@@ -491,7 +499,7 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
   init_P(6, 6) = init_P(7, 7) = init_P(8, 8) = 0.00001;
   init_P(9, 9) = init_P(10, 10) = init_P(11, 11) = 0.00001;
   init_P.block<3, 3>(15, 15).diagonal() = initialGyroBiasVariance(N);
-  init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = 0.001;
+  init_P(18, 18) = init_P(19, 19) = init_P(20, 20) = init_ba_cov;
   // Until a scan seeds the local map the frame is the one this state lays down: its vertical is the gravity
   // itself, which so carries no uncertainty of its own, and what the accelerometer mean left in the levelling
   // shows as roll and pitch. The seeding scan then defines the odometry frame by its own pose, and that

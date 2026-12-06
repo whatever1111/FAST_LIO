@@ -33,6 +33,8 @@ struct ImuParameterSpecs
   const ParameterSpec<double> mapping_acc_cov{"mapping.acc_cov", 5.0e-4, 5.0e-4};
   const ParameterSpec<double> mapping_b_gyr_cov{"mapping.b_gyr_cov", 5.0e-7, 5.0e-7};
   const ParameterSpec<double> mapping_b_acc_cov{"mapping.b_acc_cov", 5.0e-7, 5.0e-7};
+  // Initial accelerometer bias variance P_ba(0), (m/s^2)^2; default matches legacy FAST-LIO1 (0.001).
+  const ParameterSpec<double> mapping_init_ba_cov{"mapping.init_ba_cov", 1.0e-3, 1.0e-3};
   const ParameterSpec<double> imu_coverage_max_gap_s{"imu_coverage.max_gap_s", 0.0, 0.0};
   const ParameterSpec<double> imu_coverage_max_extrapolation_s{"imu_coverage.max_extrapolation_s", 0.0, 0.0};
   const ParameterSpec<bool> imu_gap_prior_en{"imu_gap_prior_en", false, false};

@@ -721,4 +721,33 @@ inline std::optional<WheelMeasurement> wheelMeasurement(const WheelFit & fit,
   return m;
 }
 
+/// Strong-weight stationary limit of the body-velocity observation: h(x) = R_world<-imu^T v_world,
+/// z = 0, isotropic variance sigma_still^2 I_3 in the IMU frame (at rest omega = 0 and v = 0, so
+/// mounting rotation and lever arm vanish identically). Tracked through kf.update_simple as an
+/// exact Joseph step with no unmodelled anchor overwrite.
+inline std::optional<WheelMeasurement> zeroVelocityMeasurement(const Eigen::Matrix3d & R_world_imu,
+                                                               const Eigen::Vector3d & velocity_world,
+                                                               double sigma_still)
+{
+  if (!R_world_imu.allFinite() || !velocity_world.allFinite() || !std::isfinite(sigma_still) || !(sigma_still > 0.0)) {
+    return std::nullopt;
+  }
+  const Eigen::Vector3d v_imu = R_world_imu.transpose() * velocity_world;
+  const double var = sigma_still * sigma_still;
+  WheelMeasurement m;
+  m.z.setZero();
+  m.h = v_imu;
+  m.H.block<3, 3>(0, kWheelRotIndex) = wheel_detail::skew(v_imu);
+  m.H.block<3, 3>(0, kWheelVelIndex) = R_world_imu.transpose();
+  m.noise.lateral = true;
+  m.noise.var_vx = var;
+  m.noise.var_vy = var;
+  m.noise.var_vz = var;
+  m.noise.R = var * Eigen::Matrix3d::Identity();
+  if (!m.h.allFinite() || !m.H.allFinite() || !m.noise.R.allFinite()) {
+    return std::nullopt;
+  }
+  return m;
+}
+
 }  // namespace fast_lio

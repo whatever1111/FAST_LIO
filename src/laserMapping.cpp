@@ -4190,9 +4190,38 @@ private:
                 << ',' << P(14, 14);
   }
 
+  // Strong-weight stationary limit of the unified body-velocity observation: h(x) = R^T v, z = 0,
+  // applied via kf.update_simple so the export companion tracks the exact Joseph step (kKnown).
+  void updateZeroVelocity(const fast_lio::FrontendParams & p)
+  {
+    const double sigma_still = zupt_vel_reset_sigma > 0.0
+                                 ? zupt_vel_reset_sigma
+                                 : (zupt_wheel_speed_thresh > 0.0 ? zupt_wheel_speed_thresh / 3.0 : 0.0167);
+    const state_ikfom st = kf.get_x();
+    const auto meas = fast_lio::zeroVelocityMeasurement(st.rot.toRotationMatrix(), st.vel, sigma_still);
+    if (!meas)
+      return;
+    Eigen::Matrix<double, Eigen::Dynamic, fast_lio::kWheelStateDim> H;
+    Eigen::VectorXd residual;
+    Eigen::VectorXd variances;
+    if (!meas->pack(H, residual, variances))
+      return;
+    EkfUpdateDiagnostics diagnostics;
+    Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
+    if (p.kalman_channel_diag_en)
+      covarianceBefore = kf.get_P();
+    kf.update_simple(H, residual, variances, p.kalman_channel_diag_en ? &diagnostics : nullptr);
+    state_point = kf.get_x();
+    if (p.kalman_channel_diag_en) {
+      writeKalmanChannel("zero_vel", st, state_point, covarianceBefore, diagnostics, meas->z, meas->h);
+    }
+  }
+
   // The wheel update after the lidar update (design B.2): the paired samples of the scan's own span fitted at its
   // end, the slip regressor from the raw IMU, one non-iterated update, and one [WHEEL] line per scan.
-  void updateWheelSpeed(const fast_lio::FrontendParams & p)
+  // When skip_stationary_update is true, the scan already received the strong-weight stationary zero-velocity
+  // observation; we still drain the wheel ring and IMU slip history so samples stay current without double-updating.
+  void updateWheelSpeed(const fast_lio::FrontendParams & p, bool skip_stationary_update = false)
   {
     fast_lio::WheelRingRead ring;
     {
@@ -4204,6 +4233,8 @@ private:
       wheel_speed_.recordImu(get_time_sec(imu->header.stamp),
                              fast_lio::wheelForward(p.R_robot_to_imu, V3D(a.x, a.y, a.z)));
     }
+    if (skip_stationary_update)
+      return;
     // The endpoint rate is a mean of raw samples: its variance is a sample's, not the gyro's noise density.
     const auto angular = fast_lio::angularEndpointFromImu(Measures.imu, lidar_end_time, p_imu->gyroSampleVariance());
     fast_lio::WheelModelParams model;
@@ -6991,7 +7022,21 @@ private:
         // where nothing consulted the static evidence at all. Zero the velocity
         // only: the healthy scan owns the pose, so a false "parked" costs one scan
         // of re-convergence rather than a pin at the wrong place.
-        if (zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
+        if (body_static) {
+          // Unified strong-weight stationary body-velocity observation (kf.update_simple):
+          // keeps the covariance chain exact (kKnown) instead of overwriting st.vel outside the EKF.
+          updateZeroVelocity(p);
+          if (zupt_verdict.report) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(),
+                                 *this->get_clock(),
+                                 5000,
+                                 "[ZUPT] parked with a healthy scan: strong-weight zero-vel update from %.2fm/s "
+                                 "(effct=%d far_frac=%.2f)",
+                                 zupt_in.speed,
+                                 effct_feat_num,
+                                 scan_far_frac);
+          }
+        } else if (zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
           anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
           state_ikfom st = kf.get_x();
           st.vel.setZero();
@@ -7003,7 +7048,7 @@ private:
             RCLCPP_WARN_THROTTLE(this->get_logger(),
                                  *this->get_clock(),
                                  5000,
-                                 "[ZUPT] parked with a healthy scan: zeroed %.2fm/s of phantom velocity "
+                                 "[ZUPT] runaway velocity guard on healthy scan: zeroed %.2fm/s "
                                  "(effct=%d far_frac=%.2f)",
                                  zupt_in.speed,
                                  effct_feat_num,
@@ -7168,8 +7213,9 @@ private:
       anchorTraceAfterStep();
 
       // The wheel update can move both position and attitude through the full EKF gain.
+      // Stationary healthy scans already received the strong-weight zero-velocity observation above.
       if (p.wheel_odom_en)
-        updateWheelSpeed(p);
+        updateWheelSpeed(p, body_static && !reanchor.degraded);
 
       euler_cur = SO3ToEuler(state_point.rot);
       pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;

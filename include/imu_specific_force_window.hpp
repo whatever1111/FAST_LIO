@@ -142,12 +142,15 @@ public:
     const Eigen::Vector3d mean_force = now_from_start * force_integral_ / duration_;
     out.bias_map = now_from_start * bias_integral_ / duration_;
     out.mean_rate = rate_integral_ / duration_;
-    // In the units of the direction: an acceleration error over gravity.
+    // Unified variance model across rest and motion: the static direction scatter floor and the
+    // accelerometer white noise always enter; edge velocity uncertainty adds continuously when
+    // the window moved (never dropping below the stationary floor on resting-edge transitions).
+    const double static_var = params.noise_static * params.noise_static;
     const double white = params.acc_psd / (G_m_s2 * G_m_s2 * duration_);
     double tolerance = params.accel_tol;
+    double edge_var = 0.0;
     if (all_static_) {
       out.net_force = mean_force;
-      out.variance = params.noise_static * params.noise_static + white;
     } else {
       if (!params.lin_accel_comp || !start_.valid || !end.valid) {
         return out;
@@ -156,9 +159,10 @@ public:
       out.net_force = mean_force - out.linear_acceleration;
       const double scale = std::max(1.0, params.vel_sigma_scale);
       const double span = G_m_s2 * duration_;
-      out.variance = (start_.variance + end.variance) * scale * scale / (span * span) + white;
+      edge_var = (start_.variance + end.variance) * scale * scale / (span * span);
       tolerance *= kMovingMagnitudeGateFactor;
     }
+    out.variance = static_var + white + edge_var;
     const double magnitude = out.net_force.norm();
     if (!(std::abs(magnitude - params.reference) <= tolerance * params.reference)) {
       return out;

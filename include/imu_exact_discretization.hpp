@@ -152,11 +152,13 @@ inline void fillExactImuNoise23(const ImuStepInput & in, const ImuContinuousPsd 
   const auto levered = [&lever](const Eigen::Vector3d & density) -> Eigen::Matrix3d {
     return lever * density.asDiagonal() * lever.transpose();
   };
-  const Eigen::Matrix3d force_quadrature = rot * quadratureRemainder3d(h, in.force_change, psd.acc) * rot.transpose();
+  // Pure continuous-to-discrete Van Loan noise integral of (gyr, acc, b_gyr, b_acc).
+  // High-frequency footfall oscillations sampled at 200 Hz are bandlimited and telescope under
+  // Euler-Maclaurin; modelling raw step differences as independent Brownian bridges overestimates
+  // 0.1 s quadrature variance by ~40x at 100 Hz (~115-123x at 200 Hz) and destabilizes P_vel.
   qd.setZero();
   // The attitude and the gyro bias.
-  qd.block<3, 3>(kRot, kRot) = quadratureRemainder3d(h, in.rate_change, psd.gyr);
-  qd.block<3, 3>(kRot, kRot).diagonal() += h * psd.gyr + h3 / 3.0 * psd.b_gyr;
+  qd.block<3, 3>(kRot, kRot).diagonal() = h * psd.gyr + h3 / 3.0 * psd.b_gyr;
   qd.block<3, 3>(kRot, kGyroBias).diagonal() = -0.5 * h2 * psd.b_gyr;
   qd.block<3, 3>(kGyroBias, kGyroBias).diagonal() = h * psd.b_gyr;
   // The velocity and the position against them, through the specific force the attitude error turns.
@@ -166,11 +168,11 @@ inline void fillExactImuNoise23(const ImuStepInput & in, const ImuContinuousPsd 
   qd.block<3, 3>(kPos, kGyroBias) = lever * (h4 / 24.0 * psd.b_gyr).asDiagonal();
   // The velocity and the position themselves.
   qd.block<3, 3>(kVel, kVel) =
-    turned(h * psd.acc + h3 / 3.0 * psd.b_acc) + levered(h3 / 3.0 * psd.gyr + h5 / 20.0 * psd.b_gyr) + force_quadrature;
-  qd.block<3, 3>(kPos, kVel) = turned(0.5 * h2 * psd.acc + h4 / 8.0 * psd.b_acc) +
-                               levered(h4 / 8.0 * psd.gyr + h6 / 72.0 * psd.b_gyr) + 0.5 * h * force_quadrature;
-  qd.block<3, 3>(kPos, kPos) = turned(h3 / 3.0 * psd.acc + h5 / 20.0 * psd.b_acc) +
-                               levered(h5 / 20.0 * psd.gyr + h7 / 252.0 * psd.b_gyr) + h2 / 3.0 * force_quadrature;
+    turned(h * psd.acc + h3 / 3.0 * psd.b_acc) + levered(h3 / 3.0 * psd.gyr + h5 / 20.0 * psd.b_gyr);
+  qd.block<3, 3>(kPos, kVel) =
+    turned(0.5 * h2 * psd.acc + h4 / 8.0 * psd.b_acc) + levered(h4 / 8.0 * psd.gyr + h6 / 72.0 * psd.b_gyr);
+  qd.block<3, 3>(kPos, kPos) =
+    turned(h3 / 3.0 * psd.acc + h5 / 20.0 * psd.b_acc) + levered(h5 / 20.0 * psd.gyr + h7 / 252.0 * psd.b_gyr);
   // The accelerometer bias.
   qd.block<3, 3>(kVel, kAccelBias) = -0.5 * h2 * rot * psd.b_acc.asDiagonal();
   qd.block<3, 3>(kPos, kAccelBias) = -h3 / 6.0 * rot * psd.b_acc.asDiagonal();

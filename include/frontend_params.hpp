@@ -65,12 +65,13 @@ struct FrontendParams
   // measurement sigma (scale 0 = off).
   bool gravity_align_lin_accel_comp = false;
   double gravity_align_vel_sigma_scale = 0.0;
-  // [v6] The term's velocity is the leg-odometry forward speed (wheel_topic) averaged over the last
-  // gravity_align_leg_edge_window_s at each scan end, moved to the IMU point over gravity_align_leg_lever_arm: an
-  // independent measurement of the motion. The iEKF's own velocity drifts with the attitude error where the LiDAR
-  // does not observe it and would cancel the gravity leakage the prior exists to correct.
-  double gravity_align_leg_vel_sigma = 0.15;     // m/s; gait residual of the edge mean while moving
-  double gravity_align_leg_edge_window_s = 0.2;  // s; trailing mean at each scan end
+  // [v6] The term's velocity is the leg-odometry forward speed (wheel_topic) fitted at each scan end over the last
+  // gravity_align_leg_edge_window_s, moved to the IMU point over gravity_align_leg_lever_arm: an independent
+  // measurement of the motion, with the covariance of its fit, the gyro and the lever (gravity_align_kinematics.hpp
+  // legSpecificForceEdge). The iEKF's own velocity drifts with the attitude error where the LiDAR does not observe
+  // it and would cancel the gravity leakage the prior exists to correct.
+  double gravity_align_leg_vel_sigma = 0.15;     // m/s; declared and recorded only: the edge's fit gives its sigma
+  double gravity_align_leg_edge_window_s = 0.2;  // s; the span each scan end's fit covers
   Eigen::Vector3d gravity_align_leg_lever_arm =
     Eigen::Vector3d::Zero();  // m, IMU frame; IMU point minus the legs' reference point
   // [v6] While the map is frozen (blind stretch) and the body moves, nothing observes the body's
@@ -78,8 +79,9 @@ struct FrontendParams
   // FP. The 1 s specific-force mean then leans 5-12° with the stop/start and no compensation can
   // remove it (docs/PGO_LOOP_TUNING.md §7.3-7.4). The prior is withheld there; the attitude rides on
   // the gyro (0.1-1° over such a window) instead of being levelled onto acceleration.
-  // [v7] The sigma is the measurement's own error (gravity_align_kinematics.hpp levellingSigma): the prior is
-  // taken at rest only, with noise_static; the attitude covariance decides the rest.
+  // [v7] The sigma is the measurement's own error: the floor of every specific-force window's direction
+  // (imu_specific_force_window.hpp), on top of what the window's IMU noise and edges leave; the attitude covariance
+  // decides the rest.
   double gravity_align_noise_static =
     0.008;  // rad-equivalent; the specific-force mean is exact at rest (0.06° measured)
 

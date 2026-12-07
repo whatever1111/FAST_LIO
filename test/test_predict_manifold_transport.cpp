@@ -11,6 +11,7 @@
 #include <cmath>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <vector>
 
 #include "imu_exact_discretization.hpp"
 #include "scan_coherent_pose_noise.hpp"
@@ -386,8 +387,146 @@ TEST(ExactImuDiscretization, AStepSplitAnywhereComposesToTheWholeStep)
             kExactTolerance);
 }
 
-// The filter takes a step's pair as it is given and keeps it: the export companion's records of the step
-// (ImuProcess::predictStep stages predict_transition() and predict_step_noise()) are the step the filter took.
+namespace
+{
+// The step as ImuProcess::predictStep takes it: the inputs less the state's biases, at its attitude and gravity.
+fast_lio::ImuStepInput stepInput(const state_ikfom & state, const input_ikfom & input, double h)
+{
+  fast_lio::ImuStepInput in;
+  in.h = h;
+  in.rotation = state.rot.toRotationMatrix();
+  in.rate = Eigen::Vector3d(input.gyro) - state.bg;
+  in.specific_force = Eigen::Vector3d(input.acc) - state.ba;
+  S2 gravity = state.grav;
+  const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+  gravity.S2_Mx(in.gravity_tangent, no_step);
+  return in;
+}
+
+// The state after the step, in closed form, as ImuProcess::predictStep hands it to the filter.
+state_ikfom exactStep(const state_ikfom & state, const input_ikfom & input, double h)
+{
+  const fast_lio::ImuStepInput in = stepInput(state, input, h);
+  const fast_lio::ImuNominalStep nominal =
+    fast_lio::propagateExactImuNominal(in, state.pos, state.vel, state.grav.get_vect());
+  state_ikfom next = state;
+  next.rot = state.rot * SO3::exp(nominal.turn);
+  next.vel = nominal.velocity;
+  next.pos = nominal.position;
+  return next;
+}
+
+// A body turning at about 3 rad/s about an oblique axis while its specific force is off every axis.
+input_ikfom turningInput()
+{
+  input_ikfom input;
+  input.gyro = Eigen::Vector3d(1.1, -1.7, 2.3);
+  input.acc = Eigen::Vector3d(1.3, -2.1, 9.4);
+  return input;
+}
+
+Eigen::Matrix3d turnBy(const Eigen::Vector3d & rotation_vector)
+{
+  const double angle = rotation_vector.norm();
+  return angle > 0.0 ? Eigen::AngleAxisd(angle, rotation_vector / angle).toRotationMatrix()
+                     : Eigen::Matrix3d::Identity();
+}
+}  // namespace
+
+// The step's end state is the motion at its constant inputs: the attitude turns at the rate, the velocity integrates
+// the specific force along that turning attitude plus gravity, the position the velocity. A fourth-order integration
+// over 2000 pieces of the step agrees to its rounding.
+TEST(ExactImuDiscretization, TheNominalStepIsTheMotionAtTheStepsConstantInputs)
+{
+  constexpr double kH = 0.05;
+  constexpr int kPieces = 2000;
+  const state_ikfom before = initialState();
+  const input_ikfom input = turningInput();
+  const state_ikfom exact = exactStep(before, input, kH);
+
+  const Eigen::Vector3d rate = Eigen::Vector3d(input.gyro) - before.bg;
+  const Eigen::Vector3d force = Eigen::Vector3d(input.acc) - before.ba;
+  const Eigen::Vector3d gravity = before.grav.get_vect();
+  const Eigen::Matrix3d start = before.rot.toRotationMatrix();
+  const auto acceleration = [&](double t) -> Eigen::Vector3d {
+    return start * turnBy(rate * t) * force + gravity;
+  };
+  Eigen::Vector3d velocity = before.vel;
+  Eigen::Vector3d position = before.pos;
+  const double piece = kH / kPieces;
+  for (int k = 0; k < kPieces; ++k) {
+    const double t = k * piece;
+    const Eigen::Vector3d a0 = acceleration(t);
+    const Eigen::Vector3d a_mid = acceleration(t + 0.5 * piece);
+    const Eigen::Vector3d a1 = acceleration(t + piece);
+    position += piece * velocity + piece * piece / 6.0 * (a0 + 2.0 * a_mid);
+    velocity += piece / 6.0 * (a0 + 4.0 * a_mid + a1);
+  }
+  ASSERT_GT((Eigen::Vector3d(exact.vel) - Eigen::Vector3d(before.vel)).norm(), 0.1);
+  EXPECT_LT((Eigen::Vector3d(exact.vel) - velocity).norm(), 1e-12);
+  EXPECT_LT((Eigen::Vector3d(exact.pos) - position).norm(), 1e-12);
+  EXPECT_LT((exact.rot.toRotationMatrix() - start * turnBy(rate * kH)).cwiseAbs().maxCoeff(), 1e-15);
+}
+
+// The transition is the derivative of that step over the filter's error state, every column of it: the attitude's
+// right perturbation, the extrinsic, the velocity, both biases and the gravity's tangent, while the body turns.
+TEST(ExactImuDiscretization, TheTransitionIsTheExactStepsDerivativeOverTheFiltersTangent)
+{
+  constexpr double kH = 0.05;
+  const state_ikfom before = initialState();
+  const input_ikfom input = turningInput();
+  const state_ikfom after = exactStep(before, input, kH);
+  Cov numerical;
+  for (int col = 0; col < numerical.cols(); ++col) {
+    state_ikfom plus_state = before;
+    state_ikfom minus_state = before;
+    plus_state.boxplus(Delta(kStep * Delta::Unit(col)));
+    minus_state.boxplus(Delta(-kStep * Delta::Unit(col)));
+    Delta plus;
+    Delta minus;
+    exactStep(plus_state, input, kH).boxminus(plus, after);
+    exactStep(minus_state, input, kH).boxminus(minus, after);
+    numerical.col(col) = (plus - minus) / (2.0 * kStep);
+  }
+  fast_lio::ExactImuStep23::Matrix phi;
+  fast_lio::fillExactImuTransition23(stepInput(before, input, kH), phi);
+  // The turn within the step is in the velocity's and the position's rows over the gyro bias: a transition that held
+  // the attitude over the step is off by more than the bound there.
+  fast_lio::ImuStepInput held = stepInput(before, input, kH);
+  held.rate.setZero();
+  fast_lio::ExactImuStep23::Matrix held_phi;
+  fast_lio::fillExactImuTransition23(held, held_phi);
+  ASSERT_GT((held_phi.block<3, 3>(12, 15) - numerical.block<3, 3>(12, 15)).cwiseAbs().maxCoeff(), 1e3 * 1e-9);
+  EXPECT_LT((phi - numerical).cwiseAbs().maxCoeff(), 1e-9);
+}
+
+// A step split anywhere while the body turns composes to the whole: the end state and the transition exactly, and
+// the noise to the error of its four-node quadrature over a turning integrand.
+TEST(ExactImuDiscretization, AStepSplitWhileTurningComposesToTheWholeStep)
+{
+  constexpr double kH = 0.05;
+  constexpr double kAlpha = 0.37;
+  const state_ikfom before = initialState();
+  const input_ikfom input = turningInput();
+  const fast_lio::ImuContinuousPsd psd = anisotropicDensities();
+  const state_ikfom middle = exactStep(before, input, kAlpha * kH);
+  Delta state_error;
+  exactStep(middle, input, (1.0 - kAlpha) * kH).boxminus(state_error, exactStep(before, input, kH));
+  EXPECT_LT(state_error.cwiseAbs().maxCoeff(), 1e-14);
+
+  const fast_lio::ExactImuStep23 whole = fast_lio::computeExactImuDiscretization(stepInput(before, input, kH), psd);
+  const fast_lio::ExactImuStep23 first =
+    fast_lio::computeExactImuDiscretization(stepInput(before, input, kAlpha * kH), psd);
+  const fast_lio::ExactImuStep23 second =
+    fast_lio::computeExactImuDiscretization(stepInput(middle, input, (1.0 - kAlpha) * kH), psd);
+  EXPECT_LT((second.phi * first.phi - whole.phi).cwiseAbs().maxCoeff(), 1e-14);
+  const fast_lio::ExactImuStep23::Matrix composed = second.phi * first.qd * second.phi.transpose() + second.qd;
+  EXPECT_LT((composed - whole.qd).cwiseAbs().maxCoeff(), 1e-12 * whole.qd.cwiseAbs().maxCoeff());
+}
+
+// The filter takes a step's state, transition and noise as they are given and keeps the pair: the export
+// companion's records of the step (ImuProcess::predictStep stages predict_transition() and predict_step_noise()) are
+// the step the filter took.
 TEST(ExactImuDiscretization, TheFilterTakesThePairItKeepsForTheExport)
 {
   Filter filter;
@@ -400,126 +539,208 @@ TEST(ExactImuDiscretization, TheFilterTakesThePairItKeepsForTheExport)
   filter.change_x(start);
   Cov prior = correlatedPrior();
   filter.change_P(prior);
-  input_ikfom input;
-  input.gyro = Eigen::Vector3d(0.9, -0.6, 1.2);
-  input.acc = Eigen::Vector3d(0.3, -0.2, 9.9);
+  const input_ikfom input = turningInput();
   constexpr double kDt = 0.005;
-  fast_lio::ImuStepInput in;
-  in.h = kDt;
-  in.rotation = before.rot.toRotationMatrix();
-  in.rate = Eigen::Vector3d(input.gyro) - before.bg;
-  in.specific_force = Eigen::Vector3d(input.acc) - before.ba;
-  S2 gravity = before.grav;
-  const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
-  gravity.S2_Mx(in.gravity_tangent, no_step);
-  in.rate_change = Eigen::Vector3d(0.4, -0.1, 0.2);  // a footfall between the step's samples
-  in.force_change = Eigen::Vector3d(-2.0, 1.5, 3.0);
   fast_lio::ImuContinuousPsd psd;
   psd.gyr.setConstant(2.5e-7);
   psd.acc.setConstant(2.3e-5);
   psd.b_gyr.setConstant(2.0e-10);
   psd.b_acc.setConstant(1.0e-7);
-  const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
+  const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(stepInput(before, input, kDt), psd);
+  const state_ikfom next = exactStep(before, input, kDt);
 
-  filter.predict_exact_step(kDt, input, step.phi, step.qd);
+  filter.predict_exact_step(next, step.phi, step.qd);
   EXPECT_TRUE((filter.predict_transition().array() == step.phi.array()).all());
   EXPECT_TRUE((filter.predict_step_noise().array() == step.qd.array()).all());
   const Cov expected = (step.phi * prior * step.phi.transpose() + step.qd).eval();
   EXPECT_LT((filter.get_P() - expected).cwiseAbs().maxCoeff(), 1e-15);
   Delta state_error;
-  filter.get_x().boxminus(state_error, propagate(before, Delta::Zero(), input, kDt, get_f));
-  EXPECT_LT(state_error.cwiseAbs().maxCoeff(), 1e-12);
+  filter.get_x().boxminus(state_error, next);
+  EXPECT_EQ(state_error.cwiseAbs().maxCoeff(), 0.0);
 }
 
-// Strategy D oscillatory moments vanish identically at rest and under any constant angular velocity or constant
-// vertical acceleration, match exact piecewise-linear integration under gait oscillation, and remain strictly PSD.
-TEST(ScanDeskewSummaryStrategyD, OscillatoryMomentsVanishAtRestAndSteadyTurnAndMatchExactIntegral)
+namespace
 {
-  constexpr double kDt = 0.005;
-  constexpr int kSteps = 20;  // 0.1 s scan
+constexpr double kScanStep = 0.005;
+constexpr int kScanSteps = 20;  // a 0.1 s scan
 
-  // 1. Rest: identically zero.
-  fast_lio::ScanDeskewSummary rest;
-  for (int k = 0; k < kSteps; ++k) {
-    rest.addStep(Eigen::Matrix3d::Zero(), Eigen::Vector3d::Zero(), kDt, Eigen::Vector3d(0.0, 0.0, 9.81));
+// A gait's rates: each axis oscillating at its own frequency.
+Eigen::Vector3d gaitRate(double t)
+{
+  return Eigen::Vector3d(0.12 * std::sin(2.0 * M_PI * 25.0 * t),
+                         0.09 * std::cos(2.0 * M_PI * 35.0 * t),
+                         0.04 * std::sin(2.0 * M_PI * 15.0 * t));
+}
+}  // namespace
+
+// A body that only turns reads gravity's force, constant in the frame of the scan's start: its velocity there grows
+// along a straight line and does not oscillate, however the body sways. A body whose force surges does.
+TEST(ScanDeskewSummary, ABodyThatOnlyTurnsInGravityHasNoVelocityOscillation)
+{
+  const Eigen::Vector3d gravity_force(0.3, -0.4, 9.8);  // the start frame's
+  fast_lio::ScanDeskewSummary sway;
+  fast_lio::ScanDeskewSummary surge;
+  Eigen::Matrix3d start_from_now = Eigen::Matrix3d::Identity();
+  for (int k = 0; k < kScanSteps; ++k) {
+    const double t = (k + 0.5) * kScanStep;
+    const Eigen::Vector3d rate = gaitRate(t) + Eigen::Vector3d(0.15, -0.25, 0.8);
+    const Eigen::Matrix3d half = turnBy(0.5 * kScanStep * rate);
+    const Eigen::Matrix3d start_from_mid = start_from_now * half;
+    const Eigen::Vector3d force = start_from_mid.transpose() * gravity_force;
+    sway.addStep(Eigen::Matrix3d::Zero(), rate, kScanStep, force);
+    surge.addStep(Eigen::Matrix3d::Zero(), rate, kScanStep, (1.0 + 0.25 * std::sin(2.0 * M_PI * 20.0 * t)) * force);
+    start_from_now = start_from_mid * half;
   }
-  EXPECT_LT(rest.oscillatoryRotCov().cwiseAbs().maxCoeff(), 1e-15);
-  EXPECT_EQ(rest.verticalVelocityVibrationVariance(), 0.0);
+  ASSERT_GT(sway.vel_integral.norm(), 0.9);
+  EXPECT_LT(sway.oscillatoryVelCov().cwiseAbs().maxCoeff(), 1e-13);
+  EXPECT_GT(surge.oscillatoryVelCov().trace(), 1e-5);
+}
 
-  // 2. Arbitrary constant turn rate + constant specific force: invariant (exact zero to roundoff, PSD).
+// The oscillation is the second moment over the scan of the velocity's departure from the straight line between its
+// ends, as a direct integration of the piecewise-linear velocity gives it, in the body frame at the scan's end.
+TEST(ScanDeskewSummary, TheVelocityOscillationIsTheDetrendedSecondMoment)
+{
+  fast_lio::ScanDeskewSummary surge;
+  std::vector<double> forces;
+  for (int k = 0; k < kScanSteps; ++k) {
+    forces.push_back(9.81 + 2.5 * std::sin(2.0 * M_PI * 20.0 * (k + 0.5) * kScanStep));
+    surge.addStep(
+      Eigen::Matrix3d::Zero(), Eigen::Vector3d::Zero(), kScanStep, Eigen::Vector3d(0.0, 0.0, forces.back()));
+  }
+  const double span = kScanSteps * kScanStep;
+  double end_velocity = 0.0;
+  for (const double force : forces)
+    end_velocity += kScanStep * force;
+  // Over each step the departure is linear in t, so Simpson's rule integrates its square exactly.
+  double oracle = 0.0;
+  double velocity = 0.0;
+  for (int k = 0; k < kScanSteps; ++k) {
+    const double t0 = k * kScanStep;
+    const auto departure = [&](double t, double v) {
+      return v - t / span * end_velocity;
+    };
+    const double d0 = departure(t0, velocity);
+    const double dm = departure(t0 + 0.5 * kScanStep, velocity + 0.5 * kScanStep * forces[k]);
+    const double d1 = departure(t0 + kScanStep, velocity + kScanStep * forces[k]);
+    oracle += kScanStep / 6.0 * (d0 * d0 + 4.0 * dm * dm + d1 * d1);
+    velocity += kScanStep * forces[k];
+  }
+  oracle /= span;
+  ASSERT_GT(oracle, 1e-6);
+  const Eigen::Matrix3d cov = surge.oscillatoryVelCov();
+  EXPECT_NEAR(cov(2, 2), oracle, 1e-12 * oracle);
+  const double off_surge = cov.topLeftCorner<2, 3>().cwiseAbs().maxCoeff();
+  EXPECT_LT(off_surge, 1e-18);
+}
+
+// The head's time offset turns each point by the rate's change from it to the scan's end: over a gait whose rate
+// swings about zero that is sigma_tau^2 (1/T) sum h (w_T - w_k)(w_T - w_k)^T, and a constant rate turns nothing.
+TEST(ScanDeskewSummary, TheTimeOffsetTurnsByTheRatesSpreadAboutTheScansEnd)
+{
+  constexpr double kSigmaTau = 0.002;
+  fast_lio::ScanDeskewSummary gait;
   fast_lio::ScanDeskewSummary steady;
-  const Eigen::Vector3d steady_rate(10.0, -20.0, 30.0);
-  const Eigen::Vector3d steady_force(1.2, -0.7, 9.81);
-  for (int k = 0; k < kSteps; ++k) {
-    steady.addStep(Eigen::Matrix3d::Zero(), steady_rate, kDt, steady_force);
-  }
-  const Eigen::Matrix3d steady_cov = steady.oscillatoryRotCov();
-  EXPECT_LT(steady_cov.cwiseAbs().maxCoeff(), 1e-13);
-  const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> steady_eig(steady_cov, Eigen::EigenvaluesOnly);
-  EXPECT_GE(steady_eig.eigenvalues()(0), 0.0);
-  EXPECT_LT(steady.verticalVelocityVibrationVariance(), 1e-13);
-
-  // 3. Gait oscillation superposed on a constant turn rate: must match direct numerical Simpson integral of the
-  // detrended piecewise-linear trajectories delta_theta_tilde(t) and delta_vz_tilde(t) to machine precision, and be
-  // invariant to adding a constant rate offset.
-  fast_lio::ScanDeskewSummary osc_only;
-  fast_lio::ScanDeskewSummary osc_plus_turn;
-  const Eigen::Vector3d turn_offset(0.15, -0.25, 0.8);
   std::vector<Eigen::Vector3d> rates;
-  std::vector<double> fzs;
-  for (int k = 0; k < kSteps; ++k) {
-    const double t_mid = (static_cast<double>(k) + 0.5) * kDt;
-    const Eigen::Vector3d w_osc(0.12 * std::sin(2.0 * M_PI * 25.0 * t_mid),
-                                0.09 * std::cos(2.0 * M_PI * 35.0 * t_mid),
-                                0.04 * std::sin(2.0 * M_PI * 15.0 * t_mid));
-    const double fz = 9.81 + 2.5 * std::sin(2.0 * M_PI * 20.0 * t_mid);
-    rates.push_back(w_osc);
-    fzs.push_back(fz);
-    osc_only.addStep(Eigen::Matrix3d::Zero(), w_osc, kDt, Eigen::Vector3d(0.0, 0.0, fz));
-    osc_plus_turn.addStep(Eigen::Matrix3d::Zero(), w_osc + turn_offset, kDt, Eigen::Vector3d(0.0, 0.0, fz));
+  for (int k = 0; k < kScanSteps; ++k) {
+    rates.push_back(gaitRate((k + 0.5) * kScanStep));
+    gait.addStep(Eigen::Matrix3d::Zero(), rates.back(), kScanStep, Eigen::Vector3d(0.0, 0.0, 9.81));
+    steady.addStep(Eigen::Matrix3d::Zero(), Eigen::Vector3d(10.0, -20.0, 30.0), kScanStep, Eigen::Vector3d::Zero());
   }
+  Eigen::Matrix3d oracle = Eigen::Matrix3d::Zero();
+  for (const Eigen::Vector3d & rate : rates)
+    oracle += kScanStep * (rates.back() - rate) * (rates.back() - rate).transpose();
+  oracle *= kSigmaTau * kSigmaTau / (kScanSteps * kScanStep);
+  ASSERT_GT(oracle.trace(), 1e-9);
+  EXPECT_LT((gait.timeOffsetRotCov(kSigmaTau) - oracle).cwiseAbs().maxCoeff(), 1e-12 * oracle.trace());
+  EXPECT_LT(steady.timeOffsetRotCov(kSigmaTau).cwiseAbs().maxCoeff(), 1e-15);
+}
 
-  // Direct oracle: integrate piecewise-linear Theta(t) - (t/T)*Theta(T) with fine quadrature on each step.
-  const double T = kSteps * kDt;
-  Eigen::Vector3d theta_total = Eigen::Vector3d::Zero();
-  double vz_total = 0.0;
-  for (int k = 0; k < kSteps; ++k) {
-    theta_total += kDt * rates[static_cast<std::size_t>(k)];
-    vz_total += kDt * fzs[static_cast<std::size_t>(k)];
+// The deskew shear tilts the scan about the axes across the vertical alone, by l^2 / (l^2 + sigma_r^2)^2 (T / pi)^2
+// of the vertical velocity's variance: never more than (T / pi)^2 var / (4 sigma_r^2), and nothing without a lever.
+TEST(ScanCoherentPoseNoise, TheDeskewShearTiltsAcrossTheVerticalAlone)
+{
+  constexpr double kSpan = 0.1;
+  constexpr double kSigmaR = 0.015;
+  constexpr double kVerticalVar = 0.04;
+  constexpr int kRows = 400;
+  const Eigen::Vector3d up = Eigen::Vector3d(0.2, -0.3, 0.93).normalized();
+  const Eigen::Vector3d across = up.cross(Eigen::Vector3d::UnitX()).normalized();
+  const double sweep_sq = (kSpan / M_PI) * (kSpan / M_PI) * kVerticalVar;
+  for (const double information : {1e-6, 1e-3, 0.09, 1.0, 1600.0, 1e6}) {
+    const Eigen::Matrix3d shear = fast_lio::computeDeskewShearCov(kSpan, information, kRows, up, kVerticalVar, kSigmaR);
+    const double lever_sq = information / kRows;
+    const double seen = lever_sq + kSigmaR * kSigmaR;
+    const double expected = lever_sq / (seen * seen) * sweep_sq;
+    EXPECT_LT(std::abs(up.dot(shear * up)), 1e-15 * expected) << information;
+    EXPECT_NEAR(across.dot(shear * across), expected, 1e-12 * expected) << information;
+    EXPECT_LE(expected, sweep_sq / (4.0 * kSigmaR * kSigmaR) * (1.0 + 1e-12)) << information;
   }
-  const Eigen::Vector3d w_mean = theta_total / T;
-  const double fz_mean = vz_total / T;
-  Eigen::Matrix3d oracle_rot = Eigen::Matrix3d::Zero();
-  double oracle_vz = 0.0;
-  Eigen::Vector3d th = Eigen::Vector3d::Zero();
-  double vz = 0.0;
-  for (int k = 0; k < kSteps; ++k) {
-    const Eigen::Vector3d dw = rates[static_cast<std::size_t>(k)] - w_mean;
-    const double dfz = fzs[static_cast<std::size_t>(k)] - fz_mean;
-    const Eigen::Vector3d th_m = th + 0.5 * kDt * dw;
-    const Eigen::Vector3d th_1 = th + kDt * dw;
-    oracle_rot += (kDt / 6.0) * (th * th.transpose() + 4.0 * th_m * th_m.transpose() + th_1 * th_1.transpose());
-    const double vz_m = vz + 0.5 * kDt * dfz;
-    const double vz_1 = vz + kDt * dfz;
-    oracle_vz += (kDt / 6.0) * (vz * vz + 4.0 * vz_m * vz_m + vz_1 * vz_1);
-    th = th_1;
-    vz = vz_1;
-  }
-  oracle_rot /= T;
-  oracle_vz /= T;
+  EXPECT_EQ(fast_lio::computeDeskewShearCov(kSpan, 0.0, kRows, up, kVerticalVar, kSigmaR).cwiseAbs().maxCoeff(), 0.0);
+}
 
-  const Eigen::Matrix3d actual_rot = osc_only.oscillatoryRotCov();
-  const Eigen::Matrix3d shifted_rot = osc_plus_turn.oscillatoryRotCov();
-  ASSERT_GT(oracle_rot.trace(), 1e-8);
-  ASSERT_GT(oracle_vz, 1e-5);
-  EXPECT_LT((actual_rot - oracle_rot).cwiseAbs().maxCoeff(), 1e-15);
-  EXPECT_LT((shifted_rot - oracle_rot).cwiseAbs().maxCoeff(), 1e-14);
-  EXPECT_NEAR(osc_only.verticalVelocityVibrationVariance(), oracle_vz, 1e-15);
+// The ledger's calibration error enters a scan where it meets ground the scans before it did not see: nothing at rest,
+// the share 1 - rho^2 under way, all of it once the scan has left its footprint behind.
+TEST(ScanCoherentPoseNoise, TheCalibrationErrorEntersAsTheScanMeetsNewGround)
+{
+  constexpr double kSigmaT = 0.01;
+  constexpr double kSigmaTheta = 0.2 * M_PI / 180.0;
+  constexpr double kSpan = 0.1;
+  constexpr double kSigmaR = 0.015;
+  constexpr int kRows = 400;
+  constexpr double kInformation = 4.0 * kRows;  // a 2 m lever
+  const Eigen::Vector3d up = Eigen::Vector3d(0.2, -0.3, 0.93).normalized();
+  const Eigen::Vector3d turn(0.0, 0.01, 0.05);
+  const auto advection = [&](double speed, const Eigen::Vector3d & scan_turn) {
+    return fast_lio::computeCalibrationAdvectionPoseCov(
+      kSigmaT, kSigmaTheta, speed, kSpan, scan_turn, kInformation, kRows, up, kSigmaR);
+  };
+  EXPECT_EQ(advection(0.0, Eigen::Vector3d::Zero()).cwiseAbs().maxCoeff(), 0.0);
 
-  // Adding oscillatory_rot_cov into computeScanCoherentRotCov adds it directly with zero scaling factor.
-  const Eigen::Matrix3d base =
-    fast_lio::computeScanCoherentRotCov(1e-3, Eigen::Matrix3d::Zero(), 1e-3, Eigen::Vector3d::Zero(), 0.0);
-  const Eigen::Matrix3d with_vib =
-    fast_lio::computeScanCoherentRotCov(1e-3, Eigen::Matrix3d::Zero(), 1e-3, Eigen::Vector3d::Zero(), 0.0, actual_rot);
-  EXPECT_LT(((with_vib - base) - actual_rot).cwiseAbs().maxCoeff(), 1e-16);
+  const Eigen::Matrix<double, 6, 6> walking = advection(1.0, turn);
+  const double footprint = std::sqrt(4.0 + kSigmaR * kSigmaR);
+  const double rho = std::exp(-kSpan / footprint - turn.norm());
+  const double fresh = 1.0 - rho * rho;
+  const double tilt = 4.0 / (footprint * footprint * footprint * footprint);
+  Eigen::Matrix<double, 6, 6> expected = Eigen::Matrix<double, 6, 6>::Zero();
+  expected.topLeftCorner<3, 3>() = fresh * kSigmaT * kSigmaT * Eigen::Matrix3d::Identity();
+  expected.bottomRightCorner<3, 3>() =
+    fresh * (kSigmaTheta * kSigmaTheta * Eigen::Matrix3d::Identity() +
+             tilt * kSigmaT * kSigmaT * (Eigen::Matrix3d::Identity() - up * up.transpose()));
+  EXPECT_LT((walking - expected).cwiseAbs().maxCoeff(), 1e-12 * expected.cwiseAbs().maxCoeff());
+  const double least = Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>>(walking).eigenvalues().minCoeff();
+  EXPECT_GT(least, 0.0);
+
+  const Eigen::Matrix<double, 6, 6> left_behind = advection(1e3, turn);
+  EXPECT_NEAR(left_behind(0, 0), kSigmaT * kSigmaT, 1e-15 * kSigmaT * kSigmaT);
+}
+
+// The scan's shared attitude error is the sum of its parts, the sensor's angular noise counted once: a row's own
+// variance leaves it out, and through the row's attitude Jacobian the shared part gives it back, the sensor's
+// per-ray variance (r alpha sin(incidence))^2.
+TEST(ScanCoherentPoseNoise, TheSensorsAngularNoiseIsCountedOnce)
+{
+  const double alpha = lio_slam_core::PhysicalPointNoiseParams::kAngularBinRad;
+  const Eigen::Matrix3d walk = Eigen::Vector3d(2.5e-8, 3.0e-8, 2.0e-8).asDiagonal();
+  const Eigen::Matrix3d offset = 1e-8 * Eigen::Vector3d(0.1, 0.2, 0.3) * Eigen::Vector3d(0.1, 0.2, 0.3).transpose();
+  const Eigen::Matrix3d shear = Eigen::Vector3d(4e-9, 4e-9, 0.0).asDiagonal();
+  const Eigen::Matrix3d sum = fast_lio::computeScanCoherentRotCov(alpha, walk, offset, shear);
+  const Eigen::Matrix3d expected = alpha * alpha * Eigen::Matrix3d::Identity() + walk / 3.0 + offset + shear;
+  EXPECT_LT((sum - expected).cwiseAbs().maxCoeff(), 1e-12 * expected.cwiseAbs().maxCoeff());
+
+  const lio_slam_core::PhysicalPointNoiseParams noise;
+  lio_slam_core::PhysicalPointNoiseParams ray_noise = noise;
+  ray_noise.alpha_bin_rad = 0.0;
+  lio_slam_core::ClusterPlaneUncertainty plane;
+  plane.s_rough_sq = 1e-5;
+  const Eigen::Vector3d point(8.0, -6.0, 1.5);
+  const Eigen::Vector3d normal = Eigen::Vector3d(0.3, 0.2, 0.9).normalized();
+  const double range = point.norm();
+  const double sin_incidence = point.cross(normal).norm() / range;
+  const Eigen::Vector3d attitude_row = point.cross(normal);
+  const Eigen::Matrix3d angular_only = fast_lio::computeScanCoherentRotCov(
+    alpha, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero());
+  const double total = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, ray_noise) +
+                       attitude_row.dot(angular_only * attitude_row);
+  const double per_ray = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, noise);
+  EXPECT_NEAR(total, per_ray, 1e-12 * per_ray);
 }

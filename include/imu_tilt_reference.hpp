@@ -306,7 +306,7 @@ private:
     if (!(g_ref > 1e-3 && norm > 1e-6 && std::abs(norm - g_ref) <= params_.accel_tol * g_ref))
       return Rejection::kMagnitude;
     const Eigen::Vector3d measurement = -force / norm;
-    const double sigma = levellingSigma(window_static_, params_.noise_static, params_.noise_moving);
+    const double sigma = window_static_ ? params_.noise_static : params_.noise_moving;
     const double noise = sigma * sigma + sigma_lin * sigma_lin;
     if (!initialised_) {
       down_ = measurement;

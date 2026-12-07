@@ -7,13 +7,12 @@
 // mean of dv_b/dt is not zero: it is (v_b(end) − v_b(start))/span, and on the m20
 // a doorway stop or start moves that by 4–7° of lean inside a window the prior
 // then trusts at 0.46° (docs/PGO_LOOP_TUNING.md §7.3). Only the body velocity at
-// the two window edges enters, and the legs measure it there (legEdgeVelocity).
-// An edge without a leg velocity has no derivative; the term is undefined there,
-// and the honest answer is to withhold the prior for that window rather than
-// level onto a number that is neither gravity nor acceleration.
+// the two window edges enters, and the legs measure it there (legSpecificForceEdge),
+// at the edge's own instant. An edge without a leg velocity has no derivative; the
+// term is undefined there, and no window closes on it.
 //
-// The same edges carry the leg velocity's variance, which bounds the error
-// of the compensation: σ = scale · sqrt(var_start + var_end) / (g · span), in the
+// The same edges carry the leg velocity's covariance, which bounds the error of the
+// compensation: σ = scale · sqrt(var_start + var_end) / (g · span), in the
 // unit-vector units the prior's residual uses. Where the velocity is
 // uncertain the sigma grows and the prior fades on its own — no threshold.
 //
@@ -26,6 +25,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+
+#include "imu_specific_force_window.hpp"
+#include "wheel_measurement.hpp"
 
 namespace fast_lio
 {
@@ -81,7 +84,7 @@ inline LinearAccelerationTerm linearAccelerationTerm(const LevellingWindowScan &
 /// Leg-odometry edge: the velocity of the IMU point from the legs' base-link forward
 /// speed. The legs measure the dog centre; the IMU rides on a lever arm r from it,
 /// so v_imu = R_robot_to_imu · (vx, 0, 0) + ω × r with ω the bias-corrected body rate
-/// averaged over the same edge window as the speed. The filter's own velocity is
+/// at the same instant as the speed. The filter's own velocity is
 /// deliberately NOT used here: where the LiDAR does not observe velocity it drifts
 /// with the attitude error, and subtracting that drift cancels the very gravity
 /// leakage the prior exists to correct (m20 0831, corridor: +3° frame tilt).
@@ -93,59 +96,75 @@ inline Eigen::Vector3d legEdgeVelocity(double vx_mean,
   return R_robot_to_imu * Eigen::Vector3d(vx_mean, 0.0, 0.0) + omega_mean.cross(lever_arm);
 }
 
-/// m/s; a leg speed below this on a body the IMU says is moving is the bridge's
-/// "cannot measure" (threshold crossing, slip), not a measurement.
-constexpr double kLegEdgeStandstillSpeed = 0.05;
 /// samples; fewer than this inside the edge window is no edge (50 Hz → 10 per 0.2 s).
 constexpr int kLegEdgeMinSamples = 3;
 
-/// Whether a leg edge is usable: enough samples, finite, and not "zero while moving".
-inline bool legEdgeValid(int samples, double vx_mean, bool body_static)
+/// Whether a leg edge is usable: enough samples and a finite speed. A speed of zero is a measurement like any other.
+inline bool legEdgeValid(int samples, double vx)
 {
-  if (samples < kLegEdgeMinSamples || !std::isfinite(vx_mean)) {
-    return false;
-  }
-  return !(std::abs(vx_mean) < kLegEdgeStandstillSpeed && !body_static);
+  return samples >= kLegEdgeMinSamples && std::isfinite(vx);
 }
 
-/// (m/s)²; the edge's velocity variance: the gait residual of the edge mean while
-/// moving, exact zero when the legs and the IMU agree the body is parked.
-inline double legEdgeVariance(double vx_mean, bool body_static, double leg_vel_sigma)
+/// What a leg edge's velocity is made of besides the speed and the rate, and the sizes of its errors.
+struct LegEdgeModel
 {
-  if (std::abs(vx_mean) < kLegEdgeStandstillSpeed && body_static) {
-    return 0.0;
+  Eigen::Matrix3d robot_to_imu = Eigen::Matrix3d::Identity();  ///< the legs' frame into the IMU's
+  Eigen::Vector3d lever_arm = Eigen::Vector3d::Zero();         ///< m, IMU frame: the IMU point minus the legs' point
+  double lever_sigma = 0.0;                                    ///< m, per axis of the lever
+  double mount_sigma = 0.0;                                    ///< rad, per axis of robot_to_imu
+  bool variances_from_topic = false;                           ///< the fit's sample variances are the bridge's own
+};
+
+/// (m/s)^2, the fitted forward speed's variance at the endpoint (gain the speed's scale and slip correction). With
+/// the bridge's variances it is the fit's endpoint bound. Without, the samples carry configured sigmas that say
+/// nothing of this stretch: the scatter about the fitted line, unbiased over the fit's free samples, through the
+/// endpoint's coefficients (their l1 norm bounds any correlation between the samples).
+inline double legEdgeForwardVariance(const WheelFit & fit, double gain, bool variances_from_topic)
+{
+  if (variances_from_topic) {
+    return gain * gain * fit.endpoint_bound_vx;
   }
-  return leg_vel_sigma * leg_vel_sigma;
+  const int unknowns = fit.fit_order + 1;
+  const double free_samples = static_cast<double>(std::max(fit.samples - unknowns, 1));
+  const double scatter = static_cast<double>(fit.samples) / free_samples * fit.residual_rms * fit.residual_rms;
+  return gain * gain * std::max(fit.c_l1 * fit.c_l1, 1.0) * scatter;
 }
 
-/// (m/s)²; smooth rest-to-motion edge velocity variance with no binary static/moving jump:
-/// v_motion² = vx_mean² + osc_vel_trace + (|omega| * |lever_arm|)²,
-/// var = (v_motion² / (v_motion² + speed_thresh²)) * leg_vel_sigma².
-/// Identically 0 at exact rest (v_motion == 0), smoothly approaching leg_vel_sigma² under motion.
-inline double legEdgeVarianceContinuous(
-  double vx_mean, double osc_vel_trace, double omega_norm, double lever_norm, double speed_thresh, double leg_vel_sigma)
+/// The IMU point's velocity at a scan's end from the legs, v = R_robot_to_imu (g vx, 0, 0) + (omega - b_g) x r, with
+/// vx the speed fitted at the end (wheel_measurement.hpp), g its scale and slip correction (forward_gain) and omega
+/// the gyro's endpoint at the same instant. Its covariance takes every error to first order, each independent of
+/// the others: the fitted speed's (and the lateral one where the bridge observes it), the body's velocity
+/// oscillation within the scan (oscillation, IMU frame), the gyro endpoint's and the bias estimate's through the
+/// lever, the lever's own, and the mounting rotation's, which turns the forward velocity. Invalid without a fit,
+/// an endpoint or a gain.
+inline SpecificForceEdge legSpecificForceEdge(const std::optional<WheelFit> & fit,
+                                              const WheelAngularEndpoint & angular,
+                                              std::optional<double> forward_gain,
+                                              const Eigen::Vector3d & gyro_bias,
+                                              const Eigen::Matrix3d & gyro_bias_cov,
+                                              const Eigen::Matrix3d & oscillation,
+                                              const LegEdgeModel & model)
 {
-  const double walk_var = leg_vel_sigma * leg_vel_sigma;
-  if (!(speed_thresh > 0.0) || !std::isfinite(speed_thresh)) {
-    return walk_var;
+  if (!fit || !legEdgeValid(fit->samples, fit->v) || angular.status != WheelAngularStatus::kValid || !forward_gain) {
+    return {};
   }
-  const double v_fwd = std::isfinite(vx_mean) ? vx_mean : 0.0;
-  const double osc = (std::isfinite(osc_vel_trace) && osc_vel_trace > 0.0) ? osc_vel_trace : 0.0;
-  const double w = (std::isfinite(omega_norm) && omega_norm > 0.0) ? omega_norm : 0.0;
-  const double r = (std::isfinite(lever_norm) && lever_norm > 0.0) ? lever_norm : 0.0;
-  const double lever_speed = w * r;
-  const double v_sq = v_fwd * v_fwd + osc + lever_speed * lever_speed;
-  const double thresh_sq = speed_thresh * speed_thresh;
-  return (v_sq / (v_sq + thresh_sq)) * walk_var;
-}
-
-/// The levelling measurement's sigma, unit-vector units (rad). It describes the 1 s specific-force
-/// mean itself — exact at rest, a gait floor while moving — and the Kalman gain, through the attitude
-/// covariance, decides how much of it to use where the LiDAR is weak. Who else constrains roll/pitch
-/// does not enter: a sigma keyed on the scene was 6-15x off the residual while moving on the m20.
-inline double levellingSigma(bool body_static, double noise_static, double noise_moving)
-{
-  return body_static ? noise_static : noise_moving;
+  const double gain = *forward_gain;
+  const Eigen::Vector3d rate = angular.raw - gyro_bias;
+  const Eigen::Vector3d forward = model.robot_to_imu * Eigen::Vector3d(gain * fit->v, 0.0, 0.0);
+  const double lateral_var = model.variances_from_topic && fit->lateral_observed ? fit->endpoint_bound_lat : 0.0;
+  const Eigen::Vector3d speed_var(legEdgeForwardVariance(*fit, gain, model.variances_from_topic), lateral_var, 0.0);
+  const Eigen::Matrix3d lever = wheel_detail::skew(model.lever_arm);
+  const Eigen::Matrix3d turn = wheel_detail::skew(rate);
+  const Eigen::Matrix3d mount = wheel_detail::skew(forward);
+  Eigen::Matrix3d cov = model.robot_to_imu * speed_var.asDiagonal() * model.robot_to_imu.transpose() + oscillation;
+  cov.noalias() += lever * (angular.covariance + gyro_bias_cov) * lever.transpose();
+  cov.noalias() += (model.lever_sigma * model.lever_sigma) * turn * turn.transpose();
+  cov.noalias() += (model.mount_sigma * model.mount_sigma) * mount * mount.transpose();
+  SpecificForceEdge edge(legEdgeVelocity(gain * fit->v, model.robot_to_imu, rate, model.lever_arm),
+                         Eigen::Matrix3d(0.5 * (cov + cov.transpose())),
+                         true);
+  edge.valid = edge.velocity.allFinite() && edge.covariance.allFinite();
+  return edge;
 }
 
 /// The lean, in radians, that a horizontal acceleration error of this size puts on

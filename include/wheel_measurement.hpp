@@ -558,34 +558,7 @@ struct WheelModelParams
   /// m, IMU frame: the IMU point minus the legs' reference point (as
   /// gravity_align_leg_lever_arm).
   Eigen::Vector3d lever_arm = Eigen::Vector3d::Zero();
-  /// m/s, standstill 1-sigma floor for unified body-velocity observation when no per-sample variance topic is active.
-  /// Zero keeps the legacy fixed-walking floor (preserving unit tests that omit standstill blending).
-  double sigma_still = 0.0;
-  /// m/s, characteristic standstill speed scale (e.g. zupt_wheel_speed_thresh) for smooth rest-to-motion variance.
-  double motion_speed_thresh = 0.0;
-  /// (m/s)^2, trace of within-scan oscillatory IMU velocity variance tr(Sigma_{v,osc}) from ScanDeskewSummary.
-  double osc_vel_trace = 0.0;
 };
-
-/// Smooth dimensionless motion-excitation fraction s in [0, 1) from first-principles RMS body speed:
-/// v_motion^2 = v_fwd^2 + tr(Sigma_{v,osc}) + (|omega| * |lever_arm|)^2, s = v_motion^2 / (v_motion^2 + v_thresh^2).
-/// Identically 0 at exact rest (v_motion == 0), 0.5 at v_motion == v_thresh, approaching 1 continuously under motion.
-/// Returns 1.0 when v_thresh <= 0 so callers without standstill scaling keep full walking variance.
-inline double motionExcitationFraction(
-  double forward_speed, double osc_vel_trace, double omega_norm, double lever_norm, double speed_thresh)
-{
-  if (!(speed_thresh > 0.0) || !std::isfinite(speed_thresh)) {
-    return 1.0;
-  }
-  const double v_fwd = std::isfinite(forward_speed) ? forward_speed : 0.0;
-  const double osc = (std::isfinite(osc_vel_trace) && osc_vel_trace > 0.0) ? osc_vel_trace : 0.0;
-  const double w = (std::isfinite(omega_norm) && omega_norm > 0.0) ? omega_norm : 0.0;
-  const double r = (std::isfinite(lever_norm) && lever_norm > 0.0) ? lever_norm : 0.0;
-  const double lever_speed = w * r;
-  const double v_sq = v_fwd * v_fwd + osc + lever_speed * lever_speed;
-  const double thresh_sq = speed_thresh * speed_thresh;
-  return v_sq / (v_sq + thresh_sq);
-}
 
 /// Diagonal measurement variances. The lateral row exists only where the bridge
 /// observes the lateral axis.
@@ -613,30 +586,13 @@ inline WheelNoise composeR(const WheelFit & fit,
   const double gain_sq = params.variances_from_topic ? (gain * gain) : 1.0;
   const double scaled_sample_max_vx = gain_sq * fit.sample_max_vx;
   const double scaled_excess_vx = gain_sq * std::max(fit.endpoint_bound_vx - fit.sample_max_vx, 0.0);
-  const double walk_vx = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor);
-  const double walk_vy = fit.endpoint_bound_lat;
-  const double walk_vz = params.sigma_vz * params.sigma_vz;
-  const bool continuous_still =
-    !params.variances_from_topic && params.sigma_still > 0.0 && params.motion_speed_thresh > 0.0;
-  const double var_still = continuous_still ? (params.sigma_still * params.sigma_still) : 0.0;
-  const double s =
-    continuous_still
-      ? motionExcitationFraction(
-          fit.v * gain, params.osc_vel_trace, omega_norm, params.lever_arm.norm(), params.motion_speed_thresh)
-      : 1.0;
-  auto blend = [continuous_still, var_still, s](double walk_var) {
-    if (!continuous_still) {
-      return walk_var;
-    }
-    return var_still + s * std::max(walk_var - var_still, 0.0);
-  };
   WheelNoise noise;
-  noise.fit_vx = blend(walk_vx) + scaled_excess_vx;
-  noise.fit_vy = fit.lateral_observed ? blend(walk_vy) : walk_vy;
+  noise.fit_vx = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor) + scaled_excess_vx;
+  noise.fit_vy = fit.endpoint_bound_lat;
   noise.var_vx = noise.fit_vx + lever * lever;
   noise.lateral = fit.lateral_observed;
-  noise.var_vy = noise.lateral ? noise.fit_vy + lever * lever : 0.0;
-  noise.var_vz = blend(walk_vz) + lever * lever;
+  noise.var_vy = noise.lateral ? fit.endpoint_bound_lat + lever * lever : 0.0;
+  noise.var_vz = params.sigma_vz * params.sigma_vz + lever * lever;
   noise.R.diagonal() << noise.var_vx, noise.var_vy, noise.var_vz;
   return noise;
 }

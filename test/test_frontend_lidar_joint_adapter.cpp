@@ -1313,14 +1313,23 @@ lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> normalEquations(const Sh
 // Sigma_scan of the frame: the M20's angular noise (config/profiles/m20/fast_lio.yaml), a scan's gyro noise, a 2 ms
 // head time offset over a rate that changes by 0.3 rad/s about the vertical across the scan, and the deskew shear.
 // The position's block is zero, so it is of rank 3.
-Eigen::Matrix<double, 6, 6> scanSharedPoseError(double shear_variance)
+Eigen::Matrix<double, 6, 6> scanSharedPoseError(const Eigen::Matrix3d & shear)
 {
   Eigen::Matrix3d scan_rot_noise = Eigen::Vector3d(2.5e-8, 3.0e-8, 2.0e-8).asDiagonal();
   scan_rot_noise(0, 1) = scan_rot_noise(1, 0) = 0.4e-8;
+  const Eigen::Vector3d rate_change(0.05, -0.08, 0.3);
+  const Eigen::Matrix3d time_offset = 2e-3 * 2e-3 * rate_change * rate_change.transpose();
   Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
-  shared.bottomRightCorner<3, 3>() = fast_lio::computeScanCoherentRotCov(
-    0.05003 * M_PI / 180.0, scan_rot_noise, 2e-3, Eigen::Vector3d(0.05, -0.08, 0.3), shear_variance);
+  shared.bottomRightCorner<3, 3>() =
+    fast_lio::computeScanCoherentRotCov(0.05003 * M_PI / 180.0, scan_rot_noise, time_offset, shear);
   return shared;
+}
+
+// The deskew shear of a level body: 0.1 s scans, 400 rows over a 2 m lever, a vertical velocity sigma of 11 mm/s and
+// the M20's range sigma. About 3e-8 rad^2 on roll and pitch.
+Eigen::Matrix3d levelShear()
+{
+  return fast_lio::computeDeskewShearCov(0.1, 1600.0, 400, Eigen::Vector3d::UnitZ(), 1.2e-4, 0.015);
 }
 
 double relativeError(const Eigen::MatrixXd & actual, const Eigen::MatrixXd & expected)
@@ -1333,13 +1342,11 @@ double smallestEigenvalue(const Eigen::Matrix3d & symmetric)
   return Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(symmetric, Eigen::EigenvaluesOnly).eigenvalues()(0);
 }
 
-constexpr double kShearVariance = 3e-8;  // rad^2
-
 template<int ActiveDim>
 void expectTheTurnedEquationsOfTheWholeNoise()
 {
   const SharedPoseErrorFrame<ActiveDim> frame = sharedPoseErrorFrame<ActiveDim>();
-  const Eigen::Matrix<double, 6, 6> shared = scanSharedPoseError(kShearVariance);
+  const Eigen::Matrix<double, 6, 6> shared = scanSharedPoseError(levelShear());
   const auto clustered = normalEquations(frame, Eigen::Matrix<double, 6, 6>::Zero());
   const auto whole = normalEquations(frame, shared);
   ASSERT_GT(relativeError(clustered.G, whole.G), 0.5);  // the shared error is no rounding of the equations
@@ -1367,7 +1374,7 @@ TEST(ScanCoherentPoseNoise, TheTurnedEquationsAreThoseOfTheRowsWholeNoise)
 TEST(ScanCoherentPoseNoise, AFramesAttitudeIsNoBetterKnownThanTheErrorItsRowsShare)
 {
   const SharedPoseErrorFrame<6> frame = sharedPoseErrorFrame<6>();
-  const Eigen::Matrix<double, 6, 6> shared = scanSharedPoseError(kShearVariance);
+  const Eigen::Matrix<double, 6, 6> shared = scanSharedPoseError(levelShear());
   const Eigen::Matrix3d floor = shared.bottomRightCorner<3, 3>();
   const auto attitudeCovariance = [](const Eigen::Matrix<double, 6, 6> & information) -> Eigen::Matrix3d {
     const Eigen::Matrix<double, 6, 6> covariance = information.inverse();
@@ -1382,18 +1389,20 @@ TEST(ScanCoherentPoseNoise, AFramesAttitudeIsNoBetterKnownThanTheErrorItsRowsSha
   EXPECT_LT(relativeError(posterior - floor, clustered), 1e-9);
 }
 
-// The deskew shear tilts the sweep and does not turn it: it adds to roll and pitch alone, and Sigma_rot's yaw row and
-// column are those without it, bit for bit.
+// The deskew shear of a level body tilts the sweep and does not turn it: it adds to roll and pitch alone, and
+// Sigma_rot's yaw row and column are those without it, bit for bit.
 TEST(ScanCoherentPoseNoise, TheDeskewShearAddsToRollAndPitchAlone)
 {
-  const Eigen::Matrix3d without = scanSharedPoseError(0.0).bottomRightCorner<3, 3>();
-  const Eigen::Matrix3d with = scanSharedPoseError(kShearVariance).bottomRightCorner<3, 3>();
+  const Eigen::Matrix3d shear = levelShear();
+  ASSERT_GT(shear(0, 0), 1e-9);
+  const Eigen::Matrix3d without = scanSharedPoseError(Eigen::Matrix3d::Zero()).bottomRightCorner<3, 3>();
+  const Eigen::Matrix3d with = scanSharedPoseError(shear).bottomRightCorner<3, 3>();
   EXPECT_TRUE((with.row(2).array() == without.row(2).array()).all());
   EXPECT_TRUE((with.col(2).array() == without.col(2).array()).all());
   EXPECT_EQ(with(0, 1), without(0, 1));
   EXPECT_EQ(with(1, 0), without(1, 0));
-  EXPECT_NEAR(with(0, 0) - without(0, 0), kShearVariance, 1e-21);
-  EXPECT_NEAR(with(1, 1) - without(1, 1), kShearVariance, 1e-21);
+  EXPECT_NEAR(with(0, 0) - without(0, 0), shear(0, 0), 1e-21);
+  EXPECT_NEAR(with(1, 1) - without(1, 1), shear(1, 1), 1e-21);
 }
 
 }  // namespace

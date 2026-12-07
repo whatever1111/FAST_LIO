@@ -882,6 +882,10 @@ void fillClusterRows(const MeasurementScratch & scratch,
   const M3D lidar_rot = s.offset_R_L_I.toRotationMatrix();
   const V3D lidar_pos = s.offset_T_L_I;
   const V3D pos = s.pos;
+  // The sensor's angular noise turns the whole frame: the scan's shared pose error carries it once
+  // (scanSharedPoseError), so a row's own variance leaves it out. The planes keep it.
+  lio_slam_core::PhysicalPointNoiseParams ray_noise = noise;
+  ray_noise.alpha_bin_rad = 0.0;
   // Each row from its own point, plane and Jacobian: the threads share nothing here either.
 #ifdef MP_EN
 #pragma omp parallel for schedule(static)
@@ -904,7 +908,7 @@ void fillClusterRows(const MeasurementScratch & scratch,
     }
     const V3D normal = row.h.template head<3>();
     const double sin_incidence = range > 0.0 ? (rot * ray).cross(normal).norm() / range : 0.0;
-    row.diagonalVariance = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, noise);
+    row.diagonalVariance = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, ray_noise);
     row.slot = clusters.attachments[scratch.selected_raw_indices[static_cast<std::size_t>(r)]].slot;
   }
 }
@@ -956,24 +960,42 @@ void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
 }
 
 // The pose error every row of this evaluation shares (scan_coherent_pose_noise.hpp), in the rows' order: the
-// position, then the attitude in the body frame. The deskew shear takes the prior's vertical velocity in the body
-// frame over the roll/pitch lever of this evaluation's own rows.
+// position, then the attitude in the body frame. The deskew shear takes the body's velocity along the vertical up
+// (body frame), the prior's error and the scan's oscillation, over the roll/pitch lever of this evaluation's own
+// rows; with the lidar extrinsic held fixed, the ledger's calibration error enters as the scan meets it anew.
 Eigen::Matrix<double, 6, 6> scanSharedPoseError(const FrontendParams & params,
                                                 const MeasurementInputs & inputs,
                                                 const MeasurementTelemetry & telemetry,
                                                 const state_ikfom & state,
+                                                const V3D & up,
                                                 int rows)
 {
   constexpr int kVelocity = decltype(state_ikfom::vel)::IDX;
   const ScanDeskewSummary & deskew = inputs.scan_deskew;
   const M3D to_body = state.rot.toRotationMatrix().transpose();
   const M3D body_velocity = to_body * inputs.prior_covariance.block<3, 3>(kVelocity, kVelocity) * to_body.transpose();
-  const double vz_var = body_velocity(2, 2) + deskew.verticalVelocityVibrationVariance();
-  const double shear = deskewShearVariance(deskew.duration, telemetry.lidar_rot_obs_rp_min, rows, vz_var);
-  const double tau = params.fe_calibration_ledger.present ? params.fe_calibration_ledger.tau_s : 0.0;
+  const double vertical_var = up.dot((body_velocity + deskew.oscillatoryVelCov()) * up);
+  const double sigma_r = params.lidar_noise.sigma_r_m;
+  const double rp_information = telemetry.lidar_rot_obs_rp_min;
+  const auto & ledger = params.fe_calibration_ledger;
+  const double tau = ledger.present ? ledger.tau_s : 0.0;
   Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
-  shared.bottomRightCorner<3, 3>() = computeScanCoherentRotCov(
-    params.lidar_noise.alpha_bin_rad, deskew.rot_noise, tau, deskew.rateChange(), shear, deskew.oscillatoryRotCov());
+  shared.bottomRightCorner<3, 3>() =
+    computeScanCoherentRotCov(params.lidar_noise.alpha_bin_rad,
+                              deskew.rot_noise,
+                              deskew.timeOffsetRotCov(tau),
+                              computeDeskewShearCov(deskew.duration, rp_information, rows, up, vertical_var, sigma_r));
+  if (!params.extrinsic_est_en && ledger.present) {
+    shared += computeCalibrationAdvectionPoseCov(ledger.trans_m,
+                                                 ledger.rot_deg * (M_PI / 180.0),
+                                                 state.vel.norm(),
+                                                 deskew.duration,
+                                                 deskew.rate_integral,
+                                                 rp_information,
+                                                 rows,
+                                                 up,
+                                                 sigma_r);
+  }
   return shared;
 }
 
@@ -1210,7 +1232,7 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   reduceToClusters(state,
                    data,
                    outputs.effective_rows,
-                   scanSharedPoseError(params_, inputs, telemetry_, state, outputs.effective_rows));
+                   scanSharedPoseError(params_, inputs, telemetry_, state, up_body, outputs.effective_rows));
   if (params_.degeneracy_spectrum_trace) {
     traceSpectrum(params_, spectrum_clock_, inputs, outputs, data);
   }

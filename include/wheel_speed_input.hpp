@@ -135,6 +135,7 @@ public:
     var_vx_ = sigma_vx * sigma_vx;
     var_lat_ = sigma_lat * sigma_lat;
   }
+  bool variancesFromTopic() const { return variances_from_topic_; }
 
   // The callbacks' part: the caller holds the node's mtx_twist.
 
@@ -198,6 +199,18 @@ public:
     }
     imu_forward_.emplace_back(t, a_forward);
   }
+  /// Drops the recorded samples before t, which no slip window ending from here on reaches.
+  void forgetImuBefore(double t)
+  {
+    while (!imu_forward_.empty() && imu_forward_.front().first < t) {
+      imu_forward_.pop_front();
+    }
+  }
+  /// The slip regressor phi at t_end over the recorded samples (slipPhi).
+  std::optional<double> slipFractionAt(double t_end, double window_s, double phi0) const
+  {
+    return slipPhi(imu_forward_, t_end, window_s, phi0);
+  }
 
   /// The wheel step after this scan's IMU samples were recorded, using its timestamped raw angular endpoint.
   /// prior is the filter covariance immediately before the wheel update, used only for diagnostic NIS.
@@ -211,13 +224,10 @@ public:
                  const WheelModelParams & params,
                  const Eigen::Matrix<double, kWheelStateDim, kWheelStateDim> & prior)
   {
-    const double t_begin = t_end - params.slip_window_s;
-    while (!imu_forward_.empty() && imu_forward_.front().first < t_begin) {
-      imu_forward_.pop_front();
-    }
+    forgetImuBefore(t_end - params.slip_window_s);
     WheelStep out;
     out.ring = ring;
-    out.phi = slipPhi(imu_forward_, t_end, params.slip_window_s, params.slip_phi0);
+    out.phi = slipFractionAt(t_end, params.slip_window_s, params.slip_phi0);
     if (!ring.fit) {
       if (ring.fit_status == WheelFitStatus::kNoSample) {
         ++counts_.no_sample;

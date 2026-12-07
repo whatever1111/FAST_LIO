@@ -170,6 +170,18 @@ public:
   /// closes it.
   fast_lio::ImuSpecificForceWindow & specificForceWindow() { return specific_force_window_; }
   const fast_lio::ImuSpecificForceWindow & specificForceWindow() const { return specific_force_window_; }
+  /// The filter's updates since the last call move the window's correlation with the state along. One the filter
+  /// cannot express as a transition (esekf::takeUpdateTransition()) ends the window without a measurement.
+  void followFilterUpdates(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state)
+  {
+    if (!kf_state.updateTransitionPending())
+      return;
+    fast_lio::ImuSpecificForceWindow::StateMatrix transition;
+    if (kf_state.takeUpdateTransition(transition))
+      specific_force_window_.onFilterLinearStep(transition);
+    else if (specific_force_window_.armed())
+      specific_force_window_.reset();
+  }
   /// What the last Process() propagated, for the scan's shared pose error (scan_coherent_pose_noise.hpp).
   const fast_lio::ScanDeskewSummary & scanDeskew() const { return scan_deskew_; }
 #ifdef FASTLIO_TEST_HOOKS
@@ -206,6 +218,7 @@ private:
     imu_need_init_ = false;
     cov_acc = cov_acc_scale;
     cov_gyr = cov_gyr_scale;
+    kf_state.restartUpdateTransition();
     specific_force_window_.restart(degraded ? fast_lio::SpecificForceEdge{} : fast_lio::restingEdge());
   }
   // The raw samples' change per second across the pair the next steps integrate, for their quadrature remainder
@@ -293,7 +306,8 @@ private:
                    const input_ikfom & in)
   {
     integration_ledger_.observe(begin, end);
-    const state_ikfom & before = kf_state.get_x();
+    followFilterUpdates(kf_state);
+    const state_ikfom before = kf_state.get_x();
     fast_lio::ImuStepInput step_in;
     step_in.h = dt;
     step_in.rotation = before.rot.toRotationMatrix();
@@ -304,11 +318,17 @@ private:
     gravity.S2_Mx(step_in.gravity_tangent, no_step);
     step_in.rate_change = step_rate_slope_ * dt;
     step_in.force_change = step_force_slope_ * dt;
-    const fast_lio::ExactImuStep23 step =
-      fast_lio::computeExactImuDiscretization(step_in, {cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc});
-    specific_force_window_.accumulateSubstep(step_in.rate, V3D(in.gyro), V3D(in.acc), dt);
+    const fast_lio::ImuContinuousPsd psd{cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc};
+    const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(step_in, psd);
+    const fast_lio::ImuNominalStep nominal =
+      fast_lio::propagateExactImuNominal(step_in, before.pos, before.vel, gravity.get_vect());
+    state_ikfom next = before;
+    next.rot = before.rot * SO3::exp(nominal.turn);
+    next.vel = nominal.velocity;
+    next.pos = nominal.position;
+    specific_force_window_.accumulateSubstep(step_in, V3D(in.gyro), V3D(in.acc), psd, kf_state.get_P(), step.phi);
     scan_deskew_.addStep(step.qd.block<3, 3>(3, 3), step_in.rate, dt, step_in.specific_force);
-    kf_state.predict_exact_step(dt, in, step.phi, step.qd);
+    kf_state.predict_exact_step(next, step.phi, step.qd);
     const state_ikfom & state = kf_state.get_x();
     const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};
     fast_lio::stageExportSubstep(export_substeps_,
@@ -692,7 +712,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     if (fast_lio::applyImuGapInflation(P, inflation))
       kf_state.change_P(P);
     fast_lio::recordImuGap(&gap_summary, inflation, gap_interval);
-    specific_force_window_.restart(fast_lio::SpecificForceEdge{});  // no window spans a gap
+    specific_force_window_.reset();  // no window spans a gap
     gap_run = 0.0;
     gap_interval = 0.0;
   };

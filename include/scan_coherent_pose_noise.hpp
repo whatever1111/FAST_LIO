@@ -7,12 +7,10 @@
 //     dtheta_L of variance alpha_bin^2 I moves a point by -[R_IL p_L]x psi, which is the pose error J psi with
 //     J = [R [t_IL]x; I] (lidarOriginAnglePoseCov); the rows' own variances leave it out, so it is counted once, and
 //     a ray along its plane's normal carries none of it whatever the lever arm t_IL;
-//   - the gyro's white noise over the scan, which the deskew carries into a point at t by its integral from t to
-//     the scan's end, turned into the end frame: over the scan's points (1/T^2) int u^2 S(u) Q_g S(u)^T du with
-//     S(u) = R(T)^T R(u) (ScanDeskewSummary::rotWalkCov());
-//   - the body's velocity along the vertical, the prior's error and its oscillation within the scan, which the deskew
-//     carries in with opposite signs into the two halves of a spinning head's sweep (they lie T_scan / pi apart in
-//     time): over the roll/pitch lever of the scan's rows that is a tilt about the horizontal axes.
+//   - the gyro's white noise between a point and the end of the scan. rotWalkCov() is the analytic uniform-time
+//     case. The live solver integrates the signed score of its actual timed rows, including acceleration;
+//   - residual oscillation within the scan. The live solver carries the propagated velocity itself in the signed
+//     point-to-plane Jacobian. Its covariance and all its live-state cross terms then enter the same Joseph step.
 //
 // The fixed lidar calibration is not among them: an error fixed in the body is the same in every scan and in the
 // map those scans wrote, and the update takes it as one latent parameter of both (cluster_woodbury_solver.hpp,
@@ -37,13 +35,82 @@
 #include <Eigen/LU>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <fast_lio_interfaces/fe_export_v2/cluster_plane_uncertainty.hpp>
+#include <limits>
 
+#include "export_imu_substep.hpp"
 #include "imu_exact_discretization.hpp"
 
 namespace fast_lio
 {
+
+// The IMU step has no extrinsic driving noise or coupling from the extrinsics.
+// The 17 physical export coordinates contain every nonzero entry of Q_scan.
+inline ExactImuStep23::Matrix scanProcessNoise(const fe::ScanImuCompound & scan,
+                                               const ExactImuStep23::Matrix * rewritten_marginal = nullptr,
+                                               std::int64_t first = std::numeric_limits<std::int64_t>::min(),
+                                               std::int64_t last = std::numeric_limits<std::int64_t>::max())
+{
+  // An unrecorded rewrite inside this scan destroys the source decomposition.
+  // Its credible marginal bounds the projection on the shared raw noise.
+  if (rewritten_marginal)
+    return *rewritten_marginal;
+  fe::LiveStateMatrix accumulated = fe::LiveStateMatrix::Zero(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  auto start = scan.tStartNs;
+  for (const auto & step : scan.substeps) {
+    const auto end = start + step.dtNs;
+    const fe::LiveStateMatrix carried = step.phiStep * accumulated * step.phiStep.transpose();
+    accumulated = 0.5 * (carried + carried.transpose());
+    if (end > first && start < last)
+      accumulated += step.qStep;
+    start = end;
+  }
+  ExactImuStep23::Matrix out = ExactImuStep23::Matrix::Zero();
+  for (std::size_t i = 0; i < kExportLiveFromFilter.size(); ++i)
+    for (std::size_t j = 0; j < kExportLiveFromFilter.size(); ++j)
+      out(kExportLiveFromFilter[i], kExportLiveFromFilter[j]) = accumulated(i, j);
+  return out;
+}
+
+// A retained raw endpoint first drives the interval that ends at its stamp.
+// A bracketed tail keeps the last acquired sample and its queued successor;
+// a held tail can keep both members of the last acquired pair.
+struct ScanImuBoundary
+{
+  using Stamp = std::int64_t;
+  static constexpr Stamp none = std::numeric_limits<Stamp>::min();
+  std::array<Stamp, 3> latest{none, none, none};
+  Stamp previous_end = none, previous_raw = none, first_new = none;
+  void observe(Stamp stamp)
+  {
+    if (stamp <= latest[2])
+      return;
+    if (first_new == none && stamp > previous_raw)
+      first_new = stamp;
+    latest = {latest[1], latest[2], stamp};
+  }
+  struct Support
+  {
+    Stamp head_end, tail_start;
+    bool fresh_tail, continuous;
+  };
+  Support finish(Stamp scan_begin, Stamp scan_end, Stamp newest)
+  {
+    const bool bracket = newest > scan_end && latest[2] < scan_end;
+    const Stamp oldest = latest[bracket ? 2 : 1], tail = latest[bracket ? 1 : 0];
+    const Support out{first_new == none ? scan_end : first_new,
+                      tail,
+                      oldest > previous_raw && tail >= scan_begin,
+                      previous_end == scan_begin};
+    previous_end = scan_end;
+    previous_raw = std::max(newest, latest[2]);
+    first_new = none;
+    return out;
+  }
+};
 
 /// A symmetric matrix's positive semi-definite part: rounding leaves a difference of second moments slightly
 /// indefinite.

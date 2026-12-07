@@ -182,6 +182,14 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
   feed.endpoint.stamp.clockDomain = clockDomain_;
   feed.endpoint.stamp.clockEpoch = worker_->config().clockEpoch;
   feed.endpoint.stamp.ns = exportStampNs(stampSec);
+  if (worker_->config().thetaCols == kLedgerThetaCols) {
+    feed.calibrationUnknown = filter.calibrationHistory == nullptr;
+    if (filter.calibrationHistory) {
+      feed.resetJL.setZero(fe::kLiveDimStage2MainPose, kLedgerThetaCols);
+      for (std::size_t i = 0; i < kExportLiveFromFilter.size(); ++i)
+        feed.resetJL.row(i) = filter.calibrationHistory->row(kExportLiveFromFilter[i]);
+    }
+  }
   feed.endpoint.pOdomBase = posOdom;
   feed.endpoint.qOdomBase = filter.rotationOdom;
   feed.endpoint.timeJacobianOdom << filter.velocityOdom, filter.rotationOdom * filter.angularVelocityBody;
@@ -216,6 +224,9 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
     feed.postTransition = liveTransition(*steps.postTransition);
     feed.postNoise = exportLiveBlock(*steps.postNoise);
     feed.postTheta.setZero(fe::kLiveDimStage2MainPose, thetaCols);
+    if (thetaCols == kLedgerThetaCols && measurement.postCalibration())
+      for (std::size_t i = 0; i < kExportLiveFromFilter.size(); ++i)
+        feed.postTheta.row(i) = measurement.postCalibration()->row(kExportLiveFromFilter[i]);
   }
   feed.hasLidarUpdate = steps.lidarUpdate != nullptr && !feed.afterSeed;
   if (!feed.hasLidarUpdate)
@@ -225,7 +236,7 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
   witness.aTop18 = liveTransition(update.aTop18);
   witness.qKTop18 = exportLiveBlock(update.qKTop18);
   witness.hitSlots = measurement.poseEquations()->hit_slots;
-  witness.wTop18.setZero(fe::kLiveUpdateDim, update.wTop18.cols());
+  feed.prepareWitnessGain(witness.hitSlots.size());
   witness.cThetaTop18.setZero(fe::kLiveUpdateDim, thetaCols);
   // The calibration's pose sensitivity the update's gain considered, where it considered one.
   const CalibrationPoseMatrix calibration =
@@ -233,7 +244,8 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
                                         : publishedCalibrationAsPoseError(measurement.linearizationRotation(), filter);
   const Eigen::Matrix<double, kExportFilterDim, kLedgerThetaCols> onCalibration = update.resetGain * calibration;
   for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row) {
-    witness.wTop18.row(static_cast<Eigen::Index>(row)) = update.wTop18.row(kExportLiveFromFilter[row]);
+    witness.wTop18.row(static_cast<Eigen::Index>(row)) =
+      update.wTop18.row(kExportLiveFromFilter[row]).head(witness.wTop18.cols());
     if (thetaCols == kLedgerThetaCols)
       witness.cThetaTop18.row(static_cast<Eigen::Index>(row)) = onCalibration.row(kExportLiveFromFilter[row]);
   }

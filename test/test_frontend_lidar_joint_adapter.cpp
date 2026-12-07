@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <iostream>
@@ -21,8 +22,69 @@
 
 #include "IMU_Processing.hpp"
 #include "frontend_lidar_joint_adapter.hpp"
+#include "frontend_measurement.hpp"
 #include "plane_fit.hpp"
 #include "scan_coherent_pose_noise.hpp"
+
+#if defined(__GLIBC__)
+// Eigen 3.3 may call malloc directly. Count the test thread's actual heap
+// acquisitions, including C++ allocation, only inside the warmed operations.
+namespace
+{
+thread_local std::size_t * anchor_allocations = nullptr;
+}
+extern "C" void * __libc_malloc(std::size_t) noexcept;
+extern "C" void * __libc_calloc(std::size_t, std::size_t) noexcept;
+extern "C" void * __libc_realloc(void *, std::size_t) noexcept;
+extern "C" void * malloc(std::size_t n) noexcept
+{
+  if (anchor_allocations)
+    ++*anchor_allocations;
+  return __libc_malloc(n);
+}
+extern "C" void * calloc(std::size_t n, std::size_t size) noexcept
+{
+  if (anchor_allocations)
+    ++*anchor_allocations;
+  return __libc_calloc(n, size);
+}
+extern "C" void * realloc(void * p, std::size_t n) noexcept
+{
+  if (anchor_allocations && n)
+    ++*anchor_allocations;
+  return __libc_realloc(p, n);
+}
+
+TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnessBuffers)
+{
+  fast_lio::MeasurementClusters clusters;
+  fast_lio::CompanionFeed feed;
+  lio_slam_core::CollectiveSkfUpdate<6, 23> out;
+  out.gain.setZero();
+  out.kActive.setZero();
+  out.anchor.transform.setZero(6, 72);
+  const Eigen::Matrix<double, 23, 23> reset = Eigen::Matrix<double, 23, 23>::Identity();
+  auto pack = [&](int hits) {
+    const int cols = 6 * hits;
+    clusters.keyframes.prepareAnchorBlocks(23, cols);
+    clusters.keyframes.prepareAnchorSensitivity(cols, 7);
+    out.anchor.cols = cols;
+    lio_slam_core::closeCollectiveWitness(reset, out);
+    feed.prepareWitnessGain(hits);
+    return feed.lidarUpdate.wTop18.cols() == cols && clusters.keyframes.anchor.cols() >= cols;
+  };
+  ASSERT_TRUE(pack(12));
+  ASSERT_TRUE(pack(4));
+  std::size_t allocations = 0;
+  bool shapes = true;
+  anchor_allocations = &allocations;
+  for (int i = 0; i < 20; ++i)
+    shapes &= pack(i % 2 ? 4 : 12);
+  anchor_allocations = nullptr;
+  EXPECT_TRUE(shapes);
+  EXPECT_EQ(allocations, 0U);
+}
+#endif
 
 namespace fastlio::lidar_joint
 {

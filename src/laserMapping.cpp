@@ -4129,6 +4129,29 @@ private:
     return true;
   }
 
+  fast_lio::ScanImuBoundary lidar_imu_boundary_;
+  static std::optional<std::int64_t> laterImuStamp(std::optional<std::int64_t> a, std::optional<std::int64_t> b)
+  {
+    return a && b ? std::optional<std::int64_t>(std::max(*a, *b)) : (a ? a : b);
+  }
+
+  // Sync leaves the first valid after-end sample in the FIFO. The mutually
+  // exclusive ingestion/sync group keeps the selection fixed during this scan.
+  std::int64_t newestScanImuStamp() const
+  {
+    std::lock_guard<std::mutex> lock(mtx_buffer);
+    const auto stamp = [](const auto & sample) {
+      return get_time_sec(sample->header.stamp);
+    };
+    const auto prefix = fast_lio::imuPrefixThrough(imu_buffer, lidar_end_time, stamp);
+    const auto next =
+      fast_lio::imuSampleAfterPrefix(imu_buffer, prefix, lidar_end_time, stamp, [](const auto & sample) {
+        return validImuForConsumption(sample.message);
+      });
+    return next < imu_buffer.size() ? rclcpp::Time(imu_buffer[next]->header.stamp).nanoseconds()
+                                    : fast_lio::exportStampNs(lidar_end_time);
+  }
+
   // The body-velocity update after the lidar update, at rest and under way alike: the paired samples of the scan's
   // own span fitted at its end, the slip regressor from the raw IMU (recordWheelImu()), one non-iterated update
   // with the fit's own covariance (wheel_measurement.hpp), and one [WHEEL] line per scan. A scan without a
@@ -4145,31 +4168,86 @@ private:
       ring = wheel_speed_.read(Measures.lidar_beg_time, lidar_end_time, edge_samples_.wheel_ns);
     }
     // The endpoint rate is a mean of raw samples: its variance is a sample's, not the gyro's noise density.
-    const auto angular =
-      fast_lio::angularEndpointFromImu(Measures.imu, lidar_end_time, p_imu->gyroSampleVariance(), edge_samples_.imu_ns);
+    const auto angular = fast_lio::angularEndpointFromImu(
+      Measures.imu,
+      lidar_end_time,
+      fast_lio::nominalImuSampleVariance(p_imu->cov_gyr_scale).cwiseMax(p_imu->gyroSampleVariance()),
+      laterImuStamp(edge_samples_.imu_ns, wheel_update_samples_.imu_ns));
     fast_lio::WheelModelParams model;
     model.variances_from_topic = !p.wheel_cov_topic.empty();
     model.speed_scale = p.wheel_speed_scale;
     model.slip_k = p.wheel_slip_k;
-    model.slip_phi0 = p.wheel_slip_phi0;
+    model.forward_imu = p.R_robot_to_imu.col(0);
+    // Center every retained input at the same current bias, including readings
+    // accumulated before a filter correction changed the bias estimate.
+    model.slip_phi0 = p.wheel_slip_phi0 + model.forward_imu.dot(kf.get_x().ba) / fast_lio::kSlipGravity;
+    model.forward_bias_psd = model.forward_imu.cwiseAbs2().dot(p_imu->cov_bias_acc);
+    model.sigma_mount = fast_lio::LegEdgeModel{}.mount_sigma;
     model.slip_window_s = p.wheel_slip_fx_window_s;
     model.sigma_vx_floor = p.wheel_vel_noise_vx;
     model.sigma_vz = p.wheel_vel_noise_vz;
     model.sigma_lever = p.wheel_lever_sigma;
+    model.edge_sigma = p.gravity_align_leg_vel_sigma;
+    model.sigma_vy = p.wheel_vel_noise_vy;
     model.lever_arm = p.wheel_lever_arm;
     const state_ikfom st = kf.get_x();
-    const fast_lio::WheelStep step = wheel_speed_.step(
-      ring, lidar_end_time, angular, st.rot.toRotationMatrix(), st.vel, st.bg, p.R_robot_to_imu, model, kf.get_P());
+    fast_lio::WheelStep step = wheel_speed_.step(ring,
+                                                 lidar_end_time,
+                                                 angular,
+                                                 st.rot.toRotationMatrix(),
+                                                 st.vel,
+                                                 st.bg,
+                                                 p.R_robot_to_imu,
+                                                 model,
+                                                 kf.get_P(),
+                                                 edge_samples_.imu_ns,
+                                                 true);
     if (step.measurement) {
-      // The wheel diagnostics' residual_norm is dimensionless after whitening. z/h/R stay native for the CSV.
+      // The implicit rows stay in speed units. NIS uses their actual joint innovation.
       EkfUpdateDiagnostics wheelDiagnostics;
       Eigen::Matrix<double, 23, 23> wheelCovarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
       if (p.kalman_channel_diag_en)
         wheelCovarianceBefore = kf.get_P();
-      kf.update_simple(step.jacobian_white,
-                       step.residual_white,
-                       step.variances_white,
-                       p.kalman_channel_diag_en ? &wheelDiagnostics : nullptr);
+      const auto rows =
+        fast_lio::wheelSplitRows(*step.measurement, *ring.fit, model, step.phi.value_or(0.0), step.phi_variance);
+      using Filter = std::decay_t<decltype(kf)>;
+      Filter::LinearUpdateStep<3> correction;
+      p_imu->followFilterUpdates(kf);
+      const bool shared = !rows.shared.isZero(0.0);
+      // The prediction can already have read the first raw endpoint past the
+      // scan end. It stays queued until the following scan consumes it.
+      const auto latest_raw = newestScanImuStamp();
+      kf.noteMeasurementImuStamp(latest_raw);
+      const double newest = static_cast<double>(latest_raw) / 1e9;
+      const double earliest =
+        model.slip_k != 0 ? std::min(angular.t0, lidar_end_time - model.slip_window_s) : angular.t0;
+      const auto & recent = kf.wheelImuPrior(earliest, newest);
+      const Filter::cov dependent = shared ? recent : Filter::cov::Zero().eval();
+      const bool accepted = kf.update_split<3>(rows.rows,
+                                               rows.h,
+                                               rows.residual,
+                                               rows.own + 2.0 * rows.shared,
+                                               dependent,
+                                               correction,
+                                               &wheelDiagnostics,
+                                               &rows.persistent,
+                                               &rows.shared);
+      wheel_speed_.finishNativeStep(step, accepted);
+      if (!accepted) {
+        RCLCPP_INFO(get_logger(), "%s", fast_lio::wheelLine(lidar_end_time, step, wheel_speed_.counts()).c_str());
+        return false;
+      }
+      step.nis = wheelDiagnostics.weighted_residual_squared;
+      if (shared) {
+        Filter::cov taken;
+        kf.takeUpdateTransition(taken);
+        auto & window = p_imu->specificForceWindow();
+        if (window.enabled()) {
+          const Filter::cov increment = correction.transition * dependent * correction.transition.transpose() +
+                                        2 * correction.gain * rows.shared * correction.gain.transpose();
+          window.onDependentUpdate(correction.transition / std::sqrt(2.0), Filter::cov::Identity(), 0.5 * increment);
+        }
+      }
       state_point = kf.get_x();  // re-read corrected state
       if (p.kalman_channel_diag_en) {
         writeKalmanChannel("wheel",
@@ -4181,7 +4259,8 @@ private:
                            step.measurement->h,
                            &step);
       }
-      wheel_update_samples_ = {ring.fit->last_stamp_ns, angular.last_stamp_ns};
+      wheel_update_samples_ = {ring.fit->last_stamp_ns,
+                               std::max(angular.last_stamp_ns, step.last_slip_ns.value_or(angular.last_stamp_ns))};
     }
     RCLCPP_INFO(this->get_logger(), "%s", fast_lio::wheelLine(lidar_end_time, step, wheel_speed_.counts()).c_str());
     return step.measurement.has_value();
@@ -4191,10 +4270,17 @@ private:
   // gravity alignment's leg edges alike; what no slip window ending from here on reaches goes.
   void recordWheelImu(const fast_lio::FrontendParams & p)
   {
+    const double raw_scale = p_imu->gravity_norm() / fast_lio::G_m_s2;
+    // The configured PSD is in physical units; the slip fit reads raw message units.
+    // 5 ms is the nominal 200 Hz sensor aperture even when the transport loses samples.
+    const M3D fallback = fast_lio::nominalImuSampleVariance(p_imu->cov_acc_scale, raw_scale).asDiagonal();
+    const V3D forward = p.R_robot_to_imu.col(0);
     for (const auto & imu : Measures.imu) {
       const auto & a = imu->linear_acceleration;
-      wheel_speed_.recordImu(get_time_sec(imu->header.stamp),
-                             fast_lio::wheelForward(p.R_robot_to_imu, V3D(a.x, a.y, a.z)));
+      const M3D covariance = fast_lio::imuSampleCovariance(imu->linear_acceleration_covariance, fallback);
+      wheel_speed_.recordImuNs(rclcpp::Time(imu->header.stamp).nanoseconds(),
+                               fast_lio::wheelForward(p.R_robot_to_imu, V3D(a.x, a.y, a.z)) / raw_scale,
+                               forward.dot(covariance * forward) / (raw_scale * raw_scale));
     }
     wheel_speed_.forgetImuBefore(lidar_end_time - p.wheel_slip_fx_window_s);
   }
@@ -5686,6 +5772,7 @@ private:
   {
     fast_lio::PublishedFilterState filter;
     filter.covariance = &kf.get_P();
+    filter.calibrationHistory = kf.calibrationHistory();
     filter.rotationOdom = state_point.rot;
     filter.velocityOdom = state_point.vel;
     filter.angularVelocityBody = p_imu->lastDeskewAngularVelocity();
@@ -5831,8 +5918,9 @@ private:
     fast_lio::ImuSpecificForceWindow & window = p_imu->specificForceWindow();
     window.noteScan(body_static_now);
     fast_lio::SpecificForceEdge end;
+    std::optional<std::int64_t> last_slip_ns;
     if (p.gravity_align_lin_accel_comp) {
-      end = legEdgeAtScanEnd(p);
+      end = legEdgeAtScanEnd(p, last_slip_ns);
     } else if (body_static_now) {
       end = fast_lio::restingEdge();
     } else {
@@ -5849,7 +5937,8 @@ private:
                              kf.get_x().bg,
                              kf.get_P().block<3, 3>(kGyroBias, kGyroBias));
     if (end.has_leg_kinematics && (found || (!was_armed && window.armed()))) {
-      edge_samples_ = {end.last_wheel_stamp_ns, end.last_imu_stamp_ns};
+      edge_samples_ = {end.last_wheel_stamp_ns,
+                       std::max(end.last_imu_stamp_ns, last_slip_ns.value_or(end.last_imu_stamp_ns))};
       edge_took_scan_samples_ = true;
     }
     if (!found)
@@ -5888,7 +5977,8 @@ private:
   // wheel_update_samples_; the slip regressor's past the last edge's). The edge's own velocity sigma and the legs'
   // per axis are the profile's (gravity_align_leg_vel_sigma, wheel_vel_noise_*): a profile that states none and no
   // variance topic gives no edge.
-  fast_lio::SpecificForceEdge legEdgeAtScanEnd(const fast_lio::FrontendParams & p)
+  fast_lio::SpecificForceEdge legEdgeAtScanEnd(const fast_lio::FrontendParams & p,
+                                               std::optional<std::int64_t> & last_slip_ns)
   {
     const auto later = [](std::optional<std::int64_t> a, std::optional<std::int64_t> b) {
       return a && b ? std::optional<std::int64_t>(std::max(*a, *b)) : (a ? a : b);
@@ -5900,14 +5990,20 @@ private:
                                lidar_end_time,
                                later(edge_samples_.wheel_ns, wheel_update_samples_.wheel_ns));
     }
-    const auto angular = fast_lio::angularEndpointFromImu(Measures.imu,
-                                                          lidar_end_time,
-                                                          p_imu->gyroSampleVariance(),
-                                                          later(edge_samples_.imu_ns, wheel_update_samples_.imu_ns));
-    const std::optional<double> gain = fast_lio::slipCorrect(
-      p.wheel_speed_scale,
-      wheel_speed_.slipFractionAt(lidar_end_time, p.wheel_slip_fx_window_s, p.wheel_slip_phi0, edge_samples_.imu_ns),
-      p.wheel_slip_k);
+    const auto angular = fast_lio::angularEndpointFromImu(
+      Measures.imu,
+      lidar_end_time,
+      fast_lio::nominalImuSampleVariance(p_imu->cov_gyr_scale).cwiseMax(p_imu->gyroSampleVariance()),
+      later(edge_samples_.imu_ns, wheel_update_samples_.imu_ns));
+    const std::optional<double> gain =
+      fast_lio::slipCorrect(p.wheel_speed_scale,
+                            wheel_speed_.slipFractionAt(lidar_end_time,
+                                                        p.wheel_slip_fx_window_s,
+                                                        p.wheel_slip_phi0 + p.R_robot_to_imu.col(0).dot(kf.get_x().ba) /
+                                                                              fast_lio::kSlipGravity,
+                                                        later(edge_samples_.imu_ns, wheel_update_samples_.imu_ns),
+                                                        p.wheel_slip_k != 0.0 ? &last_slip_ns : nullptr),
+                            p.wheel_slip_k);
     fast_lio::LegEdgeModel model;
     model.robot_to_imu = p.R_robot_to_imu;
     model.lever_arm = p.gravity_align_leg_lever_arm;
@@ -6619,8 +6715,50 @@ private:
       // The update reads the keyframes behind the map from the export companion, which carries out nothing
       // meanwhile.
       exportWitness_.beginScanUpdate(measurement_, p_imu->exportSubsteps(), kf.linearStepsUntouched());
-      kf.update_iterated_dyn_share_modified(
-        LASER_POINT_COV, solve_H_time, p.kalman_channel_diag_en ? &lidarDiagnostics : nullptr);
+      p_imu->followFilterUpdates(kf);
+      lio_slam_core::LidarDeskewUpdate deskew_update;
+      const auto & steps = p_imu->exportSubsteps();
+      for (const auto & sample : Measures.imu)
+        if (validImuForConsumption(sample))
+          lidar_imu_boundary_.observe(rclcpp::Time(sample->header.stamp).nanoseconds());
+      const auto latest_raw = newestScanImuStamp();
+      kf.noteMeasurementImuStamp(latest_raw);
+      const auto support =
+        lidar_imu_boundary_.finish(steps.tStartNs, fast_lio::exportStampNs(lidar_end_time), latest_raw);
+      const bool credible = kf.linearStepsUntouched() && support.continuous;
+      const auto process = fast_lio::scanProcessNoise(steps);
+      const auto head = fast_lio::scanProcessNoise(steps, nullptr, fast_lio::ScanImuBoundary::none, support.head_end);
+      const auto tail = support.fresh_tail ? fast_lio::scanProcessNoise(steps, nullptr, support.tail_start) : process;
+      deskew_update.process = kf.beginLidarImuSources(process, head, tail, support.fresh_tail, credible);
+      if (credible && support.fresh_tail)
+        deskew_update.tail_start = std::max(
+          0.0, static_cast<double>(support.tail_start - fast_lio::exportStampNs(Measures.lidar_beg_time)) / 1e9);
+      deskew_update.duration = lidar_end_time - Measures.lidar_beg_time;
+      deskew_update.gyro_psd = p_imu->cov_gyr.maxCoeff();
+      deskew_update.accel_psd = p_imu->cov_acc.maxCoeff();
+      deskew_update.live_calibration = kf.calibrationHistory();
+      measurement_.setDeskewUpdate(&deskew_update);
+      measurement_.setPostCalibration(&kf.postCalibration());
+      kf.updateLidarScan(LASER_POINT_COV,
+                         solve_H_time,
+                         p.kalman_channel_diag_en ? &lidarDiagnostics : nullptr,
+                         deskew_update,
+                         state_before_update);
+      if (deskew_update.calibration_unavailable && !deskew_update.closed)
+        RCLCPP_WARN(get_logger(), "LiDAR update deferred: calibration sensitivity unavailable");
+      measurement_.setDeskewUpdate(nullptr);
+      if (deskew_update.closed && deskew_update.has_shared) {
+        using Cov = lio_slam_core::LidarDeskewUpdate::Cov;
+        Cov transition;
+        auto & window = p_imu->specificForceWindow();
+        if (!kf.takeUpdateTransition(transition))
+          window.onFilterStepUnknown();
+        else if (window.enabled()) {
+          // onDependentUpdate doubles both operands. Here Q is already expressed
+          // in the final state tangent and includes both halves of the row noise.
+          window.onDependentUpdate(transition / std::sqrt(2.0), Cov::Identity(), 0.5 * deskew_update.window_increment);
+        }
+      }
       exportWitness_.endScanUpdate(measurement_);
 #ifdef FASTLIO_TEST_HOOKS
       if (fast_lio_test::afterLidarUpdate)

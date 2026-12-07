@@ -2,12 +2,17 @@
 
 #include <array>
 #include <cmath>
+#include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <gtest/gtest.h>
 #include <limits>
 #include <omp.h>
 #include <vector>
 
+#include "imu_gap_prior.hpp"
+#include "imu_specific_force_window.hpp"
+#include "scan_coherent_pose_noise.hpp"
 #include "use-ikfom.hpp"
+#include "wheel_measurement.hpp"
 
 namespace
 {
@@ -15,6 +20,741 @@ using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
 using Cov = Filter::cov;
 using Delta = Filter::vectorized_state;
 using Observation = Eigen::Matrix<double, Eigen::Dynamic, state_ikfom::DOF>;
+
+TEST(SplitInnovation, RankAndInertiaAreInvariantUnderPositiveRescaling)
+{
+  Filter filter;
+  const Eigen::Matrix<double, 2, 23> h = Eigen::Matrix<double, 2, 23>::Zero();
+  Filter::LinearUpdateStep<2> step;
+  for (double scale : {1e-18, 1.0, 1e18}) {
+    Eigen::Matrix2d noise = scale * Eigen::Matrix2d::Identity();
+    noise(1, 1) = -scale;
+    EXPECT_FALSE(filter.update_split<2>(2, h, Eigen::Vector2d::Zero(), noise, Cov::Zero(), step));
+    noise(1, 1) = scale;
+    EXPECT_TRUE(filter.update_split<2>(2, h, Eigen::Vector2d::Zero(), noise, Cov::Zero(), step));
+  }
+}
+
+struct TimedLidar
+{
+  lio_slam_core::LidarDeskewUpdate scan;
+  lio_slam_core::HitKeyframePrior prior;
+  lio_slam_core::SaturatedLidarNormalEquations<6> equations;
+  Filter filter;
+
+  TimedLidar()
+  {
+    prior.deskew = &scan;
+    std::array<double, 23> limit{};
+    filter.init_dyn_share_context(
+      nullptr,
+      nullptr,
+      nullptr,
+      [](void * ptr, state_ikfom &, esekfom::dyn_share_datastruct<double> & data) {
+        auto & model = *static_cast<TimedLidar *>(ptr);
+        data.pose_equations = &model.equations;
+        data.keyframes = &model.prior;
+      },
+      this,
+      1,
+      limit.data());
+  }
+  void update(Cov p)
+  {
+    filter.change_P(p);
+    filter.restartLinearSteps();
+    filter.restartUpdateTransition();
+    close();
+  }
+  void close()
+  {
+    double solve_time = 0;
+    filter.update_iterated_dyn_share_modified(1.0, solve_time);
+    ASSERT_TRUE(scan.closed);
+  }
+};
+
+TEST(ScanDeskewSplit, ExportedPhysicalCoordinatesReproduceThe23StateProcessSinceTheScanStart)
+{
+  constexpr std::array<int, 17> physical{0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+  EXPECT_EQ(fast_lio::kExportLiveFromFilter, physical);
+  fast_lio::fe::ScanImuCompound record;
+  std::int64_t stamp = 0;
+  for (int scan = 0; scan < 2; ++scan) {
+    record.substeps.clear();
+    Cov exact = Cov::Zero();
+    EXPECT_TRUE(fast_lio::scanProcessNoise(record).isZero(0));
+    for (int step = 0; step < 3; ++step) {
+      fast_lio::ImuStepInput in;
+      in.h = 0.025;
+      in.rate << 0.2, -0.5, 0.7;
+      in.specific_force << 2, 3, 9;
+      fast_lio::ImuContinuousPsd psd;
+      psd.gyr.setConstant(0.2);
+      psd.acc.setConstant(0.3);
+      psd.b_gyr.setConstant(0.1);
+      psd.b_acc.setConstant(0.4);
+      fast_lio::ExactImuStep23 data;
+      if (step == 1) {
+        fast_lio::fillExactGapTransition23(in, data.phi);
+        fast_lio::fillExactGapNoise23(in, psd, data.qd);
+      } else {
+        data = fast_lio::computeExactImuDiscretization(in, psd);
+      }
+      const Cov carried = data.phi * exact * data.phi.transpose();
+      exact = 0.5 * (carried + carried.transpose()) + data.qd;
+      fast_lio::stageExportSubstep(record, stamp, stamp + 25000000, data.phi, data.qd, fast_lio::ExportStepEnd{}, 0);
+    }
+    const Cov exported = fast_lio::scanProcessNoise(record);
+    EXPECT_LT((exact - exported).cwiseAbs().maxCoeff(), 1e-15);
+    EXPECT_TRUE(exported.middleRows<6>(6).isZero(0));
+    Cov rewritten = exact + Cov::Identity();
+    EXPECT_TRUE((fast_lio::scanProcessNoise(record, &rewritten).array() == rewritten.array()).all());
+  }
+}
+
+TEST(WheelSharedSource, RawEndpointAndPredictionShareOneGyroEvenWithAnUnarmedWindow)
+{
+  constexpr int angle = 5, velocity = 12;
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  Filter filter;
+  Cov p = Cov::Zero(), drive = Cov::Zero();
+  p(velocity, velocity) = 1;
+  filter.change_P(p);
+  filter.wheelImuPrior(0, 0);
+  filter.wheelImuPrior(1, 1);  // the independent velocity predates every eligible raw sample
+  drive(angle, angle) = 1;
+  filter.predict_exact_step(filter.get_x(), Cov::Identity(), drive);
+  const Cov recent = filter.wheelImuPrior(1.5, 2);
+  EXPECT_TRUE((recent - drive).isZero(0));
+  fast_lio::WheelFit fit;
+  fit.samples = 1;
+  fast_lio::WheelModelParams params;
+  params.lever_arm = Eigen::Vector3d::UnitY();
+  params.sigma_vx_floor = 0;
+  fast_lio::WheelAngularEndpoint angular;
+  angular.status = fast_lio::WheelAngularStatus::kValid;
+  angular.raw.setZero();
+  angular.covariance = Eigen::Vector3d::UnitZ().asDiagonal();
+  const auto m = fast_lio::wheelMeasurement(fit,
+                                            {},
+                                            Eigen::Matrix3d::Identity(),
+                                            Eigen::Vector3d::Zero(),
+                                            Eigen::Vector3d::Zero(),
+                                            angular,
+                                            Eigen::Matrix3d::Identity(),
+                                            params);
+  ASSERT_TRUE(m);
+  const auto rows = fast_lio::wheelSplitRows(*m, fit, params, 0, 0);
+  // The independent vertical constraint has zero gain in this fixture.
+  Eigen::Matrix<double, 1, 23> h = rows.h.row(0);
+  Filter::LinearUpdateStep<1> wheel;
+  const Scalar endpoint = rows.shared.topLeftCorner<1, 1>();
+  ASSERT_DOUBLE_EQ(endpoint(0), 1);
+  ASSERT_DOUBLE_EQ(rows.own(0, 0), 0);
+  ASSERT_TRUE(filter.update_split<1>(1, h, Scalar::Zero(), 2 * endpoint, recent, wheel, nullptr, nullptr, &endpoint));
+  Eigen::Matrix<double, 23, 2> sources = Eigen::Matrix<double, 23, 2>::Zero();
+  sources(angle, 0) = sources(velocity, 1) = 1;
+  sources = (wheel.transition * sources).eval();
+  sources.col(0) -= wheel.gain;
+  const Cov truth = sources * sources.transpose();
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(filter.get_P() - truth).eigenvalues().minCoeff(), -1e-14);
+  fast_lio::ImuSpecificForceWindow window;
+  fast_lio::ImuStepInput in;
+  fast_lio::ImuContinuousPsd psd;
+  in.h = 1;
+  psd.gyr.z() = 1;
+  window.accumulateSubstep(in, in.rate, in.specific_force, psd, Cov::Identity(), drive);
+  window.onDependentUpdate(wheel.transition, wheel.gain, endpoint);
+  h.setZero();
+  h(4) = 1;
+  Filter::LinearUpdateStep<1> gravity;
+  ASSERT_TRUE(filter.update_split<1>(1, h, Scalar::Zero(), endpoint, window.dependentCovariance(), gravity));
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(filter.get_P() - truth).eigenvalues().minCoeff(), -1e-14);
+}
+
+TEST(WheelSharedSource, HundredWheelAndGravityMeasurementsShareOnePhysicalCalibrationAcrossVelocityReplacement)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  Filter filter;
+  Cov prior = Cov::Identity(), independent = prior;
+  filter.change_P(prior);
+  Filter::WheelSensitivity j = Filter::WheelSensitivity::Zero();
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(12) = 1;
+  Eigen::Matrix<double, 1, 9> s = Eigen::Matrix<double, 1, 9>::Zero();
+  s(0) = 1;
+  s(3) = -0.25;
+  s(6) = 0.5;
+  for (int i = 0; i < 100; ++i) {
+    if (i == 25) {
+      filter.markCovariance();
+      const Cov saved = filter.get_P();
+      const auto sensitivity = filter.wheelSensitivity();
+      const Filter::WheelSensitivity extra = Filter::WheelSensitivity::Ones();
+      filter.apply_linear_state_transform(Cov::Identity(), Cov::Identity(), &extra);
+      Cov consumed;
+      filter.takeUpdateTransition(consumed);
+      filter.restoreCovariance();
+      EXPECT_TRUE((filter.get_P().array() == saved.array()).all());
+      EXPECT_TRUE((filter.wheelSensitivity().array() == sensitivity.array()).all());
+      EXPECT_FALSE(filter.takeUpdateTransition(consumed));
+    }
+    if (i == 50) {
+      Cov replace = Cov::Identity();
+      replace.row(12).setZero();
+      replace(12, 4) = 0.4;
+      Filter::WheelSensitivity external = Filter::WheelSensitivity::Zero();
+      external.row(12) = s;
+      filter.apply_linear_state_transform(replace, Cov::Zero(), &external);
+      independent = (replace * independent * replace.transpose()).eval();
+      j = (replace * j + external).eval();
+    }
+    const Eigen::Matrix<double, 1, 9> observed = (i % 2 == 0 ? 1.0 : -0.75) * s;
+    Filter::LinearUpdateStep<1> step;
+    const Scalar own = Scalar::Constant(0.25);
+    ASSERT_TRUE(filter.update_split<1>(1, h, Scalar::Zero(), own, Cov::Zero(), step, nullptr, &observed));
+    independent =
+      (step.transition * independent * step.transition.transpose() + step.gain * own * step.gain.transpose()).eval();
+    j = (step.transition * j - step.gain * observed).eval();
+    const Cov truth = independent + j * j.transpose();
+    ASSERT_GE(Eigen::SelfAdjointEigenSolver<Cov>(filter.get_P() - truth).eigenvalues().minCoeff(), -1e-12) << i;
+    ASSERT_LT((filter.wheelSensitivity().leftCols<6>() - j.leftCols<6>()).cwiseAbs().maxCoeff(), 1e-14);
+    EXPECT_DOUBLE_EQ(filter.get_P()(5, 5), 1);
+  }
+}
+
+TEST(WheelSharedSource, OverlappingImuReadsForAHundredScansPreserveTheUnrelatedHeading)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  Filter filter;
+  Cov p = Cov::Zero(), qd = Cov::Zero();
+  p(5, 5) = p(12, 12) = 1;
+  qd(4, 4) = 1;
+  filter.change_P(p);
+  Eigen::MatrixXd truth = Eigen::MatrixXd::Zero(23, 102);
+  truth(5, 0) = truth(12, 1) = 1;
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(12) = 1;
+  Filter::LinearUpdateStep<1> correction;
+  for (int i = 0; i < 100; ++i) {
+    filter.predict_exact_step(filter.get_x(), Cov::Identity(), qd);
+    truth(4, i + 2) = 1;
+    const Cov recent = filter.wheelImuPrior(i - 1, i + 0.5);
+    const Scalar shared = Scalar::Constant(i == 0 ? 1.0 : 0.5);
+    ASSERT_TRUE(
+      filter.update_split<1>(1, h, Scalar::Zero(), 2 * shared, recent, correction, nullptr, nullptr, &shared));
+    truth = (correction.transition * truth).eval();
+    if (i == 0)
+      truth.col(i + 2) -= correction.gain;
+    else {
+      truth.col(i + 1) -= 0.5 * correction.gain;
+      truth.col(i + 2) -= 0.5 * correction.gain;
+    }
+    const Cov surplus = filter.get_P() - truth * truth.transpose();
+    ASSERT_GE(Eigen::SelfAdjointEigenSolver<Cov>(surplus).eigenvalues().minCoeff(), -1e-12) << i;
+    EXPECT_DOUBLE_EQ(filter.get_P()(5, 5), 1);
+  }
+}
+
+TEST(ScanDeskewSplit, UniformWhiteGyroAndYawBlindClosureBoundTheExactAugmentedTruth)
+{
+  TimedLidar model;
+  constexpr int yaw = 5;
+  constexpr double information = 0x1p54;  // unit qT and negligible independent range noise
+  model.equations.G(yaw, yaw) = information;
+  fast_lio::ImuStepInput in;
+  in.h = 1;
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr.z() = 1;
+  const auto prediction = fast_lio::computeExactImuDiscretization(in, psd);
+  Cov zero = Cov::Zero();
+  model.filter.change_P(zero);
+  model.filter.restartLinearSteps();
+  model.filter.restartUpdateTransition();
+  model.filter.predict_exact_step(model.filter.get_x(), prediction.phi, prediction.qd);
+  model.scan.process = prediction.qd;
+  fast_lio::ScanDeskewSummary uniform;
+  uniform.addStep(psd.gyr, in.rate, in.h);
+  model.scan.shared(yaw, yaw) = information * information * uniform.rotWalkCov()(2, 2);
+  model.scan.has_shared = true;
+  model.close();
+  const auto & witness = model.filter.clusteredPoseUpdate();
+  const double k = witness.resetGain(yaw, yaw);
+  ASSERT_NEAR(k, 0.75, 1e-14);
+  Eigen::Matrix2d joint;
+  joint << 1, -0.5, -0.5, 1.0 / 3.0 + 1.0 / information;
+  Eigen::Matrix<double, 23, 2> physical;
+  physical.col(0) = witness.aTop18.col(yaw);
+  physical.col(1) = -witness.resetGain.col(yaw);
+  const Cov truth = physical * joint * physical.transpose();
+  EXPECT_NEAR(truth(yaw, yaw), 7.0 / 16, 1e-14);
+  EXPECT_NEAR(model.filter.get_P()(yaw, yaw), 8.0 / 16, 1e-14);
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(model.filter.get_P() - truth).eigenvalues().minCoeff(), -1e-14);
+  const Cov replay = witness.aTop18 * model.scan.process * witness.aTop18.transpose() + witness.qKTop18;
+  EXPECT_TRUE((replay.array() == model.filter.get_P().array()).all());
+  // A fixed external map gives no path from the common source through a
+  // stochastic map anchor. The live-only witness has exactly this contract.
+  namespace fe = fast_lio::fe;
+  fe::CompanionConfig config;
+  config.mapInsertionMode = fe::MapInsertionPoseMode::kMainFilterPose;
+  fe::EndpointSummary endpoint;
+  endpoint.stamp = fe::ClockStamp{"steady", 1, 0};
+  endpoint.construction = fe::EndpointConstruction::kCommittedFeScan;
+  fe::FixedMapSkfCompanion companion;
+  const fe::LiveThetaMatrix empty(fe::kLiveDimStage2MainPose, 0);
+  Eigen::MatrixXd base = Eigen::MatrixXd::Zero(6, fe::kLiveDimStage2MainPose);
+  base.leftCols<6>().setIdentity();
+  ASSERT_TRUE(companion.initialize(
+    config, fast_lio::exportLiveBlock(model.scan.process), empty, endpoint, base, Eigen::MatrixXd(6, 0)));
+  const auto check_companion = [&](const Cov & a, const Cov & q) {
+    auto live = fast_lio::exportLiveBlock(a);
+    live(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1;
+    ASSERT_TRUE(companion.onLiveJosephStep(live, fast_lio::exportLiveBlock(q), empty));
+    EXPECT_TRUE((companion.storage().pLl().array() == fast_lio::exportLiveBlock(model.filter.get_P()).array()).all());
+  };
+  check_companion(witness.aTop18, witness.qKTop18);
+
+  fast_lio::ImuSpecificForceWindow window;
+  window.accumulateSubstep(in, in.rate, in.specific_force, psd, prediction.phi, prediction.qd);
+  window.onDependentUpdate(witness.aTop18 / std::sqrt(2.0), Cov::Identity(), 0.5 * model.scan.window_increment);
+  EXPECT_NEAR(window.dependentCovariance()(yaw, yaw), 0.5, 1e-14);
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(3) = 1;
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  Filter::LinearUpdateStep<1> gravity;
+  ASSERT_TRUE(
+    model.filter.update_split<1>(1, h, Scalar::Zero(), Scalar::Identity(), window.dependentCovariance(), gravity));
+  ASSERT_EQ(gravity.gain(yaw), 0);
+  EXPECT_NEAR(model.filter.get_P()(yaw, yaw), 1, 1e-14);
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(model.filter.get_P() - truth).eigenvalues().minCoeff(), -1e-14);
+  Cov post_a, post_q;
+  const auto record = model.filter.takeLinearSteps(post_a, post_q);
+  ASSERT_TRUE(record.exact && record.lidar_closed && record.stepped);
+  check_companion(post_a, post_q);
+}
+
+TEST(ScanDeskewSplit, BracketedAndHeldEndpointsCarryAcrossScanBoundaries)
+{
+  fast_lio::ScanImuBoundary stamps;
+  for (int i = 2; i <= 20; i += 2)
+    stamps.observe(i);
+  auto support = stamps.finish(0, 21, 22);
+  EXPECT_FALSE(support.continuous);
+  EXPECT_TRUE(support.fresh_tail);
+  EXPECT_EQ(support.tail_start, 18);
+  for (int i = 22; i <= 40; i += 2)
+    stamps.observe(i);
+  support = stamps.finish(21, 41, 42);
+  EXPECT_TRUE(support.continuous);
+  EXPECT_TRUE(support.fresh_tail);
+  EXPECT_EQ(support.head_end, 24);
+  EXPECT_EQ(support.tail_start, 38);
+  support = stamps.finish(41, 45, 45);
+  EXPECT_FALSE(support.fresh_tail);
+  EXPECT_EQ(support.head_end, 45);
+  stamps.observe(46);
+  stamps.observe(48);
+  stamps.observe(50);
+  support = stamps.finish(45, 52, 52);
+  EXPECT_TRUE(support.fresh_tail);
+  EXPECT_EQ(support.tail_start, 46);
+  EXPECT_EQ(support.head_end, 46);
+}
+
+TEST(ScanDeskewSplit, TwoPredictionsAndOneDeskewReadTheSameBoundaryGyro)
+{
+  constexpr int yaw = 5;
+  constexpr double info = 0x1p54;
+  TimedLidar model;
+  Cov q = Cov::Zero();
+  q(yaw, yaw) = 2;  // two midpoint allocations for the held unit-variance raw source
+  Cov initial = Cov::Zero();
+  model.filter.change_P(initial);
+  model.filter.restartLinearSteps();
+  model.filter.restartUpdateTransition();
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), q);
+  model.filter.beginLidarImuSources(q, Cov::Zero(), q, true, true);
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), q);
+  const Cov prior = model.filter.get_P();
+  ASSERT_DOUBLE_EQ(prior(yaw, yaw), 4);
+  model.scan.process = model.filter.beginLidarImuSources(q, q, q, false, true);
+  ASSERT_DOUBLE_EQ(model.scan.process(yaw, yaw), 4);
+  model.equations.G(yaw, yaw) = info;
+  model.scan.shared(yaw, yaw) = info * info;
+  model.scan.tail_shared = model.scan.shared;
+  model.scan.has_shared = true;
+  model.close();
+  const auto & witness = model.filter.clusteredPoseUpdate();
+  const double gain = witness.resetGain(yaw, yaw);
+  EXPECT_NEAR(gain, 0.8, 1e-14);
+  // e^-=-2w, c=w. The score also contains the independent range variance 1/info.
+  const auto response = (-2 * witness.aTop18.col(yaw) - witness.resetGain.col(yaw)).eval();
+  const Cov truth =
+    response * response.transpose() + witness.resetGain.col(yaw) * witness.resetGain.col(yaw).transpose() / info;
+  EXPECT_NEAR(truth(yaw, yaw), 1.44, 1e-14);
+  EXPECT_NEAR(model.filter.get_P()(yaw, yaw), 1.60, 1e-14);
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(model.filter.get_P() - truth).eigenvalues().minCoeff(), -1e-14);
+  EXPECT_LT(1.5, std::pow(2 * (1 - 0.75) + 0.75, 2));  // current-scan-only split fails
+  const Cov replay = witness.aTop18 * prior * witness.aTop18.transpose() + witness.qKTop18;
+  EXPECT_TRUE((replay.array() == model.filter.get_P().array()).all());
+}
+
+TEST(WheelSharedSource, FeedbackIntoTheNextPredictionUsesTheSameRawGyro)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int yaw = 5, v = 12;
+  Filter f;
+  Cov initial = Cov::Zero(), q = Cov::Zero();
+  initial(v, v) = 1;
+  q(yaw, yaw) = 2;
+  f.change_P(initial);
+  f.predict_exact_step(f.get_x(), Cov::Identity(), q);
+  f.noteMeasurementImuStamp(100);
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(v) = 1;
+  const Scalar rc = Scalar::Ones();
+  Filter::LinearUpdateStep<1> step;
+  ASSERT_TRUE(f.update_split<1>(1, h, Scalar::Zero(), 2 * rc, q, step, nullptr, nullptr, &rc));
+  EXPECT_NEAR(step.gain(v), 1. / 3, 1e-14);
+  Eigen::Matrix<double, 23, 2> x = Eigen::Matrix<double, 23, 2>::Zero();
+  x(yaw, 0) = -1;
+  x(v, 1) = 1;
+  x = (step.transition * x).eval();
+  x.col(0) -= step.gain;
+  x(yaw, 0) -= 1;
+  const Cov truth = x * x.transpose(), unbudgeted = f.get_P() + q - truth;
+  EXPECT_NEAR(unbudgeted(yaw, yaw) * unbudgeted(v, v) - std::pow(unbudgeted(yaw, v), 2), -2. / 9, 1e-14);
+  const Cov feedback = f.consumeSampleFeedbackCrossBudget(100, q);
+  f.predict_exact_step(f.get_x(), Cov::Identity(), q + feedback);
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(f.get_P() - truth).eigenvalues().minCoeff(), -1e-13);
+  EXPECT_TRUE(f.consumeSampleFeedbackCrossBudget(101, q).isZero(0));
+  // This predictor has now consumed all samples on the older side. A fully
+  // independent measurement contributes nothing to the next sample budget.
+  ASSERT_TRUE(f.update_split<1>(1, h, Scalar::Zero(), rc, Cov::Zero(), step));
+  EXPECT_TRUE(f.consumeSampleFeedbackCrossBudget(101, q).isZero(0));
+}
+
+TEST(WheelSharedSource, IndependentStrideBiasAtTurnaroundAndConstantRigidLever)
+{
+  Filter f;
+  Cov initial = Cov::Zero();
+  f.change_P(initial);
+  Filter::WheelSensitivity s = Filter::WheelSensitivity::Zero();
+  s(12, 0) = 1;
+  s(13, 6) = 1;
+  f.apply_linear_state_transform(Cov::Zero(), Cov::Zero(), &s);
+  f.predict_exact_step(f.get_x(), Cov::Identity(), Cov::Zero());
+  const Filter::WheelSensitivity reverse = -s;
+  f.apply_linear_state_transform(Cov::Identity(), Cov::Zero(), &reverse);
+  EXPECT_DOUBLE_EQ(f.get_P()(12, 12), 0);
+  for (double rho : {-1., 0., 1.}) {
+    Cov truth = Cov::Zero();
+    truth(13, 13) = 2 * (1 - rho);
+    EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(f.get_P() - truth).eigenvalues().minCoeff(), -1e-13);
+  }
+  // The same estimator sees a forward row then a reversed forward row.
+  // Propagate both independent stride errors and the one rigid calibration
+  // through its actual gains.
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  Filter wheel;
+  initial(12, 12) = 1;
+  wheel.change_P(initial);
+  Eigen::Matrix<double, 23, 4> aug = Eigen::Matrix<double, 23, 4>::Zero();
+  aug(12, 0) = 1;
+  Eigen::Matrix<double, 1, 9> row = Eigen::Matrix<double, 1, 9>::Zero();
+  row(0) = 0.2;
+  row(6) = 1;
+  for (int scan = 0; scan < 2; ++scan) {
+    Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+    h(12) = scan == 0 ? 1 : -1;
+    Filter::LinearUpdateStep<1> update;
+    ASSERT_TRUE(wheel.update_split<1>(1, h, Scalar::Zero(), Scalar::Zero(), Cov::Zero(), update, nullptr, &row));
+    aug = (update.transition * aug).eval();
+    aug.col(1) -= row(0) * update.gain;
+    aug.col(2 + scan) -= update.gain;
+    const Cov truth = aug * aug.transpose();
+    EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(wheel.get_P() - truth).eigenvalues().minCoeff(), -1e-13);
+    EXPECT_TRUE(wheel.wheelSensitivity().col(0).isApprox(aug.col(1), 1e-13));
+  }
+}
+
+TEST(WheelSharedSource, TwoMeasurementsAndAnInterveningHalfEndpointReadOneUnitSample)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  Filter f;
+  Cov p = Cov::Zero();
+  p(5, 5) = 0x1p60;
+  f.change_P(p);
+  f.wheelImuPrior(0, 1);
+  f.noteMeasurementImuStamp(1);
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(5) = -1;
+  const Scalar rc = Scalar::Ones();
+  Filter::LinearUpdateStep<1> update;
+  ASSERT_TRUE(f.update_split<1>(1, h, Scalar::Zero(), 2 * rc, Cov::Zero(), update, nullptr, nullptr, &rc));
+  ASSERT_DOUBLE_EQ(update.gain(5), -1);
+  ASSERT_DOUBLE_EQ(f.wheelImuPrior(0, 1)(5, 5), 2);
+  Cov q = Cov::Zero();
+  q(5, 5) = 0.5;
+  const Cov cross = f.consumeSampleFeedbackCrossBudget(1, q);
+  f.predict_exact_step(f.get_x(), Cov::Identity(), q + cross);
+  h(5) = 1;
+  const Scalar second = Scalar::Constant(2.25);
+  const Cov d = f.wheelImuPrior(0, 2);
+  ASSERT_TRUE(f.update_split<1>(1, h, Scalar::Zero(), 2 * second, d, update, nullptr, nullptr, &second));
+  // e=1.5w and c=-1.5w make the second innovation identically zero.
+  Cov truth = Cov::Zero();
+  truth(5, 5) = 2.25;
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(f.get_P() - truth).eigenvalues().minCoeff(), -1e-13);
+  EXPECT_LT(612. / 289, truth(5, 5));
+}
+
+TEST(WheelSharedSource, SingularPhysicalReplacementHasBoundedJosephWitness)
+{
+  Filter f;
+  Cov prior = Cov::Identity(), project = Cov::Zero();
+  f.change_P(prior);
+  Eigen::Vector2d direction(1., std::sqrt(2.));
+  direction.normalize();
+  project.topLeftCorner<2, 2>() = direction * direction.transpose();
+  Filter::WheelSensitivity s = Filter::WheelSensitivity::Zero();
+  s.col(0).head<2>() = direction;
+  f.apply_linear_state_transform(project, Cov::Zero(), &s);
+  const Cov before = f.get_P();
+  f.restartLinearSteps();
+  f.apply_linear_state_transform(project, Cov::Zero(), &s);
+  Cov w, q;
+  f.takeLinearSteps(w, q);
+  EXPECT_LT(w.cwiseAbs().rowwise().sum().maxCoeff(), 1e3);
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(q).eigenvalues().minCoeff(), -1e-15);
+  EXPECT_LT((w * before * w.transpose() + q - f.get_P()).cwiseAbs().maxCoeff(), 1e-13);
+  const Eigen::VectorXd anchor = before.col(0);  // a clone of the preceding first coordinate
+  EXPECT_LT((w * anchor).cwiseAbs().maxCoeff(), 1e3);
+}
+
+TEST(ScanDeskewSplit, AlternatingRollingLidarAndOneSecondWheelWindows)
+{
+  TimedLidar m;
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int frames = 30, v = 12, yaw = 5;
+  Cov p = Cov::Zero(), q = Cov::Zero();
+  p(0, 0) = p(yaw, yaw) = p(v, v) = 1;
+  q(0, 0) = q(yaw, yaw) = q(v, v) = 0.001;
+  m.filter.change_P(p);
+  Eigen::MatrixXd x = Eigen::MatrixXd::Zero(23, 3 + 4 * frames);
+  x(0, 0) = x(yaw, 1) = x(v, 2) = 1;
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(v) = 1;
+  Filter::LinearUpdateStep<1> step;
+  for (int i = 0; i < frames; ++i) {
+    m.filter.restartLinearSteps();
+    m.filter.restartUpdateTransition();
+    m.filter.predict_exact_step(m.filter.get_x(), Cov::Identity(), q);
+    const int k = 3 + i * 4;
+    x(0, k) = x(yaw, k + 1) = x(v, k + 2) = std::sqrt(0.001);
+    m.scan.process = m.filter.beginLidarImuSources(q, Cov::Zero(), Cov::Zero(), true, true);
+    m.equations.G(2, 2) = 1;
+    m.scan.velocity(2, 0) = 1;
+    m.scan.shared(2, 2) = 0.001;
+    m.scan.has_shared = true;
+    m.close();
+    const auto & l = m.filter.clusteredPoseUpdate();
+    x = (l.aTop18 * x).eval();
+    x.col(k + 2) -= l.resetGain.col(2) * std::sqrt(0.001);
+    x.col(k + 3) -= l.resetGain.col(2);
+    const int count = std::min(10, i + 1);
+    const Scalar rc = Scalar::Constant(0.001 / count);
+    const Cov d = m.filter.wheelImuPrior((i - 9) * 0.1, i * 0.1);
+    ASSERT_TRUE(m.filter.update_split<1>(1, h, Scalar::Zero(), 2 * rc, d, step, nullptr, nullptr, &rc));
+    x = (step.transition * x).eval();
+    for (int j = 0; j < count; ++j)
+      x.col(k + 2 - 4 * j) -= step.gain * (std::sqrt(0.001) / count);
+    if ((i + 1) % 10 == 0) {
+      auto g = h;
+      g.setZero();
+      g(4) = 1;
+      ASSERT_TRUE(m.filter.update_split<1>(1, g, Scalar::Zero(), Scalar::Identity(), q, step));
+      x = (step.transition * x).eval();
+    }
+    const Cov truth = x * x.transpose();
+    EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(m.filter.get_P() - truth).eigenvalues().minCoeff(), -1e-12) << i;
+    for (int index : {0, yaw})
+      EXPECT_LT(m.filter.get_P()(index, index), 10 * truth(index, index)) << i;
+  }
+}
+
+TEST(ScanDeskewSplit, ExternalMapUsesCalibratedPriorAfterGapInflation)
+{
+  TimedLidar m;
+  m.prior.thetaCov = Eigen::MatrixXd::Identity(7, 7);
+  m.prior.poseTheta = Eigen::MatrixXd::Zero(6, 7);
+  m.prior.poseTheta(1, 1) = 1;
+  m.prior.liveTheta = Eigen::MatrixXd::Zero(23, 7);
+  m.equations.G(1, 1) = 1;
+  m.update(Cov::Identity());
+  ASSERT_NE(m.filter.calibrationHistory(), nullptr);
+  const auto history = *m.filter.calibrationHistory();
+  ASSERT_NE(history(1, 1), 0);
+  Cov p = m.filter.get_P();
+  fast_lio::ImuGapInflation inflation;
+  inflation.valid = true;
+  inflation.gap_s = 0.25;
+  inflation.rot.diagonal().setConstant(0.1);
+  ASSERT_TRUE(fast_lio::applyImuGapInflation(p, inflation));
+  m.filter.change_P(p);
+  m.scan.live_calibration = m.filter.calibrationHistory();
+  ASSERT_NE(m.scan.live_calibration, nullptr);
+  ASSERT_TRUE(m.prior.useUnborrowedCalibration(true));
+  EXPECT_DOUBLE_EQ(m.prior.liveTheta(1, 1), history(1, 1));
+  m.equations.G.setZero();
+  m.equations.G(0, 0) = 1;
+  m.prior.poseTheta(0, 0) = 1;
+  m.close();
+  EXPECT_DOUBLE_EQ(m.filter.clusteredPoseUpdate().resetGain(0, 0), 1. / 3);
+  EXPECT_DOUBLE_EQ((*m.filter.calibrationHistory())(1, 1), history(1, 1));
+}
+
+TEST(ScanDeskewSplit, InformativeRowTimesSetTheGyroKernel)
+{
+  constexpr int n = 12, yaw = 5;
+  using Row = lio_slam_core::ClusterLidarRow<6>;
+  std::vector<Row> rows(n);
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes(n);
+  lio_slam_core::ClusterWoodburySolver<6> solver(n, n, 1);
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    for (int i = 0; i < n; ++i) {
+      rows[i].cluster = i;
+      rows[i].diagonalVariance = 0x1p-30;
+      rows[i].h.setZero();
+      rows[i].h(i % 2 == 0 ? yaw : 0) = 1;
+      rows[i].time = i % 2 ? 0.5 : scenario == 0 ? 0 : scenario == 1 ? (i + 1.0) / n : 1;
+    }
+    TimedLidar model;
+    model.equations = solver.solve(rows, planes);
+    const auto score = solver.deskewScore(rows, 1, 1, 0);
+    model.scan.shared.topLeftCorner<6, 6>() = score.noise;
+    model.scan.has_shared = !score.noise.isZero(0);
+    model.scan.process(yaw, yaw) = 1;
+    model.update(model.scan.process);
+    // Direct covariance of the row errors: intersect [t_i,1] with [t_j,1].
+    constexpr int informative = n / 2;
+    double walk = 0, cross = 0;
+    for (int i = 0; i < n; i += 2) {
+      cross -= (1.0 - rows[i].time) / informative;
+      for (int j = 0; j < n; j += 2)
+        walk += (1.0 - std::max(rows[i].time, rows[j].time)) / (informative * informative);
+    }
+    const double gain = model.filter.clusteredPoseUpdate().resetGain(yaw, yaw);
+    const double truth = (1 - gain) * (1 - gain) + gain * gain * (walk + rows[0].diagonalVariance / informative) -
+                         2 * (1 - gain) * gain * cross;
+    EXPECT_NEAR(score.noise(yaw, yaw) / std::pow(model.equations.G(yaw, yaw), 2), walk, 1e-13);
+    EXPECT_GE(model.filter.get_P()(yaw, yaw) + 1e-13, truth);
+    if (scenario == 0)
+      EXPECT_NEAR(truth, 1, 1e-9);
+    if (scenario == 2)
+      EXPECT_LT(model.filter.get_P()(yaw, yaw), 1e-9);
+  }
+}
+
+TEST(ScanDeskewSplit, SignedPointTimeVelocityColumnConditionsHistoricalVelocity)
+{
+  using Row = lio_slam_core::ClusterLidarRow<6>;
+  Row row;
+  row.diagonalVariance = 1;
+  row.h(2) = 1;
+  row.time = 0.25;
+  std::vector<Row> rows{row};
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes(1);
+  lio_slam_core::ClusterWoodburySolver<6> solver(1, 1, 1);
+  TimedLidar model;
+  model.equations = solver.solve(rows, planes);
+  model.scan.velocity.topRows<6>() = solver.deskewScore(rows, 1, 0, 0).velocity;
+  Cov prior = Cov::Identity();
+  prior(14, 14) = 2;
+  prior(14, 17) = prior(17, 14) = 0.4;
+  model.update(prior);
+  Delta h = Delta::Zero();
+  h(2) = 1;
+  h(14) = -0.75;
+  const Delta cross = prior * h;
+  const Cov exact = prior - cross * cross.transpose() / (1 + h.dot(cross));
+  EXPECT_LT((model.filter.get_P() - exact).cwiseAbs().maxCoeff(), 1e-13);
+}
+
+TEST(ScanDeskewSplit, DroppedSamplesRaiseEarlyRowNoiseAtTheRawSensorAperture)
+{
+  constexpr double q = 1, aperture = 0.005;
+  constexpr int n = 20, yaw = 5;
+  std::vector<lio_slam_core::ClusterLidarRow<6>> rows(1);
+  rows[0].time = 0;
+  rows[0].h(yaw) = 1;
+  rows[0].diagonalVariance = 1e-8;
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes(1);
+  lio_slam_core::ClusterWoodburySolver<6> solver(1, 1, 1);
+  for (double dt : {aperture, 0.05}) {
+    TimedLidar model;
+    const double span = n * dt, sample_var = q / aperture;
+    model.scan.gyro_psd = q;
+    model.scan.raiseEffectiveSamplePsd(Eigen::Vector3d::Constant(dt * sample_var), Eigen::Vector3d::Zero());
+    ASSERT_DOUBLE_EQ(model.scan.gyro_psd, dt == aperture ? q : 10 * q);
+    model.equations = solver.solve(rows, planes);
+    const auto score = solver.deskewScore(rows, span, model.scan.gyro_psd, 0);
+    model.scan.shared.topLeftCorner<6, 6>() = score.noise;
+    model.scan.has_shared = true;
+    model.scan.process(yaw, yaw) = span * model.scan.gyro_psd;
+    model.update(model.scan.process);
+    // n midpoint-held intervals have n-1 full raw weights and two half weights.
+    // Early row error and prediction error use these same noises with opposite signs.
+    const double truth = (n - 0.5) * dt * dt * sample_var;
+    const double gain = model.filter.clusteredPoseUpdate().resetGain(yaw, yaw);
+    EXPECT_GE(model.filter.get_P()(yaw, yaw), truth + gain * gain * rows[0].diagonalVariance);
+    if (dt > aperture)
+      EXPECT_NEAR(truth, 9.75, 1e-13);
+  }
+}
+
+TEST(ScanDeskewSplit, SignedClusterScoresIntegrateBothWhiteNoiseKernels)
+{
+  using Row = lio_slam_core::ClusterLidarRow<6>;
+  std::vector<Row> rows(4);
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes(1);
+  Eigen::Matrix<double, 4, 6> h;
+  h << 1, 0, 1, 2, -1, 0, 0, 1, 1, 0, 1, -2, 1, 1, 0, -1, 0, 1, 0, -1, 1, 1, 2, -1;
+  const double times[] = {0.6, 0.2, 1.0, 0.0};
+  for (int i = 0; i < 4; ++i) {
+    rows[i].h = h.row(i).transpose();
+    rows[i].time = times[i];
+    rows[i].diagonalVariance = 1;
+  }
+  lio_slam_core::ClusterWoodburySolver<6> solver(4, 1, 1);
+  for (double plane_var : {0.25, 16.0}) {
+    planes[0].sigma_plane_sq = plane_var;
+    solver.solve(rows, planes);
+    constexpr double tail_start = 0.54;
+    const auto score = solver.deskewScore(rows, 1, 2, 3, tail_start);
+    const Eigen::Matrix4d r = Eigen::Matrix4d::Identity() + plane_var * Eigen::Matrix4d::Ones();
+    const Eigen::Matrix<double, 4, 6> weights = r.llt().solve(h);
+    Eigen::Matrix4d raw, tail;
+    Eigen::Matrix<double, 4, 3> shear;
+    for (int i = 0; i < 4; ++i) {
+      shear.row(i) = (times[i] - 1) * h.row(i).head<3>();
+      for (int j = 0; j < 4; ++j) {
+        const auto integral = [&](double start) {
+          const double t = std::max({start, times[i], times[j]}), dt = 1 - t;
+          const double a = t - times[i], b = t - times[j];
+          return 2 * dt * h.row(i).tail<3>().dot(h.row(j).tail<3>()) +
+                 3 * dt * (a * b + dt * (a + b) / 2 + dt * dt / 3) * h.row(i).head<3>().dot(h.row(j).head<3>());
+        };
+        raw(i, j) = integral(0);
+        tail(i, j) = integral(tail_start);
+      }
+    }
+    EXPECT_TRUE(score.noise.isApprox(weights.transpose() * raw * weights, 1e-12));
+    EXPECT_TRUE(score.tail_noise.isApprox(weights.transpose() * tail * weights, 1e-12));
+    EXPECT_TRUE(score.velocity.isApprox(weights.transpose() * shear, 1e-12));
+  }
+}
 
 // Reference source: wheel-reset-precision-20261110-f62c/output/numerics/test-references.inc.
 // Regenerate: /usr/bin/python3 -I -B output/reset_precision_numerics.py refs --out output/numerics

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
+#include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <gtest/gtest.h>
 #include <limits>
@@ -888,6 +889,65 @@ TEST(CollectiveAnchorTest, KeyframesTakenOneByOneGiveTheProductsOfTheirBlocksSid
 // the gain V S^-1 the update takes, whatever the transport since the prior was read. A keyframe the frame sees from
 // where it was written, with the frame's own sensitivity, cancels the calibration's share; a frame that hits no
 // keyframe keeps all of it.
+TEST(CollectiveAnchorTest, ConfiguredCalibrationWithoutACompanionLoanKeepsExternalMapGain)
+{
+  lio_slam_core::HitKeyframePrior prior;
+  prior.thetaCov = Eigen::MatrixXd::Identity(7, 7);
+  prior.poseTheta = Eigen::MatrixXd::Zero(6, 7);
+  prior.poseTheta(0, 0) = 1;
+  lio_slam_core::LidarDeskewUpdate scan;
+  Eigen::Matrix<double, 23, 7> history = Eigen::Matrix<double, 23, 7>::Zero();
+  scan.live_calibration = &history;
+  prior.deskew = &scan;
+  ASSERT_TRUE(prior.useUnborrowedCalibration(true));
+  lio_slam_core::SaturatedLidarNormalEquations<6> eq;
+  eq.G(0, 0) = 1;
+  using Cov = Eigen::Matrix<double, 23, 23>;
+  const Cov p = Cov::Identity();
+  lio_slam_core::CollectiveSkfUpdate<6, 23> update;
+  lio_slam_core::solveCollectiveGain(p, prior, eq, p, nullptr, update);
+  EXPECT_DOUBLE_EQ(update.kActive(0, 0), 1.0 / 3);
+  EXPECT_FALSE(prior.useUnborrowedCalibration(false));
+  EXPECT_TRUE(scan.calibration_unavailable);
+  scan.live_calibration = nullptr;
+  EXPECT_FALSE(prior.useUnborrowedCalibration(true));
+}
+
+TEST(CollectiveAnchorTest, RestartCarriesKnownLedgerAndLatchesUnknownHistory)
+{
+  fast_lio::CompanionAsyncWorker worker;
+  CompanionConfig cfg;
+  cfg.mapInsertionMode = MapInsertionPoseMode::kMainFilterPose;
+  cfg.thetaLayout = thetaLayout(6);
+  auto time = cfg.thetaLayout.front();
+  time.kind = ThetaGroupKind::kHeadTimeOffset;
+  time.colOffset = 6;
+  time.colDim = 1;
+  cfg.thetaLayout.push_back(time);
+  cfg.thetaCols = 7;
+  worker.configure(cfg, 1, [](const fast_lio::CompanionStatus &) {});
+  for (int i = 0; i < 3; ++i) {
+    auto feed = worker.acquireFeed(fast_lio::CompanionFeedKind::kScan);
+    feed->forceRestart = true;
+    feed->endpoint = endpointAt(kStartNs + i * kSubstepNs);
+    feed->livePLl.setIdentity(kLiveUpdateDim, kLiveUpdateDim);
+    feed->fBase.setZero(6, kLiveUpdateDim);
+    feed->fBase.leftCols<6>().setIdentity();
+    feed->calibrationUnknown = (i == 1);
+    feed->resetJL.setZero(kLiveUpdateDim, 7);
+    if (i != 1)
+      feed->resetJL(0, 6) = 0.375;
+    worker.submit(std::move(feed));
+    auto lease = worker.acquireScanBorrow();
+    if (i == 1) {
+      EXPECT_EQ(lease.companion(), nullptr);
+      continue;
+    }
+    ASSERT_NE(lease.companion(), nullptr);
+    EXPECT_DOUBLE_EQ(lease.companion()->storage().jL()(0, 6), 0.375);
+  }
+}
+
 TEST(CollectiveAnchorTest, AConsideredCalibrationEntersTheGainAsTheJointErrorItMoves)
 {
   using Live = Eigen::Matrix<double, kLiveUpdateDim, kLiveUpdateDim>;

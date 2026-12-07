@@ -146,9 +146,29 @@ struct CompanionFeed
   // The main filter's covariance at the endpoint in the companion's layout: what a started or restarted
   // epoch begins from.
   fe::LiveStateMatrix livePLl;
+  fe::LiveThetaMatrix resetJL;
+  bool calibrationUnknown = false;
   // Only a producer that witnesses every measurement update of the main filter feeds them.
   bool hasLidarUpdate = false;
   fe::LidarUpdateWitness lidarUpdate;
+  // The frozen receiver checks exact column count. Keep already-used shapes
+  // per feed and move their Eigen buffers across the producer/worker boundary.
+  std::vector<decltype(lidarUpdate.wTop18)> idleGains;
+  void prepareWitnessGain(std::size_t hits)
+  {
+    auto & gain = lidarUpdate.wTop18;
+    const auto old = static_cast<std::size_t>(gain.cols() / fe::kPoseTangentDim);
+    if (old != hits) {
+      const auto required = std::max(old, hits) + 1;
+      if (idleGains.size() < required)
+        idleGains.resize(required);
+      std::swap(gain, idleGains[old]);
+      std::swap(gain, idleGains[hits]);
+      if (gain.cols() != static_cast<Eigen::Index>(hits) * fe::kPoseTangentDim)
+        gain.resize(fe::kLiveUpdateDim, static_cast<Eigen::Index>(hits) * fe::kPoseTangentDim);
+    }
+    gain.setZero();
+  }
   // What the main filter did to its covariance after that update, composed into one step P = A P A^T + Q;
   // postTheta is its part in the live state's sensitivity to the parameters.
   bool hasPostStep = false;
@@ -192,6 +212,8 @@ struct CompanionFeed
     degraded = false;
     priorMapActive = false;
     forceRestart = false;
+    resetJL.resize(0, 0);
+    calibrationUnknown = false;
     unwitnessedSource = false;
     mapWrite = false;
     write.gammaAnchorToCurOverride.reset();
@@ -433,7 +455,8 @@ public:
     std::unique_lock<std::mutex> lock(queue_mtx_);
     idle_cv_.wait(lock, [this] { return count_ == 0 && !busy_ && !scanBorrowed_; });
     scanBorrowed_ = true;
-    return ScanBorrowLease(this, companion_.isInitialized() && !restartPending_ && !feedDropped_);
+    return ScanBorrowLease(this,
+                           companion_.isInitialized() && !restartPending_ && !feedDropped_ && !calibrationUnknown_);
   }
 
   CompanionStatus status()
@@ -723,16 +746,19 @@ private:
   bool restartFrom(const CompanionFeed & feed)
   {
     restartPending_ = false;
-    const fe::LiveThetaMatrix noSensitivity = fe::LiveThetaMatrix::Zero(liveDim(), config_.thetaCols);
+    calibrationUnknown_ = feed.calibrationUnknown;
+    fe::LiveThetaMatrix sensitivity = fe::LiveThetaMatrix::Zero(liveDim(), config_.thetaCols);
+    if (feed.resetJL.rows() == liveDim() && feed.resetJL.cols() == config_.thetaCols)
+      sensitivity = feed.resetJL;
     if (!companion_.isInitialized()) {
       return companion_.initialize(
-        config_, feed.livePLl, noSensitivity, feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint));
+        config_, feed.livePLl, sensitivity, feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint));
     }
     fe::EpochTransition change;
     change.kind = fe::EpochTransitionKind::kResetMapAndFilter;
     change.incrementCoordinateEpoch = std::exchange(restartIncrementsCoordinateEpoch_, false);
     change.resetPLl = feed.livePLl;
-    change.resetJL = noSensitivity;
+    change.resetJL = sensitivity;
     change.resetEndpoint = feed.endpoint;
     change.resetFBaseLive = feed.fBase;
     change.resetLBaseTheta = endpointSensitivity(feed.endpoint);
@@ -841,6 +867,7 @@ private:
   std::ofstream pairwiseCsv_;      // open while the pairwise diagnostics are written
   fe::FixedMapSkfCompanion companion_;
   bool restartPending_ = false;
+  bool calibrationUnknown_ = false;
   bool restartIncrementsCoordinateEpoch_ = false;
   std::uint64_t requestSerial_ = 0;
   std::array<RoleSession, kSingleInstanceRoles> roleSessions_{};

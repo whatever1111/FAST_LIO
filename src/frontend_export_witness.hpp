@@ -62,6 +62,7 @@ struct PublishedFilterState
   using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
   fe::ScanImuCompound * imuSteps = nullptr;  // the scan's prediction steps; the producer takes them over
   const Covariance * covariance = nullptr;
+  const Eigen::Matrix<double, kExportFilterDim, 7> * calibrationHistory = nullptr;
   PublishedCovarianceSteps steps;
   Eigen::Quaterniond rotationOdom = Eigen::Quaterniond::Identity();
   Eigen::Vector3d velocityOdom = Eigen::Vector3d::Zero();

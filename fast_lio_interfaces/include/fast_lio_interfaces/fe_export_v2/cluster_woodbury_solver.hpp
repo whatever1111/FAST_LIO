@@ -29,6 +29,18 @@ struct ClusterLidarRow
   std::size_t cluster = 0;
   // Storage slot of the keyframe that wrote the matched map point.
   std::uint16_t slot = kNoAnchorSlot;
+  double time = 0.0;  // seconds from scan start
+};
+
+// Responses in the unwhitened score b = H^T R^-1 r. The velocity columns come
+// from the signed displacement (t_i - T) dv of each point, in world coordinates.
+template<int Dim>
+struct DeskewScore
+{
+  using Square = Eigen::Matrix<double, Dim, Dim>;
+  Square noise = Square::Zero();
+  Square tail_noise = Square::Zero();
+  Eigen::Matrix<double, Dim, 3> velocity = Eigen::Matrix<double, Dim, 3>::Zero();
 };
 
 // One workspace per concurrent frame. The returned reference lives until the next solve, which overwrites
@@ -97,6 +109,7 @@ public:
       : order_(maxRows),
         starts_(maxClusters + 1),
         cursor_(maxClusters),
+        weights_(maxRows),
         threads_(static_cast<std::size_t>(std::max(1, threads))),
         slotIndex_(kSlotValues, kNoHit)
   {
@@ -150,6 +163,58 @@ public:
   }
 
   int lastTeamSize() const noexcept { return lastTeamSize_; }
+
+  // w_i is column i of H^T R^-1, including plane correlations. At noise time u
+  // only rows acquired by u contain its gyro increment. The backward displacement
+  // from acceleration has kernel (u-t_i)n_i. The gyro kernel is constant between
+  // row times and the acceleration kernel affine, so their Gram integrals are exact.
+  // q I dominates every rotation of a sensor PSD with maximum eigenvalue q.
+  DeskewScore<Dim> deskewScore(const std::vector<Row> & rows,
+                               double duration,
+                               double gyro_psd,
+                               double accel_psd,
+                               double tail_start = std::numeric_limits<double>::infinity())
+  {
+    using Response = Eigen::Matrix<double, Dim, 3>;
+    const auto end = order_.begin() + rows.size();
+    std::sort(order_.begin(), end, [&](std::size_t a, std::size_t b) {
+      return rows[a].time != rows[b].time ? rows[a].time < rows[b].time : a < b;
+    });
+    DeskewScore<Dim> out;
+    Response gyro = Response::Zero(), normals = Response::Zero(), acceleration = Response::Zero();
+    double elapsed = 0.0;
+    const auto integrate = [&](double time) {
+      const double dt = time - elapsed;
+      if (dt > 0.0) {
+        const Response midpoint = acceleration + 0.5 * dt * normals;
+        typename DeskewScore<Dim>::Square gram = (dt * gyro_psd) * gyro * gyro.transpose();
+        gram.noalias() += (dt * accel_psd) * midpoint * midpoint.transpose();
+        gram.noalias() += (dt * dt * dt * accel_psd / 12.0) * normals * normals.transpose();
+        out.noise += gram;
+        if (elapsed >= tail_start)
+          out.tail_noise += gram;
+        acceleration.noalias() += dt * normals;
+        elapsed = time;
+      }
+    };
+    for (auto it = order_.begin(); it != end; ++it) {
+      const auto i = *it;
+      const auto time = std::clamp(rows[i].time, 0.0, duration);
+      if (elapsed < tail_start && tail_start < time)
+        integrate(tail_start);
+      integrate(time);
+      // This lever is expressed at scan end. During translation the deskewed
+      // point includes body displacement; close-range optical gyro sensitivity
+      // then needs the acquisition pose as an additional input.
+      gyro.noalias() += weights_[i] * rows[i].h.template segment<3>(3).transpose();
+      normals.noalias() += weights_[i] * rows[i].h.template head<3>().transpose();
+    }
+    if (elapsed < tail_start && tail_start < duration)
+      integrate(tail_start);
+    integrate(duration);
+    out.velocity = -acceleration;
+    return out;
+  }
 
 private:
   void prepare(const std::vector<Row> & rows, std::size_t count)
@@ -224,6 +289,7 @@ private:
         head.diagonalVariance + plane.sigma_plane_sq + plane.c_e1 * u(1) * u(1) + plane.c_e2 * u(2) * u(2);
       net.g.template selfadjointView<Eigen::Lower>().rankUpdate(head.h, 1.0 / total);
       net.b = (head.residual / total) * head.h;
+      weights_[order_[begin]] = head.h / total;
     } else {
       oneAnchor = reduceRows(rows, plane, begin, end, net, t);
     }
@@ -265,8 +331,7 @@ private:
       const auto yh = factor.y.template leftCols<Dim>();
       net.g.template selfadjointView<Eigen::Lower>().rankUpdate(yh.transpose(), -1.0);
       net.b.noalias() -= yh.transpose() * factor.y.col(Dim);
-      if (!oneAnchor)
-        addAnchorBlocks(rows, plane, root, factor, begin, end, t);
+      addAnchorBlocks(rows, plane, root, factor, begin, end, t, oneAnchor);
     } else {
       net = Net{};
       reduceSquareRoot(rows, plane, root, begin, end, oneAnchor, net, t);
@@ -459,8 +524,7 @@ private:
       net.g.template selfadjointView<Eigen::Lower>().rankUpdate(zr, 1.0);
       net.b.noalias() += t.qrZ(r, Dim) * zr;
     }
-    if (!oneAnchor)
-      addSquareRootAnchorBlocks(rows, begin, m, rank, taus, uMat, invSqrt, eTop.template leftCols<Dim>(), t);
+    addSquareRootAnchorBlocks(rows, begin, m, rank, taus, uMat, invSqrt, eTop.template leftCols<Dim>(), t, oneAnchor);
   }
 
   // The rows of R^-1 H = D^-1/2 O L Z for a cluster whose rows hit different anchors: L Z in place of Z's H
@@ -474,7 +538,8 @@ private:
                                  const Eigen::Matrix3d & uMat,
                                  const Eigen::Vector3d & invSqrt,
                                  const Eigen::Matrix<double, 3, Dim> & eTop,
-                                 ThreadData & t) const
+                                 ThreadData & t,
+                                 bool oneAnchor) const
   {
     const Eigen::Matrix<double, 3, Dim> head = uMat * (invSqrt.asDiagonal() * eTop);
     for (int r = 0; r < rank; ++r)
@@ -490,10 +555,10 @@ private:
     }
     for (Eigen::Index i = 0; i < m; ++i) {
       const Row & row = rows[order_[begin + static_cast<std::size_t>(i)]];
-      if (row.slot == kNoAnchorSlot)
-        continue;
       const Vector weighted = t.qrZ.row(i).template head<Dim>().transpose() / std::sqrt(row.diagonalVariance);
-      t.slotG[slotIndex_[row.slot]].noalias() += weighted * row.h.template head<6>().transpose();
+      weights_[order_[begin + static_cast<std::size_t>(i)]] = weighted;
+      if (!oneAnchor && row.slot != kNoAnchorSlot)
+        t.slotG[slotIndex_[row.slot]].noalias() += weighted * row.h.template head<6>().transpose();
     }
   }
 
@@ -505,20 +570,22 @@ private:
                        const Factor & factor,
                        std::size_t begin,
                        std::size_t end,
-                       ThreadData & t) const
+                       ThreadData & t,
+                       bool oneAnchor) const
   {
     for (std::size_t j = begin; j < end; ++j) {
       const Row & row = rows[order_[j]];
-      if (row.slot == kNoAnchorSlot)
-        continue;
       const Eigen::Vector3d q =
         factor.l.template triangularView<Eigen::Lower>().solve(root.cwiseProduct(lever(row, plane)));
       const Vector weighted = (row.h - factor.y.template leftCols<Dim>().transpose() * q) / row.diagonalVariance;
-      t.slotG[slotIndex_[row.slot]].noalias() += weighted * row.h.template head<6>().transpose();
+      weights_[order_[j]] = weighted;
+      if (!oneAnchor && row.slot != kNoAnchorSlot)
+        t.slotG[slotIndex_[row.slot]].noalias() += weighted * row.h.template head<6>().transpose();
     }
   }
 
   std::vector<std::size_t> order_, starts_, cursor_;
+  mutable std::vector<Vector> weights_;  // one disjoint write per input row in the cluster reduction
   std::vector<ThreadData> threads_;
   std::vector<std::uint16_t> slotIndex_;
   Equations result_;
@@ -528,6 +595,32 @@ private:
 template<int ActiveDim, int LiveDim = fe_export_v2::kLiveUpdateDim>
 using ClusterLiveActiveBlock = Eigen::Matrix<double, LiveDim, ActiveDim>;
 using ClusterLiveBlock = fe_export_v2::SkfPackedUpperStorage::Matrix18d;
+
+struct LidarDeskewUpdate
+{
+  using Cov = Eigen::Matrix<double, 23, 23>;
+  using ScoreCov = Eigen::Matrix<double, 12, 12>;
+  Cov process = Cov::Zero();           // current scan, in the propagated tangent
+  Cov window_increment = Cov::Zero();  // final reset tangent, populated only at closure
+  ScoreCov independent = ScoreCov::Zero(), shared = ScoreCov::Zero();
+  ScoreCov tail_shared = ScoreCov::Zero();
+  double tail_start = 0;
+  Eigen::Matrix<double, 12, 3> velocity = Eigen::Matrix<double, 12, 3>::Zero();
+  double duration = 0, gyro_psd = 0, accel_psd = 0;
+  bool closed = false, has_shared = false;
+  const Eigen::Matrix<double, 23, 7> * live_calibration = nullptr;
+  bool calibration_unavailable = false;
+
+  // Sample i occupies weight b_i(t) in the held input, m_i = integral b_i.
+  // Matrix Cauchy-Schwarz bounds its row Gram by
+  // m_i lambda_max(Sigma_i) integral b_i(t) F(t)F(t)' dt. Since the weights
+  // sum to one, their largest such density bounds every signed score kernel.
+  void raiseEffectiveSamplePsd(const Eigen::Vector3d & gyr_psd_floor, const Eigen::Vector3d & acc_psd_floor)
+  {
+    gyro_psd = std::max(gyro_psd, gyr_psd_floor.maxCoeff());
+    accel_psd = std::max(accel_psd, acc_psd_floor.maxCoeff());
+  }
+};
 
 // The keyframes one frame hits, in the order of its equations' hit_slots, for a caller that holds
 // their blocks itself: gamma[r] carries the error of keyframe r to the frame's pose, liveAnchor is
@@ -547,6 +640,36 @@ struct HitKeyframePrior
   Eigen::MatrixXd liveTheta;
   Eigen::MatrixXd poseTheta;
   Eigen::MatrixXd anchorTheta;
+  LidarDeskewUpdate * deskew = nullptr;
+
+  void prepareAnchorBlocks(Eigen::Index live_rows, Eigen::Index cols)
+  {
+    if (liveAnchor.rows() != live_rows || liveAnchor.cols() < cols)
+      liveAnchor.resize(live_rows, cols);
+    liveAnchor.leftCols(cols).setZero();
+    if (anchor.cols() < cols)
+      anchor.resize(cols, cols);
+  }
+  void prepareAnchorSensitivity(Eigen::Index rows, Eigen::Index parameters)
+  {
+    if (anchorTheta.cols() != parameters || anchorTheta.rows() < rows)
+      anchorTheta.resize(rows, parameters);
+  }
+
+  // No companion loan. Only independently surveyed rows have known zero
+  // map sensitivity. The locally transported 7D live response survives a
+  // missing loan, but an arbitrary covariance reset can make it unknown.
+  bool useUnborrowedCalibration(bool external_map)
+  {
+    if (!deskew)
+      return false;
+    if (!external_map || !deskew->live_calibration) {
+      deskew->calibration_unavailable = true;
+      return false;
+    }
+    liveTheta = *deskew->live_calibration;
+    return true;
+  }
 };
 
 // A frame's rows as one statistic of unit noise. The rows observe y = H x - sum_r E_r H_pose gamma_r kappa_r + v
@@ -615,6 +738,10 @@ struct CollectiveSkfUpdate
   Eigen::Matrix<double, ActiveDim, Eigen::Dynamic, Eigen::ColMajor, ActiveDim, fe_export_v2::kMaxThetaCols> deltaTheta;
   ClusterLiveActiveBlock<ActiveDim, LiveDim> thetaCross;
   Eigen::Matrix<double, ActiveDim, ActiveDim> thetaInnovation;
+  Eigen::Matrix<double, ActiveDim, 3> velocityRows = Eigen::Matrix<double, ActiveDim, 3>::Zero();
+  Eigen::Matrix<double, ActiveDim, ActiveDim> rowNoise = Eigen::Matrix<double, ActiveDim, ActiveDim>::Identity();
+  Eigen::Matrix<double, ActiveDim, ActiveDim> sharedNoise = Eigen::Matrix<double, ActiveDim, ActiveDim>::Zero();
+  Eigen::Matrix<double, ActiveDim, ActiveDim> tailNoise = Eigen::Matrix<double, ActiveDim, ActiveDim>::Zero();
 };
 
 // T for the keyframes of eq, in their order. poseTransport is applied to every gamma first: the caller's
@@ -679,14 +806,21 @@ void solveWhitenedGain(const Eigen::MatrixBase<Derived> & pLl,
   using Active = Eigen::Matrix<double, ActiveDim, ActiveDim>;
   ClusterLiveActiveBlock<ActiveDim, LiveDim> cross =
     pLl.template block<LiveDim, ActiveDim>(0, 0) * statistic.modes.transpose() - out.liveEta;
-  const Active projected = statistic.modes * out.liveEta.template topRows<ActiveDim>();
+  Active projected = statistic.modes * out.liveEta.template topRows<ActiveDim>();
+  constexpr int kVelCol = LiveDim == 23 ? 12 : 6;
+  if constexpr (LiveDim >= kVelCol + 3) {
+    cross.noalias() += pLl.template middleCols<3>(kVelCol) * out.velocityRows.transpose();
+    projected.noalias() += out.velocityRows * out.liveEta.template middleRows<3>(kVelCol);
+  }
   Active innovation = statistic.modes * cross.template topRows<ActiveDim>() - projected.transpose() + out.etaEta;
+  if constexpr (LiveDim >= kVelCol + 3)
+    innovation.noalias() += out.velocityRows * cross.template middleRows<3>(kVelCol);
   innovation = (0.5 * (innovation + innovation.transpose())).eval();
   if (considersCalibration) {
     cross += out.thetaCross;
     innovation += out.thetaInnovation;
   }
-  innovation.diagonal().array() += 1.0;
+  innovation += out.rowNoise;
   // S is the identity plus a covariance. A prior far enough from one can still leave it without a Cholesky
   // factor; the pivoted factorisation solves the same system.
   const Eigen::LLT<Active> factor(innovation);
@@ -720,7 +854,7 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
   }
   if (dTheta > kMaxTheta || prior.thetaCov.rows() != dTheta || prior.liveTheta.rows() != LiveDim ||
       prior.liveTheta.cols() != dTheta || prior.poseTheta.rows() != 6 || prior.poseTheta.cols() != dTheta ||
-      prior.anchorTheta.rows() != out.anchor.cols || (out.anchor.cols > 0 && prior.anchorTheta.cols() != dTheta))
+      prior.anchorTheta.rows() < out.anchor.cols || (out.anchor.cols > 0 && prior.anchorTheta.cols() != dTheta))
     throw std::invalid_argument("considered calibration dimensions");
   const Eigen::Matrix<double, LiveDim, Eigen::Dynamic, Eigen::ColMajor, LiveDim, kMaxTheta> live =
     transport * prior.liveTheta;
@@ -728,8 +862,12 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
     live.template topRows<ActiveDim>();
   observed.template topRows<6>() += prior.poseTheta;
   out.deltaTheta.noalias() = statistic.modes * observed;
+  constexpr int kVelCol = LiveDim == 23 ? 12 : 6;
+  if constexpr (LiveDim >= kVelCol + 3)
+    out.deltaTheta.noalias() += out.velocityRows * live.template middleRows<3>(kVelCol);
   if (out.anchor.cols > 0)
-    out.deltaTheta.noalias() -= out.anchor.transform.leftCols(out.anchor.cols) * prior.anchorTheta;
+    out.deltaTheta.noalias() -=
+      out.anchor.transform.leftCols(out.anchor.cols) * prior.anchorTheta.topRows(out.anchor.cols);
   const Eigen::Matrix<double, Eigen::Dynamic, ActiveDim, Eigen::ColMajor, kMaxTheta, ActiveDim> spread =
     prior.thetaCov * out.deltaTheta.transpose();
   out.thetaCross.noalias() = live * spread;
@@ -750,6 +888,20 @@ void solveCollectiveGain(const Eigen::MatrixBase<Derived> & pLl,
                          CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
 {
   const auto statistic = whitenLidarStatistic(eq);
+  out.rowNoise.setIdentity();
+  out.velocityRows.setZero();
+  out.sharedNoise.setZero();
+  if (prior.deskew) {
+    const auto & scan = *prior.deskew;
+    out.velocityRows.noalias() = statistic.whiten * scan.velocity.template topRows<ActiveDim>();
+    out.sharedNoise.noalias() =
+      statistic.whiten * scan.shared.template topLeftCorner<ActiveDim, ActiveDim>() * statistic.whiten.transpose();
+    out.tailNoise.noalias() =
+      statistic.whiten * scan.tail_shared.template topLeftCorner<ActiveDim, ActiveDim>() * statistic.whiten.transpose();
+    out.rowNoise.noalias() +=
+      statistic.whiten * scan.independent.template topLeftCorner<ActiveDim, ActiveDim>() * statistic.whiten.transpose();
+    out.rowNoise += 2.0 * out.sharedNoise;
+  }
   whitenAnchorTransforms(statistic, eq, prior.gamma, transport.template topLeftCorner<6, 6>(), out.anchor);
   reduceWhitenedAnchor(
     [&](std::size_t r) {
@@ -776,10 +928,15 @@ void closeCollectiveWitness(const Eigen::Matrix<double, LiveDim, LiveDim> & rese
   const ClusterLiveActiveBlock<ActiveDim, LiveDim> resetK = reset * out.gain;
   out.aTop18 = reset;
   out.aTop18.template leftCols<ActiveDim>() -= out.resetGain;
-  out.wTop18.resize(LiveDim, out.anchor.cols);
+  constexpr int kVelCol = LiveDim == 23 ? 12 : 6;
+  if constexpr (LiveDim >= kVelCol + 3)
+    out.aTop18.template middleCols<3>(kVelCol).noalias() -= resetK * out.velocityRows;
+  if (out.wTop18.cols() < out.anchor.cols)
+    out.wTop18.resize(LiveDim, out.anchor.cols);
+  out.wTop18.rightCols(out.wTop18.cols() - out.anchor.cols).setZero();
   for (Eigen::Index col = 0; col < out.anchor.cols; col += 6)
     out.wTop18.template middleCols<6>(col).noalias() = -resetK * out.anchor.transform.template middleCols<6>(col);
-  out.qKTop18.noalias() = resetK * resetK.transpose();
+  out.qKTop18.noalias() = resetK * out.rowNoise * resetK.transpose();
 }
 
 // The live covariance after the closed update, in Joseph form, from the prior the gain was solved against:
@@ -814,6 +971,9 @@ void solveCollectivePushThroughSkf(const fe_export_v2::SkfPackedUpperStorage & s
       throw std::invalid_argument("invalid anchor");
   }
   const auto statistic = whitenLidarStatistic(eq);
+  out.velocityRows.setZero();
+  out.rowNoise.setIdentity();
+  out.sharedNoise.setZero();
   whitenAnchorTransforms(statistic, eq, gamma, fe_export_v2::Matrix6d::Identity(), out.anchor);
   reduceWhitenedAnchor(
     [&](std::size_t r) {

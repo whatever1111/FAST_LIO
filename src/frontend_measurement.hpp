@@ -271,6 +271,10 @@ public:
   }
 
   const MeasurementTelemetry & telemetry() const { return telemetry_; }
+  void setDeskewUpdate(lio_slam_core::LidarDeskewUpdate * scan) { clusters_.keyframes.deskew = scan; }
+  using PostCalibration = Eigen::Matrix<double, 23, 7>;
+  void setPostCalibration(const PostCalibration * sensitivity) { post_calibration_ = sensitivity; }
+  const PostCalibration * postCalibration() const { return post_calibration_; }
   /// Each point's neighbours from its last search, for the map update.
   const std::vector<PointVector> & nearestPoints() const { return scratch_.Nearest_Points; }
   fast_lio::MapIdentityStatus identityStatus() const { return scratch_.identity_status; }
@@ -310,6 +314,7 @@ public:
   std::size_t committedEffectiveRows(std::uint32_t mapGeneration) const;
 
 private:
+  const PostCalibration * post_calibration_ = nullptr;
   // Reduces the rows to the normal equations of their clusters, with the pose error they all share in them
   // (scan_coherent_pose_noise.hpp; 6x6, position then the attitude in the body frame). end_rate is the body's
   // rate at the scan's end, which a time offset of the head moves the scan by.

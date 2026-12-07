@@ -2053,13 +2053,16 @@ private:
     assert(!consider_rot_en_ || consider_rot_index_ == 3);
     update_transport_ = transport;
     const Eigen::Matrix<scalar_type, 3, 3> * keep = consider_rot_en_ ? &consider_rot_keep_ : nullptr;
+    const auto & prior = data.keyframes != nullptr ? *data.keyframes : no_keyframes_;
+    cov gain_prior = P_;
+    if (prior.deskew && prior.deskew->has_shared)
+      gain_prior.noalias() += transport * prior.deskew->process * transport.transpose();
     if (data.pose_equations != nullptr) {
-      const lio_slam_core::HitKeyframePrior & prior = data.keyframes != nullptr ? *data.keyframes : no_keyframes_;
-      lio_slam_core::solveCollectiveGain(P_, prior, *data.pose_equations, transport, keep, pose_update_);
+      lio_slam_core::solveCollectiveGain(gain_prior, prior, *data.pose_equations, transport, keep, pose_update_);
       take_clustered_gain(pose_update_, K_h, K_x, diagnostics);
     } else {
       lio_slam_core::solveCollectiveGain(
-        P_, no_keyframes_, *data.extrinsic_equations, transport, keep, extrinsic_update_);
+        gain_prior, prior, *data.extrinsic_equations, transport, keep, extrinsic_update_);
       take_clustered_gain(extrinsic_update_, K_h, K_x, diagnostics);
     }
   }
@@ -2072,6 +2075,10 @@ private:
   {
     K_h = update.kh;
     K_x.setZero();
+    // The cloud was deskewed at the propagated velocity. The virtual
+    // residual at the iterate includes -Hv*(v_iter-v_propagated), which
+    // cancels the +K Hv term of the iterated correction. The Joseph
+    // transition still differentiates the physical rows with full Hv.
     K_x.template leftCols<ActiveDim>() = update.kActive;
     // The gain is over a statistic of unit noise: a row's norm is in units of the measurement's standard
     // deviation.
@@ -2083,17 +2090,56 @@ private:
   // to the corrected state's. P_ becomes the Joseph-form posterior of the gain. The pose update keeps the step
   // as a witness over the propagated tangent: a covariance that held the same prior and the same keyframe
   // blocks takes the same step with it.
+  template<int Dim>
+  void close_clustered_step(const dyn_share_datastruct<scalar_type> & data,
+                            const cov & reset,
+                            lio_slam_core::CollectiveSkfUpdate<Dim, n> & update)
+  {
+    lio_slam_core::closeCollectiveWitness(reset, update);
+    const cov transition = update.aTop18 * update_transport_;
+    if (data.keyframes && data.keyframes->deskew) {
+      auto & scan = *data.keyframes->deskew;
+      if (scan.has_shared) {
+        const cov extra = transition * scan.process * transition.transpose();
+        update.qKTop18 += extra;
+        const Eigen::Matrix<scalar_type, n, Dim> gain = reset * update.gain;
+        scan.window_increment = extra + 2.0 * gain * update.sharedNoise * gain.transpose();
+      }
+      scan.closed = true;
+    }
+    if (wheel_sources_.used) {
+      const cov iter = update_transport_ * wheel_sources_.stochastic * update_transport_.transpose();
+      wheel_sources_.stochastic = lio_slam_core::collectivePosterior(iter, reset, update);
+    } else
+      P_ = lio_slam_core::collectivePosterior(P_, reset, update);
+    update.aTop18 = transition;
+    composeUpdateTransition(transition);
+    if (wheel_sources_.used)
+      rebuildSourceMarginal();
+    if (data.keyframes && data.keyframes->deskew && data.keyframes->deskew->has_shared) {
+      const Eigen::Matrix<scalar_type, n, Dim> gain = reset * update.gain;
+      const cov introduced = 2 * gain * update.sharedNoise * gain.transpose();
+      const cov tail = 2 * gain * update.tailNoise * gain.transpose();
+      WheelSources::addCorrelated(wheel_sources_.wheel_imu_source_.older, introduced);
+      WheelSources::addCorrelated(wheel_sources_.wheel_imu_source_.newer, introduced);
+      WheelSources::addCorrelated(wheel_sources_.lidar_imu_source_.newer, tail);
+      wheel_sources_.addFeedback(tail);
+    }
+    if (data.keyframes && data.keyframes->thetaCov.cols() == 7) {
+      // J+ = reset (J_iter - K Delta). Delta includes the hit anchors' signed
+      // responses as well as the direct extrinsic and time-offset columns.
+      calibration_history_.noalias() =
+        reset * (update_transport_ * data.keyframes->liveTheta - update.gain * update.deltaTheta);
+      calibration_known_ = true;
+      calibration_started_ = true;
+    }
+  }
   void close_clustered_update(const dyn_share_datastruct<scalar_type> & data, const cov & reset)
   {
     if (data.pose_equations != nullptr) {
-      lio_slam_core::closeCollectiveWitness(reset, pose_update_);
-      P_ = lio_slam_core::collectivePosterior(P_, reset, pose_update_);
-      pose_update_.aTop18 = (pose_update_.aTop18 * update_transport_).eval();
-      composeUpdateTransition(pose_update_.aTop18);
+      close_clustered_step(data, reset, pose_update_);
     } else {
-      lio_slam_core::closeCollectiveWitness(reset, extrinsic_update_);
-      P_ = lio_slam_core::collectivePosterior(P_, reset, extrinsic_update_);
-      composeUpdateTransition(extrinsic_update_.aTop18 * update_transport_);
+      close_clustered_step(data, reset, extrinsic_update_);
     }
     // No witness holds a step taken before the update, a second update, nor one that moved the extrinsic.
     steps_exact_ = linearStepsUntouched() && data.pose_equations != nullptr;
@@ -2112,11 +2158,17 @@ private:
   // the covariance breaks it, and so does a prediction between two updates.
   void composeUpdateTransition(const cov & transition)
   {
+    wheel_sources_.carry(transition);
+    if (calibration_started_ && calibration_known_)
+      calibration_history_ = (transition * calibration_history_).eval();
     update_transition_ = (transition * update_transition_).eval();
     update_pending_ = true;
   }
-  void breakUpdateTransition()
+  void breakUpdateTransition(bool preserve_calibration = false)
   {
+    wheel_sources_.restart(P_);
+    if (calibration_started_ && !preserve_calibration)
+      calibration_known_ = false;
     update_pending_ = true;
     update_carried_ = false;
   }
@@ -2128,10 +2180,18 @@ private:
 
   void exact_step_covariance(const cov & transition, const cov & step_noise)
   {
+    wheel_sources_.predict(transition, step_noise);
+    if (calibration_started_ && calibration_known_)
+      calibration_history_ = (transition * calibration_history_).eval();
     F_x1 = transition;
     predict_noise_ = step_noise;
-    const cov carried = transition * P_ * transition.transpose();
-    P_ = scalar_type(0.5) * (carried + carried.transpose()) + step_noise;
+    const cov carried = transition * (wheel_sources_.used ? wheel_sources_.stochastic : P_) * transition.transpose();
+    const cov propagated = scalar_type(0.5) * (carried + carried.transpose()) + step_noise;
+    if (wheel_sources_.used) {
+      wheel_sources_.stochastic = propagated;
+      rebuildSourceMarginal();
+    } else
+      P_ = propagated;
     interruptUpdateTransition();
   }
 
@@ -2162,7 +2222,268 @@ private:
   }
 
 public:
+  using CalibrationHistory = Eigen::Matrix<scalar_type, n, 7>;
+  using WheelSensitivity = Eigen::Matrix<scalar_type, n, 9>;
+  // Two overlapping IMU intervals. A new interval starts only when no wheel
+  // sample still eligible for this update predates its predecessor.
+  const cov & wheelImuPrior(double earliest, double now)
+  {
+    return wheel_sources_.wheel_imu_source_.select(earliest, now);
+  }
+  // The previous scan may have used the very first raw sample of this scan.
+  // Its carried response and the correlated head of this scan get a joint
+  // Cauchy bound. The remaining intervals contribute their process budget once.
+  cov beginLidarImuSources(
+    const cov & process, const cov & head, const cov & next_tail, bool fresh_tail, bool credible_decomposition)
+  {
+    cov total = process;
+    if (credible_decomposition) {
+      cov overlap = wheel_sources_.lidar_imu_source_.newer;
+      WheelSources::addCorrelated(overlap, head);
+      total += overlap - head;
+      // Both the marginal and this source bound dominate the projection. Either
+      // may be tighter after a covariance reset or a long hold of the same raw input.
+      if (P_.trace() < total.trace())
+        total = P_;
+    } else
+      total = P_;
+    wheel_sources_.lidar_imu_source_.older = total;
+    wheel_sources_.lidar_imu_source_.newer = fresh_tail && credible_decomposition ? next_tail : total;
+    return total;
+  }
+  void noteMeasurementImuStamp(std::int64_t newest) { wheel_sources_.measurement_stamp = newest; }
+  // The correction response is in the preceding tangent. Qd is in the
+  // propagated tangent. A split interval may read the same sample repeatedly.
+  cov consumeSampleFeedbackCrossBudget(std::int64_t earliest_raw_sample_ns,
+                                       const cov & qd_step,
+                                       const cov & transition = cov::Identity())
+  {
+    if (earliest_raw_sample_ns > wheel_sources_.feedback_stamp) {
+      wheel_sources_.feedback.setZero();
+      return cov::Zero();
+    }
+    const cov carried = transition * wheel_sources_.feedback * transition.transpose();
+    return WheelSources::crossBudget(carried, qd_step);
+  }
+  const CalibrationHistory * calibrationHistory() const { return calibration_known_ ? &calibration_history_ : nullptr; }
+  const CalibrationHistory & postCalibration() const { return post_calibration_; }
+  const WheelSensitivity & wheelSensitivity() const { return wheel_sources_.j; }
 
+  // e' = F e + independent + additive w. The live witness regresses w on
+  // the prior error; physical source sensitivities and G follow F itself.
+  void apply_linear_state_transform(const cov & F, const cov & independent, const WheelSensitivity * additive = nullptr)
+  {
+    if (!additive || additive->isZero(0)) {
+      applyLinearStep(F, independent);
+      return;
+    }
+    const bool unknown = wheel_sources_.unknown;
+    const cov inflation = unknown ? cov(P_) : cov::Zero().eval();
+    const scalar_type scale = unknown ? 2 : wheel_sources_.source_variance;
+    applySourceStep(F, independent, inflation, *additive, scale);
+  }
+  // An unavailable calibration can be discovered on a later correspondence search.
+  // Discard the tentative iterate and restore the pre-scan covariance and record.
+  void updateLidarScan(double variance,
+                       double & solve_time,
+                       UpdateDiagnostics * diagnostics,
+                       lio_slam_core::LidarDeskewUpdate & scan,
+                       const state & propagated)
+  {
+    const cov prior = P_;
+    const bool exact = steps_exact_, pending = update_pending_, carried = update_carried_, known = calibration_known_;
+    const WheelSources sources = wheel_sources_;
+    update_iterated_dyn_share_modified(variance, solve_time, diagnostics);
+    if (scan.calibration_unavailable && !scan.closed) {
+      x_ = propagated;
+      P_ = prior;
+      steps_exact_ = exact;
+      update_pending_ = pending;
+      update_carried_ = carried;
+      calibration_known_ = known;
+      wheel_sources_ = sources;
+      if (diagnostics)
+        *diagnostics = UpdateDiagnostics{};
+    }
+  }
+
+private:
+  struct RollingImuSource
+  {
+    cov older = cov::Zero(), newer = cov::Zero();
+    double boundary = -std::numeric_limits<double>::infinity();
+    double now = boundary;
+    bool reset_without_stamp = false;
+    const cov & select(double earliest, double latest)
+    {
+      if (reset_without_stamp) {
+        boundary = latest;
+        reset_without_stamp = false;
+      } else if (boundary < earliest) {
+        older = newer;
+        newer.setZero();
+        boundary = latest;
+      }
+      now = latest;
+      return older;
+    }
+    void carry(const cov & a)
+    {
+      older = (a * older * a.transpose()).eval();
+      newer = (a * newer * a.transpose()).eval();
+    }
+    void predict(const cov & q)
+    {
+      older += q;
+      newer += q;
+    }
+    void restart(const cov & p)
+    {
+      older = p;
+      newer.setZero();
+      reset_without_stamp = true;
+    }
+  };
+  // The frozen seven-column Companion carries the live marginal. As for
+  // the specific-force window G, stochastic map anchors can feed an omitted
+  // source cross-covariance back into the live block (Option B).
+  struct WheelSources
+  {
+    RollingImuSource lidar_imu_source_, wheel_imu_source_;
+    WheelSensitivity j = WheelSensitivity::Zero();  // only six rigid columns persist
+    cov stochastic = cov::Zero(), xi = cov::Zero(), feedback = cov::Zero();
+    std::int64_t measurement_stamp = std::numeric_limits<std::int64_t>::min(), feedback_stamp = measurement_stamp;
+    bool used = false, unknown = false, driven = false;
+    scalar_type source_variance = 1;
+    void carry(const cov & a)
+    {
+      if (used)
+        j = (a * j).eval();
+      xi = (a * xi * a.transpose()).eval();
+      feedback = (a * feedback * a.transpose()).eval();
+      if (driven) {
+        lidar_imu_source_.carry(a);
+        wheel_imu_source_.carry(a);
+      }
+    }
+    void predict(const cov & a, const cov & q)
+    {
+      carry(a);
+      driven = true;
+      wheel_imu_source_.predict(q);
+      // LiDAR receives timestamp-selected process substeps once at scan end.
+    }
+    void restart(const cov & p)
+    {
+      if (used) {
+        unknown = true;
+        j.setZero();
+        stochastic = p;
+      }
+      if (driven) {
+        lidar_imu_source_.restart(p);
+        wheel_imu_source_.restart(p);
+        feedback = p;
+        feedback_stamp = measurement_stamp;
+      }
+      if (!xi.isZero(0))
+        xi = p;
+    }
+    static cov crossBudget(const cov & g, const cov & introduced)
+    {
+      const auto a = std::sqrt(std::max(scalar_type(0), g.trace()));
+      const auto b = std::sqrt(std::max(scalar_type(0), introduced.trace()));
+      if (a == 0 || b == 0)
+        return cov::Zero();
+      return (b / a) * g + (a / b) * introduced;
+    }
+    void addFeedback(const cov & addition)
+    {
+      addCorrelated(feedback, addition);
+      feedback_stamp = std::max(feedback_stamp, measurement_stamp);
+    }
+    // Cauchy-Schwarz in every projected direction with a common scalar
+    // weight. Minimizing the trace gives (sqrt(tr G)+sqrt(tr R))^2, including
+    // the zero-gain case exactly. Repeated reads of one sample add its
+    // standard deviations, instead of doubling a suffix at every read.
+    static void addCorrelated(cov & g, const cov & introduced)
+    {
+      const scalar_type a = std::sqrt(std::max(scalar_type(0), g.trace()));
+      const scalar_type b = std::sqrt(std::max(scalar_type(0), introduced.trace()));
+      if (b == 0)
+        return;
+      if (a == 0)
+        g = introduced;
+      else
+        g = (1 + b / a) * g + (1 + a / b) * introduced;
+    }
+  } wheel_sources_, marked_wheel_sources_;
+  CalibrationHistory calibration_history_ = CalibrationHistory::Zero();
+  CalibrationHistory post_calibration_ = CalibrationHistory::Zero(), marked_calibration_ = CalibrationHistory::Zero();
+  CalibrationHistory marked_post_calibration_ = CalibrationHistory::Zero();
+  bool marked_calibration_known_ = true, marked_calibration_started_ = false;
+  bool calibration_known_ = true, calibration_started_ = false;
+
+  void rebuildSourceMarginal()
+  {
+    P_ = wheel_sources_.stochastic;
+    P_.noalias() += wheel_sources_.source_variance * wheel_sources_.j * wheel_sources_.j.transpose();
+  }
+
+  void applySourceStep(const cov & physical,
+                       const cov & independent,
+                       const cov & inflation,
+                       const WheelSensitivity & additive,
+                       scalar_type scale)
+  {
+    // Prior to arbitrary state replacement scale=1 and j=Cov(e,w). A reset with
+    // unknown cross-covariance starts a dominating independent (2P,2I) model.
+    // Its j thereafter is the response to w, with model Cov(e,w)=scale*j.
+    const cov prior = P_ + inflation;
+    WheelSensitivity rigid = additive;
+    rigid.template rightCols<3>().setZero();
+    const cov xi_noise = additive.template rightCols<3>() * additive.template rightCols<3>().transpose();
+    const cov carried_xi = physical * wheel_sources_.xi * physical.transpose();
+    const cov xi_extra = xi_noise + WheelSources::crossBudget(carried_xi, xi_noise);
+    const cov stoch_prior = (wheel_sources_.used ? wheel_sources_.stochastic : P_) + inflation;
+    const cov stoch_post = physical * stoch_prior * physical.transpose() + independent + xi_extra;
+    cov witness = physical;
+    cov noise = independent + xi_extra;
+    if (!wheel_sources_.j.isZero(0)) {
+      const Eigen::SelfAdjointEigenSolver<cov> eig(prior);
+      WheelSensitivity projected = eig.eigenvectors().transpose() * wheel_sources_.j;
+      cov modes = eig.eigenvectors();
+      const auto cutoff = 64 * std::numeric_limits<scalar_type>::epsilon() * eig.eigenvalues().maxCoeff();
+      for (int i = 0; i < n; ++i) {
+        if (eig.eigenvalues()(i) > cutoff)
+          projected.row(i) /= eig.eigenvalues()(i);
+        else {
+          projected.row(i).setZero();
+          modes.col(i).setZero();
+        }
+      }
+      const WheelSensitivity regression = scale * eig.eigenvectors() * projected;
+      // Regress on the retained coordinates only. The discarded physical
+      // term belongs in the residual as well. Its covariance is a sum of
+      // congruences, even when the prior is exactly singular.
+      witness = physical * modes * eig.eigenvectors().transpose() + rigid * regression.transpose();
+    }
+    const cov leftover = physical - witness;
+    const WheelSensitivity residual = leftover * wheel_sources_.j + rigid;
+    noise.noalias() += leftover * stoch_prior * leftover.transpose();
+    noise.noalias() += scale * residual * residual.transpose();
+    noise.noalias() += witness * inflation * witness.transpose();
+    applyLinearStep(witness, scalar_type(0.5) * (noise + noise.transpose()), &physical);
+    wheel_sources_.stochastic = stoch_post;
+    wheel_sources_.xi = carried_xi + xi_extra;
+    wheel_sources_.j += rigid;
+    wheel_sources_.source_variance = scale;
+    wheel_sources_.unknown = false;
+    wheel_sources_.used = true;
+    rebuildSourceMarginal();
+  }
+
+public:
   // Non-iterated EKF update with full-width H matrix (for velocity/external observations).
   // H: (m x n) Jacobian over full state, r: (m x 1) residual, R_diag: (m x 1) diagonal noise variances.
   void update_simple(const Eigen::Matrix<scalar_type, Eigen::Dynamic, n> & H,
@@ -2248,7 +2569,9 @@ public:
                     const Eigen::Matrix<scalar_type, MaxRows, MaxRows> & noise,
                     const cov & dependent,
                     LinearUpdateStep<MaxRows> & step,
-                    UpdateDiagnostics * diagnostics = nullptr)
+                    UpdateDiagnostics * diagnostics = nullptr,
+                    const Eigen::Matrix<scalar_type, MaxRows, 9> * persistent = nullptr,
+                    const Eigen::Matrix<scalar_type, MaxRows, MaxRows> * shared_noise = nullptr)
   {
     using Square = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows>;
     using StateRows = Eigen::Matrix<scalar_type, n, Eigen::Dynamic, 0, n, MaxRows>;
@@ -2261,11 +2584,35 @@ public:
     if (!Hx.allFinite() || !r.allFinite() || !own.allFinite() || !dependent.allFinite())
       return false;
 
-    cov prior = P_;
-    prior += dependent;
-    const StateRows V = prior * Hx.transpose();
+    const bool has_source = persistent && !persistent->topRows(rows).isZero(0);
+    if (has_source && !persistent->topRows(rows).allFinite())
+      return false;
+    // If an arbitrary covariance rewrite destroyed J, split the old marginal
+    // and the continuing nuisance once, at their first subsequent joint use.
+    // diag(2P,2I) dominates every completion of [[P,C],[C',I]].
+    const bool reacquire = has_source && wheel_sources_.unknown;
+    const scalar_type source_var = reacquire ? 2 : wheel_sources_.source_variance;
+    cov inflation = dependent;
+    if (reacquire)
+      inflation += P_ + dependent;
+    const cov prior = P_ + inflation;
+    StateRows V = prior * Hx.transpose();
     Square S = Hx * V;
     S += own;
+    if (has_source) {
+      auto source = persistent->topRows(rows).eval();
+      const auto xi = source.template rightCols<3>().eval();
+      if (!xi.isZero(0)) {
+        V.noalias() += wheel_sources_.xi * Hx.transpose();
+        S.noalias() += Hx * wheel_sources_.xi * Hx.transpose() + 2 * xi * xi.transpose();
+      }
+      source.template rightCols<3>().setZero();
+      const StateRows cross = source_var * wheel_sources_.j * source.transpose();
+      const Square projected = Hx * cross;
+      S += projected + projected.transpose();
+      S.noalias() += source_var * source * source.transpose();
+      V += cross;
+    }
     S = (scalar_type(0.5) * (S + S.transpose())).eval();
     const Eigen::SelfAdjointEigenSolver<Square> eigen(S);
     if (eigen.info() != Eigen::Success)
@@ -2273,14 +2620,17 @@ public:
     const auto & values = eigen.eigenvalues();
     const scalar_type largest = values.maxCoeff();
     const scalar_type rounding = 64 * std::numeric_limits<scalar_type>::epsilon();
-    if (!(values.minCoeff() >= -rounding * std::max<scalar_type>(1, std::abs(largest))) || !(largest > 0))
+    if (!values.allFinite() || values.minCoeff() < -rounding * values.cwiseAbs().maxCoeff())
       return false;
     Column inverse_values = Column::Zero(rows);
+    int retained = 0;
     for (int k = 0; k < rows; ++k) {
-      if (values(k) > rounding * largest)
+      if (values(k) > rounding * largest) {
         inverse_values(k) = 1 / values(k);
+        ++retained;
+      }
     }
-    if (inverse_values.isZero())
+    if (!retained)
       return false;
     Square S_plus = eigen.eigenvectors() * inverse_values.asDiagonal() * eigen.eigenvectors().transpose();
     const StateRows K = V * S_plus;
@@ -2288,7 +2638,7 @@ public:
 
     cov A = cov::Identity();
     A.noalias() -= K * Hx;
-    cov spread = A * dependent * A.transpose();
+    cov spread = A * inflation * A.transpose();
     spread.noalias() += K * own * K.transpose();
     if (diagnostics != nullptr) {
       *diagnostics = UpdateDiagnostics();
@@ -2311,8 +2661,27 @@ public:
     step.transition = reset * A;
     step.gain.setZero();
     step.gain.leftCols(rows) = reset * K;
-    const cov moved = reset * spread * reset.transpose();
-    applyLinearStep(step.transition, scalar_type(0.5) * (moved + moved.transpose()));
+    if (has_source) {
+      const auto gain = step.gain.leftCols(rows);
+      applySourceStep(
+        step.transition, gain * own * gain.transpose(), inflation, -gain * persistent->topRows(rows), source_var);
+    } else {
+      const cov moved = reset * spread * reset.transpose();
+      applyLinearStep(step.transition, scalar_type(0.5) * (moved + moved.transpose()));
+    }
+    // Each suffix includes only the part driven by its IMU samples. A source
+    // bound for the entire measurement also bounds its projection onto a suffix.
+    // An older caller without a separate shared block supplies its inflated R.
+    if ((shared_noise && !shared_noise->topLeftCorner(rows, rows).isZero(0)) ||
+        (!shared_noise && !dependent.isZero(0))) {
+      const Square shared = shared_noise ? Square(2 * shared_noise->topLeftCorner(rows, rows)) : Square(own);
+      const cov addition = step.gain.leftCols(rows) * shared * step.gain.leftCols(rows).transpose();
+      WheelSources::addCorrelated(wheel_sources_.wheel_imu_source_.older, addition);
+      WheelSources::addCorrelated(wheel_sources_.wheel_imu_source_.newer, addition);
+      WheelSources::addCorrelated(wheel_sources_.lidar_imu_source_.newer, addition);
+      wheel_sources_.addFeedback(addition);
+      wheel_sources_.driven = true;
+    }
     if (diagnostics != nullptr) {
       diagnostics->covariance_diag_after = P_.diagonal();
     }
@@ -2321,13 +2690,24 @@ public:
 
   /// A covariance step that is linear in the error state: P = A P A^T + Q. The steps of a scan compose into one,
   /// for a covariance that follows this filter's (takeLinearSteps).
-  void applyLinearStep(const cov & transition, const cov & noise)
+  void applyLinearStep(const cov & transition, const cov & noise, const cov * physical = nullptr)
   {
-    P_ = (transition * P_ * transition.transpose() + noise).eval();
+    if (!steps_pending_)
+      post_calibration_.setZero();
+    else
+      post_calibration_ = (transition * post_calibration_).eval();
+    if (physical && calibration_known_)
+      post_calibration_.noalias() += (*physical - transition) * calibration_history_;
+    if (!physical && wheel_sources_.used)
+      wheel_sources_.stochastic = (transition * wheel_sources_.stochastic * transition.transpose() + noise).eval();
+    else if (!physical)
+      P_ = (transition * P_ * transition.transpose() + noise).eval();
     step_noise_ = (transition * step_noise_ * transition.transpose() + noise).eval();
     step_transition_ = (transition * step_transition_).eval();
     steps_pending_ = true;
-    composeUpdateTransition(transition);
+    composeUpdateTransition(physical ? *physical : transition);
+    if (!physical && wheel_sources_.used)
+      rebuildSourceMarginal();
   }
 
   /// The error transition of the updates since the record was last taken or restarted, composed. Returns whether
@@ -2355,6 +2735,11 @@ public:
   /// Remembers the covariance and the steps composed so far; restoreCovariance() returns to both.
   void markCovariance()
   {
+    marked_wheel_sources_ = wheel_sources_;
+    marked_calibration_ = calibration_history_;
+    marked_post_calibration_ = post_calibration_;
+    marked_calibration_known_ = calibration_known_;
+    marked_calibration_started_ = calibration_started_;
     mark_P_ = P_;
     mark_transition_ = step_transition_;
     mark_noise_ = step_noise_;
@@ -2367,6 +2752,11 @@ public:
   }
   void restoreCovariance()
   {
+    wheel_sources_ = marked_wheel_sources_;
+    calibration_history_ = marked_calibration_;
+    post_calibration_ = marked_post_calibration_;
+    calibration_started_ = marked_calibration_started_;
+    calibration_known_ = marked_calibration_known_;
     P_ = mark_P_;
     step_transition_ = mark_transition_;
     step_noise_ = mark_noise_;
@@ -2374,7 +2764,10 @@ public:
     steps_exact_ = mark_exact_;
     if (update_taken_since_mark_) {
       restartUpdateTransition();
-      breakUpdateTransition();
+      // An observer has consumed the tentative transition. Its next read
+      // must fail, while the restored local source histories remain exact.
+      update_pending_ = true;
+      update_carried_ = false;
       return;
     }
     update_transition_ = mark_update_transition_;
@@ -2432,7 +2825,7 @@ public:
   {
     P_ = input_cov;
     steps_exact_ = false;
-    breakUpdateTransition();
+    breakUpdateTransition(true);
   }
 
   /// Sets the velocity, and nothing else of the state. With sigma_v positive the value is known to sigma_v per axis

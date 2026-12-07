@@ -112,6 +112,8 @@ struct WheelStep
   WheelOutcome outcome = WheelOutcome::kNoSample;
   WheelRingRead ring;
   std::optional<double> phi;  ///< the scan's slip regressor, whether or not k needs it
+  std::optional<std::int64_t> last_slip_ns;  ///< populated only for a regressor entering the observation
+  double phi_variance = 0.0;
   std::optional<WheelMeasurement> measurement;
   WheelAngularEndpoint angular;
   const char * reason = "no_sample";
@@ -195,15 +197,20 @@ public:
   /// then starts again with it.
   void recordImu(double t, double a_forward)
   {
-    if (!imu_forward_.empty() && t < imu_forward_.back().first) {
+    if (std::isfinite(t))
+      recordImuNs(std::llround(t * 1e9), a_forward);
+  }
+  void recordImuNs(std::int64_t stamp_ns, double a_forward, double sample_variance = 0.0)
+  {
+    if (!imu_forward_.empty() && stamp_ns < imu_forward_.back().stamp_ns) {
       imu_forward_.clear();
     }
-    imu_forward_.emplace_back(t, a_forward);
+    imu_forward_.push_back({stamp_ns, a_forward, std::sqrt(sample_variance)});
   }
   /// Drops the recorded samples before t, which no slip window ending from here on reaches.
   void forgetImuBefore(double t)
   {
-    while (!imu_forward_.empty() && imu_forward_.front().first < t) {
+    while (!imu_forward_.empty() && static_cast<double>(imu_forward_.front().stamp_ns) / 1e9 < t) {
       imu_forward_.pop_front();
     }
   }
@@ -212,13 +219,43 @@ public:
   std::optional<double> slipFractionAt(double t_end,
                                        double window_s,
                                        double phi0,
-                                       std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt) const
+                                       std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt,
+                                       std::optional<std::int64_t> * last_used = nullptr,
+                                       double * variance = nullptr,
+                                       double forward_bias_psd = 0.0) const
   {
-    std::optional<double> after_t;
-    if (after_imu_stamp_ns) {
-      after_t = static_cast<double>(*after_imu_stamp_ns) / 1e9;
+    double sum = 0.0;
+    std::size_t count = 0;
+    std::optional<std::int64_t> last;
+    double sum_variance = 0, stamp_sigma = 0;
+    double walk = 0.0, previous = t_end - window_s;
+    for (const auto & sample : imu_forward_) {
+      const double t = static_cast<double>(sample.stamp_ns) / 1e9;
+      if (!(t >= t_end - window_s && t <= t_end) || (after_imu_stamp_ns && sample.stamp_ns <= *after_imu_stamp_ns))
+        continue;
+      if (last != sample.stamp_ns) {
+        walk += static_cast<double>(count) * count * (t - previous);
+        previous = t;
+        sum_variance += stamp_sigma * stamp_sigma;
+        stamp_sigma = 0;
+      }
+      stamp_sigma += sample.sigma;
+      sum += sample.forward;
+      ++count;
+      last = sample.stamp_ns;
     }
-    return slipPhi(imu_forward_, t_end, window_s, phi0, after_t);
+    const bool valid = count && std::isfinite(sum) && std::isfinite(phi0) && std::isfinite(window_s) && window_s >= 0;
+    if (last_used)
+      *last_used = valid ? last : std::nullopt;
+    if (variance && valid) {
+      const double scale = 1.0 / (count * kSlipGravity);
+      // Integral of the squared empirical CDF for the actual consumed times.
+      // A uniform window gives q_b W/3, including sparse and held tails
+      // requires the final interval up to the linearization time.
+      walk += static_cast<double>(count) * count * (t_end - previous);
+      *variance = scale * scale * (sum_variance + stamp_sigma * stamp_sigma + forward_bias_psd * walk);
+    }
+    return valid ? std::optional<double>(sum / count / kSlipGravity - phi0) : std::nullopt;
   }
 
   /// The wheel step after this scan's IMU samples were recorded, using its timestamped raw angular endpoint.
@@ -233,12 +270,19 @@ public:
                  const Eigen::Matrix3d & R_robot_to_imu,
                  const WheelModelParams & params,
                  const Eigen::Matrix<double, kWheelStateDim, kWheelStateDim> & prior,
-                 std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt)
+                 std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt,
+                 bool native_rows = false)
   {
     forgetImuBefore(t_end - params.slip_window_s);
     WheelStep out;
     out.ring = ring;
-    out.phi = slipFractionAt(t_end, params.slip_window_s, params.slip_phi0, after_imu_stamp_ns);
+    out.phi = slipFractionAt(t_end,
+                             params.slip_window_s,
+                             params.slip_phi0,
+                             after_imu_stamp_ns,
+                             params.slip_k != 0.0 ? &out.last_slip_ns : nullptr,
+                             &out.phi_variance,
+                             params.forward_bias_psd);
     if (!ring.fit) {
       if (ring.fit_status == WheelFitStatus::kNoSample) {
         ++counts_.no_sample;
@@ -281,25 +325,38 @@ public:
       out.reason = "invalid_measurement";
       return out;
     }
-    if (!out.measurement->pack(out.jacobian_white, out.residual_white, out.variances_white)) {
+    if (!native_rows && !out.measurement->pack(out.jacobian_white, out.residual_white, out.variances_white)) {
       out.measurement.reset();
       ++counts_.invalid;
       out.outcome = WheelOutcome::kInvalid;
       out.reason = "invalid_active_covariance";
       return out;
     }
-    const auto nis = out.measurement->nis(prior);
-    if (nis) {
-      out.nis = *nis;
+    if (!native_rows) {
+      const auto nis = out.measurement->nis(prior);
+      if (nis)
+        out.nis = *nis;
     }
-    out.nis_dof = static_cast<int>(out.residual_white.size());
-    ++counts_.updates;
+    out.nis_dof = out.measurement->noise.lateral ? 3 : 2;
+    if (!native_rows)
+      ++counts_.updates;
     out.outcome = WheelOutcome::kUpdate;
     out.reason = "valid";
     return out;
   }
 
   const WheelScanCounts & counts() const { return counts_; }
+  void finishNativeStep(WheelStep & step, bool accepted)
+  {
+    if (accepted) {
+      ++counts_.updates;
+    } else {
+      ++counts_.invalid;
+      step.measurement.reset();
+      step.outcome = WheelOutcome::kInvalid;
+      step.reason = "invalid_innovation";
+    }
+  }
   std::size_t imuHistorySize() const { return imu_forward_.size(); }
 
 private:
@@ -312,7 +369,12 @@ private:
   double var_vx_ = 0.0;
   double var_lat_ = 0.0;
   // The scan thread's own.
-  std::deque<std::pair<double, double>> imu_forward_;  ///< (t [s], a_x [m/s^2]) within the slip window
+  struct AccelSample
+  {
+    std::int64_t stamp_ns;
+    double forward, sigma;
+  };
+  std::deque<AccelSample> imu_forward_;
   WheelScanCounts counts_;
 };
 

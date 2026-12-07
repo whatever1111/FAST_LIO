@@ -621,6 +621,7 @@ struct ImuReading
     double y = 0.0;
     double z = 0.0;
   } angular_velocity;
+  std::array<double, 9> angular_velocity_covariance{};
 };
 }  // namespace
 
@@ -698,6 +699,74 @@ TEST(WheelNoise, GyroCovarianceUsesParameterAndNotBiasP)
   ASSERT_TRUE(moved);
   const Eigen::Matrix3d A = R.transpose() * fast_lio::wheel_detail::skew(params.lever_arm);
   EXPECT_LT((moved->noise.gyro - 1e-4 * A * A.transpose()).norm(), 1e-12);
+}
+
+TEST(WheelNoise, RawSensorApertureAndDeclaredCorrelatedAxesSurviveTransportDrops)
+{
+  std::array<ImuReading, 2> samples;
+  samples[1].header.stamp.nanosec = 50000000;
+  const std::vector<const ImuReading *> view{&samples[0], &samples[1]};
+  const Eigen::Vector3d psd(0.2, 0.3, 0.4);
+  const Eigen::Vector3d fallback = fast_lio::nominalImuSampleVariance(psd);
+  EXPECT_TRUE(fallback.isApprox(200 * psd));
+  EXPECT_TRUE(fast_lio::nominalImuSampleVariance(psd, 2.0).isApprox(800 * psd));
+  samples[0].angular_velocity_covariance[0] = -1;
+  samples[1].angular_velocity_covariance = {2, 1, 0, 1, 3, 0, 0, 0, 4};
+  Eigen::Matrix3d stated;
+  stated << 2, 1, 0, 1, 3, 0, 0, 0, 4;
+  // Extrapolation half a sample beyond the end uses weights -1/2 and 3/2.
+  const auto end = fast_lio::angularEndpointFromImu(view, 0.075, fallback);
+  ASSERT_EQ(end.status, WheelAngularStatus::kValid);
+  const Eigen::Matrix3d expected = 0.25 * Eigen::Matrix3d(fallback.asDiagonal()) + 2.25 * stated;
+  EXPECT_TRUE(end.covariance.isApprox(expected, 1e-14));
+}
+
+TEST(WheelNoise, ImplicitSlipSeparatesTheSignedNineStructureColumnsAndWhiteSources)
+{
+  const ModelState st;
+  WheelModelParams params;
+  params.variances_from_topic = false;
+  params.sigma_lever = 0.04;
+  params.sigma_mount = 0.02;
+  params.edge_sigma = 0.05;
+  params.sigma_vx_floor = 0.08;
+  params.sigma_vy = 0.09;
+  params.sigma_vz = 0.1;
+  params.lever_arm << 0.2, 0, 0.1;
+  params.slip_k = 0.4;
+  params.forward_imu = st.R_robot_to_imu.col(0);
+  const double phi = -0.625, d = 1 + params.slip_k * phi;  // d=0.75 on the downhill fixture
+  const auto fit = singleFit(1.2, 0.02, 0.03);
+  const auto end = endpointAt(st.omega_raw, Eigen::Vector3d::Constant(0.04));
+  const auto measured =
+    wheelMeasurement(fit, phi, st.R_world_imu, st.velocity_world, st.gyro_bias, end, st.R_robot_to_imu, params);
+  ASSERT_TRUE(measured);
+  const auto rows = fast_lio::wheelSplitRows(*measured, fit, params, phi, 0.3);
+  ASSERT_EQ(rows.rows, 3);
+  Eigen::Matrix<double, 3, 9> expected;
+  const auto scale = Eigen::Vector3d(d, 1, 1).asDiagonal().toDenseMatrix();
+  const Eigen::Vector3d rate = st.omega_raw - st.gyro_bias, forward = st.R_robot_to_imu.col(0) * measured->h.x();
+  for (int j = 0; j < 3; ++j) {
+    expected.col(j) =
+      scale * st.R_robot_to_imu.transpose() * (params.sigma_lever * rate.cross(Eigen::Vector3d::Unit(j)));
+    expected.col(j + 3) =
+      scale * st.R_robot_to_imu.transpose() * (-params.sigma_mount * forward.cross(Eigen::Vector3d::Unit(j)));
+  }
+  expected.rightCols<3>() = Eigen::Vector3d(d * std::sqrt(0.08 * 0.08 - 0.05 * 0.05),
+                                            std::sqrt(0.09 * 0.09 - 0.05 * 0.05),
+                                            std::sqrt(0.1 * 0.1 - 0.05 * 0.05))
+                              .asDiagonal();
+  EXPECT_TRUE(rows.persistent.isApprox(expected, 1e-12));
+  EXPECT_NEAR(rows.residual.x(), fit.v - d * measured->h.x(), 1e-14);
+  auto expected_h = (scale * measured->H).eval();
+  expected_h.block<1, 3>(0, 18) -=
+    params.slip_k * measured->h.x() / fast_lio::kSlipGravity * params.forward_imu.transpose();
+  EXPECT_TRUE(rows.h.isApprox(expected_h));
+  EXPECT_GE(rows.own(0, 0), d * d * params.edge_sigma * params.edge_sigma - 1e-14);
+  Eigen::Matrix3d imu = scale * measured->noise.gyro * scale;
+  imu(0, 0) += 0.3 * params.slip_k * params.slip_k *
+               (std::pow(measured->h.x(), 2) + measured->noise.gyro(0, 0) + measured->structure.row(0).squaredNorm());
+  EXPECT_TRUE(rows.shared.isApprox(imu));
 }
 
 TEST(WheelNoise, DenseCovarianceWhiteningIsEquivalent)
@@ -1353,6 +1422,41 @@ TEST(WheelSpeedInput, ParameterSigmasAndOneGyroSamplesVarianceMakeTheNoise)
     EXPECT_LT((noise.gyro - gyro).norm(), 1e-14 * gyro.norm()) << variances_from_topic;
     EXPECT_LT((noise.R - R).norm(), 1e-14 * R.norm()) << variances_from_topic;
   }
+}
+
+TEST(WheelSpeedInput, EdgeWheelEdgeUseDisjointRawAccelerometerSamples)
+{
+  WheelSpeedInput input;
+  input.configure(false, 0.1, 0.05);
+  addTwistAt(input, kEpochNs + 100000000, 1.0);
+  const auto edge_end = kEpochNs + 50000000;
+  input.recordImuNs(edge_end, fast_lio::kSlipGravity);
+  std::optional<std::int64_t> edge_mark;
+  ASSERT_TRUE(input.slipFractionAt(seconds(edge_end), 1.0, 0.0, {}, &edge_mark));
+  ASSERT_EQ(edge_mark, edge_end);
+  // One nanosecond apart at a real epoch: their double-precision seconds can be identical.
+  input.recordImuNs(edge_end + 1, 2.0 * fast_lio::kSlipGravity);
+  WheelModelParams params;
+  params.slip_k = 0.1;
+  const ModelState s;
+  const auto wheel = input.step(input.read(kScanBegin, kScanEnd),
+                                kScanEnd,
+                                endpointAt(s.omega_raw),
+                                s.R_world_imu,
+                                s.velocity_world,
+                                s.gyro_bias,
+                                s.R_robot_to_imu,
+                                params,
+                                Eigen::Matrix<double, 23, 23>::Identity(),
+                                edge_mark,
+                                true);
+  ASSERT_TRUE(wheel.measurement) << wheel.reason;
+  ASSERT_EQ(wheel.phi, 2.0);
+  ASSERT_EQ(wheel.last_slip_ns, edge_end + 1);
+  input.recordImuNs(edge_end + 2, 3.0 * fast_lio::kSlipGravity);
+  const auto next = input.slipFractionAt(kScanEnd, 1.0, 0.0, wheel.last_slip_ns, &edge_mark);
+  ASSERT_EQ(next, 3.0);
+  ASSERT_EQ(edge_mark, edge_end + 2);
 }
 
 TEST(WheelSpeedInput, AScanWithoutAPairedSampleInItsSpanMakesNoUpdate)

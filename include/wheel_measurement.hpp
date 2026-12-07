@@ -99,6 +99,42 @@ struct WheelAngularSample
   std::int64_t stamp_ns = 0;                      ///< the header stamp t was read from
 };
 
+// The white PSD is in physical units per Hz. The acquisition aperture is
+// fixed even if the transport drops messages. raw_per_si converts the result
+// to the units of the original message before any axis projection.
+inline Eigen::Vector3d nominalImuSampleVariance(const Eigen::Vector3d & psd, double raw_per_si = 1.0)
+{
+  constexpr double nominal_period = 0.005;
+  return (raw_per_si * raw_per_si / nominal_period) * psd;
+}
+
+template<class Array>
+Eigen::Matrix3d imuSampleCovariance(const Array & entries,
+                                    Eigen::Matrix3d fallback,
+                                    const Eigen::Vector3d & measured_init_var = Eigen::Vector3d::Zero())
+{
+  fallback.diagonal() = fallback.diagonal().cwiseMax(measured_init_var);
+  // ROS uses a negative first entry or a zero matrix for an unknown covariance.
+  const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> c(entries.data());
+  if (c(0, 0) < 0 || !c.allFinite() || c.isZero(0.0) || !c.isApprox(c.transpose()))
+    return fallback;
+  const Eigen::Matrix3d symmetric = 0.5 * (c + c.transpose());
+  const Eigen::LDLT<Eigen::Matrix3d> ldlt(symmetric);
+  return ldlt.info() == Eigen::Success && ldlt.isPositive() ? symmetric : fallback;
+}
+
+template<class Imu>
+auto angularSampleCovariance(const Imu & imu, const Eigen::Matrix3d & fallback, int)
+  -> decltype((void)imu.angular_velocity_covariance, Eigen::Matrix3d())
+{
+  return imuSampleCovariance(imu.angular_velocity_covariance, fallback);
+}
+template<class Imu>
+Eigen::Matrix3d angularSampleCovariance(const Imu &, const Eigen::Matrix3d & fallback, long)
+{
+  return fallback;
+}
+
 struct WheelAngularEndpoint
 {
   WheelAngularStatus status = WheelAngularStatus::kNoImu;
@@ -114,8 +150,8 @@ struct WheelAngularEndpoint
 /// Endpoint of a locally affine raw rate, using only this scan's samples. gyro_variance is one raw sample's
 /// variance in (rad/s)^2 (ImuProcess::gyroSampleVariance), shared by the independent samples. Equal timestamps use
 /// the last raw sample.
-inline WheelAngularEndpoint
-angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, const Eigen::Vector3d & gyro_variance)
+template<class Samples>
+WheelAngularEndpoint angularRateAtEndOf(const Samples & samples, double t_end, const Eigen::Vector3d & gyro_variance)
 {
   WheelAngularEndpoint out;
   if (samples.empty()) {
@@ -189,6 +225,12 @@ angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, 
   return out;
 }
 
+inline WheelAngularEndpoint
+angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, const Eigen::Vector3d & gyro_variance)
+{
+  return angularRateAtEndOf(samples, t_end, gyro_variance);
+}
+
 /// Pure structural conversion of the current MeasureGroup's IMU messages, without a ROS dependency.
 /// The node and its timestamped-input contract test use this same conversion. With after_stamp_ns, an endpoint
 /// that would read a sample stamped at or before it is unavailable: a sample another measurement already used.
@@ -198,16 +240,34 @@ WheelAngularEndpoint angularEndpointFromImu(const ImuSamples & imu_samples,
                                             const Eigen::Vector3d & gyro_variance,
                                             std::optional<std::int64_t> after_stamp_ns = std::nullopt)
 {
-  std::vector<WheelAngularSample> samples;
-  samples.reserve(imu_samples.size());
-  for (const auto & imu : imu_samples) {
-    const auto & stamp = imu->header.stamp;
-    const auto & rate = imu->angular_velocity;
-    const std::int64_t stamp_ns = static_cast<std::int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
-    const double t = static_cast<double>(stamp_ns) / 1e9;  // rclcpp::Time::seconds()
-    samples.push_back({t, Eigen::Vector3d(rate.x, rate.y, rate.z), stamp_ns});
+  struct View
+  {
+    const ImuSamples & input;
+    bool empty() const { return input.empty(); }
+    std::size_t size() const { return input.size(); }
+    WheelAngularSample operator[](std::size_t i) const
+    {
+      const auto & imu = input[i];
+      const auto & stamp = imu->header.stamp;
+      const auto & rate = imu->angular_velocity;
+      const std::int64_t ns = static_cast<std::int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
+      return {static_cast<double>(ns) / 1e9, Eigen::Vector3d(rate.x, rate.y, rate.z), ns};
+    }
+  } samples{imu_samples};
+  WheelAngularEndpoint out = angularRateAtEndOf(samples, t_end, gyro_variance);
+  if (out.status == WheelAngularStatus::kValid) {
+    Eigen::Matrix3d first, last;
+    const Eigen::Matrix3d fallback = gyro_variance.asDiagonal();
+    first = last = fallback;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+      const auto ns = samples[i].stamp_ns;
+      if (ns == out.first_stamp_ns)
+        first = angularSampleCovariance(*imu_samples[i], fallback, 0);
+      if (ns == out.last_stamp_ns)
+        last = angularSampleCovariance(*imu_samples[i], fallback, 0);
+    }
+    out.covariance = out.weights(0) * out.weights(0) * first + out.weights(1) * out.weights(1) * last;
   }
-  WheelAngularEndpoint out = angularRateAtEnd(samples, t_end, gyro_variance);
   if (out.status == WheelAngularStatus::kValid && after_stamp_ns && !(out.first_stamp_ns > *after_stamp_ns)) {
     out.status = WheelAngularStatus::kEndpointUnavailable;
   }
@@ -575,6 +635,11 @@ struct WheelModelParams
   double sigma_vx_floor = 0.075;  ///< m/s, per-frame sigma of the 5 s averaging horizon
   double sigma_vz = 0.10;         ///< m/s, vertical non-holonomic pseudo-measurement
   double sigma_lever = 0.0;       ///< m, geometric uncertainty of the lever arm
+  double sigma_mount = 0.0;       ///< rad, per-axis uncertainty of robot_to_imu
+  Eigen::Vector3d forward_imu = Eigen::Vector3d::UnitX();  // forward axis for the slip bias Jacobian
+  double forward_bias_psd = 0.0;                           // (m/s^2)^2/s
+  double edge_sigma = 0.0;                                 ///< m/s, independent part of the leg velocity
+  double sigma_vy = 0.0;
   /// true when sample_max_vx and endpoint_bound_vx carry raw bridge speed variances (scaled by forward_gain^2);
   /// false when parameter sigmas were attached directly in output units without a variance topic.
   bool variances_from_topic = true;
@@ -594,6 +659,7 @@ struct WheelNoise
   double fit_vx = 0.0;                             ///< (m/s)^2, Rfit_x before the lever and gyro terms
   double fit_vy = 0.0;                             ///< (m/s)^2, Rfit_y when observed
   double fit_vz = 0.0;                             ///< (m/s)^2, Rfit_z before the lever and gyro terms
+  double lever_variance = 0.0;
   Eigen::Matrix3d gyro = Eigen::Matrix3d::Zero();  ///< A_r C_omega A_r^T, (m/s)^2
   Eigen::Matrix3d R = Eigen::Matrix3d::Zero();     ///< native covariance in the robot frame, (m/s)^2
 };
@@ -611,6 +677,7 @@ inline WheelNoise composeR(const WheelFit & fit,
   const double scaled_sample_max_vx = gain_sq * fit.sample_max_vx;
   const double scaled_excess_vx = gain_sq * std::max(fit.endpoint_bound_vx - fit.sample_max_vx, 0.0);
   WheelNoise noise;
+  noise.lever_variance = lever * lever;
   noise.fit_vx = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor) + scaled_excess_vx;
   noise.fit_vy = fit.endpoint_bound_lat;
   noise.fit_vz = params.sigma_vz * params.sigma_vz;
@@ -625,6 +692,9 @@ inline WheelNoise composeR(const WheelFit & fit,
 /// z, h(x), H and R of one wheel update, in the robot frame, rows (vx, vy, vz).
 struct WheelMeasurement
 {
+  // Robot-frame response to the very same unit (dr,dtheta,xi) used by a
+  // SpecificForceEdge. Positive columns add to the measured IMU velocity.
+  Eigen::Matrix<double, 3, 9> structure = Eigen::Matrix<double, 3, 9>::Zero();
   Eigen::Vector3d z = Eigen::Vector3d::Zero();  ///< (corrected forward speed, 0, 0)
   Eigen::Vector3d h = Eigen::Vector3d::Zero();  ///< predicted velocity of the legs' reference point
   Eigen::Matrix<double, 3, kWheelStateDim> H = Eigen::Matrix<double, 3, kWheelStateDim>::Zero();
@@ -690,6 +760,60 @@ struct WheelMeasurement
   }
 };
 
+struct WheelSplitRows
+{
+  int rows = 0;
+  Eigen::Matrix<double, 3, kWheelStateDim> h = Eigen::Matrix<double, 3, kWheelStateDim>::Zero();
+  Eigen::Vector3d residual = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d own = Eigen::Matrix3d::Zero(), shared = Eigen::Matrix3d::Zero();
+  Eigen::Matrix<double, 3, 9> persistent = Eigen::Matrix<double, 3, 9>::Zero();
+};
+
+// The forward equation in raw speed units: z_raw - d h_x, d = 1+k phi.
+// At a fixed linearization point its slip derivative is k h_x. This tangent
+// model uses the finite positive nominal d accepted by wheelMeasurement().
+// Conditional on that linearization, the raw slip regressor is affine; gyro
+// and accelerometer white noise are independent physical inputs. Select the
+// actually observed axes on both covariance factors.
+inline WheelSplitRows wheelSplitRows(
+  const WheelMeasurement & m, const WheelFit & fit, const WheelModelParams & params, double phi, double phi_variance)
+{
+  WheelSplitRows out;
+  const double d = 1.0 + params.slip_k * phi;
+  const Eigen::Vector3d scale(d, 1.0, 1.0);
+  const double fit_scale = params.variances_from_topic ? params.speed_scale : d;
+  const double raw_var =
+    std::max(fit_scale * fit_scale * fit.sample_max_vx, d * d * params.sigma_vx_floor * params.sigma_vx_floor) +
+    fit_scale * fit_scale * std::max(0.0, fit.endpoint_bound_vx - fit.sample_max_vx);
+  const Eigen::Vector3d bias_variance = m.structure.rightCols<3>().rowwise().squaredNorm();
+  const Eigen::Vector3d fit_variance(raw_var, m.noise.fit_vy, m.noise.fit_vz);
+  Eigen::Matrix3d own =
+    (fit_variance - scale.cwiseProduct(scale).cwiseProduct(bias_variance)).cwiseMax(0.0).asDiagonal();
+  if (!params.variances_from_topic) {
+    const double independent_sigma = std::min(params.sigma_vx_floor, params.edge_sigma);
+    own(0, 0) = std::max(own(0, 0), d * d * independent_sigma * independent_sigma);
+  }
+  Eigen::Matrix3d shared = scale.asDiagonal() * m.noise.gyro * scale.asDiagonal();
+  const double variance_d = params.slip_k * params.slip_k * phi_variance;
+  shared(0, 0) += variance_d * (m.h.x() * m.h.x() + m.noise.gyro(0, 0) + m.structure.row(0).squaredNorm());
+  const Eigen::Vector3d raw(fit.v * params.speed_scale, 0, 0);
+  out.rows = m.noise.lateral ? 3 : 2;
+  for (int i = 0; i < out.rows; ++i) {
+    const int axis = i == 1 && !m.noise.lateral ? 2 : i;
+    out.h.row(i) = scale(axis) * m.H.row(axis);
+    if (axis == 0)
+      out.h.template block<1, 3>(i, 18) -= params.slip_k * m.h.x() / kSlipGravity * params.forward_imu.transpose();
+    out.persistent.row(i) = scale(axis) * m.structure.row(axis);
+    out.residual(i) = raw(axis) - scale(axis) * m.h(axis);
+    for (int j = 0; j < out.rows; ++j) {
+      const int col = j == 1 && !m.noise.lateral ? 2 : j;
+      out.own(i, j) = own(axis, col);
+      out.shared(i, j) = shared(axis, col);
+    }
+  }
+  return out;
+}
+
 namespace wheel_detail
 {
 inline Eigen::Matrix3d skew(const Eigen::Vector3d & v)
@@ -733,6 +857,16 @@ inline std::optional<WheelMeasurement> wheelMeasurement(const WheelFit & fit,
   m.H.block<3, 3>(0, kWheelVelIndex) = R_wheel_imu * R_world_imu.transpose();
   m.H.block<3, 3>(0, kWheelGyroBiasIndex) = -R_wheel_imu * wheel_detail::skew(params.lever_arm);
   m.noise = composeR(fit, omega.norm(), params, *forward_gain);
+  m.structure.leftCols<3>() = params.sigma_lever * R_wheel_imu * wheel_detail::skew(omega);
+  m.structure.middleCols<3>(3) =
+    -params.sigma_mount * R_wheel_imu * wheel_detail::skew(R_robot_to_imu.col(0) * m.h.x());
+  const double edge2 = params.edge_sigma * params.edge_sigma;
+  const auto common = [edge2](double sigma) {
+    return std::sqrt(std::max(0.0, sigma * sigma - edge2));
+  };
+  m.structure(0, 6) = params.variances_from_topic ? 0.0 : params.speed_scale * common(params.sigma_vx_floor);
+  m.structure(1, 7) = params.variances_from_topic && fit.lateral_observed ? 0.0 : common(params.sigma_vy);
+  m.structure(2, 8) = common(params.sigma_vz);
   const Eigen::Matrix3d A = R_wheel_imu * wheel_detail::skew(params.lever_arm);
   m.noise.gyro = A * endpoint.covariance * A.transpose();
   m.noise.R += m.noise.gyro;

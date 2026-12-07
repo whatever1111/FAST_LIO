@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <limits>
 #include <optional>
@@ -954,6 +955,43 @@ fast_lio::ImuContinuousPsd windowPsd()
   return psd;
 }
 
+// The samples the k-th filter step reads at the period h: stamps k and k + 1 periods, each reading's covariance the
+// density over the period (fast_lio::nominalReadingCovariance()).
+fast_lio::ImuSamplePair densePair(std::int64_t k, const fast_lio::ImuContinuousPsd & psd, double h = kDt)
+{
+  const std::int64_t period_ns = std::llround(h * 1e9);
+  fast_lio::ImuSamplePair pair;
+  pair.head.stamp_ns = k * period_ns;
+  pair.tail.stamp_ns = (k + 1) * period_ns;
+  pair.head.gyro_cov = pair.tail.gyro_cov = fast_lio::nominalReadingCovariance(psd.gyr, h);
+  pair.head.force_cov = pair.tail.force_cov = fast_lio::nominalReadingCovariance(psd.acc, h);
+  return pair;
+}
+
+// The next pair of one stream of dense samples, for the tests that do not number their own steps: later than every
+// pair before it, as a sensor's are.
+fast_lio::ImuSamplePair nextDensePair(const fast_lio::ImuContinuousPsd & psd)
+{
+  static std::int64_t step = 0;
+  return densePair(step++, psd);
+}
+
+// A filter step as ImuProcess takes it: the biases' walks continuous, the readings' own errors by the sampling model
+// (fast_lio::addSampledReadingNoise23()), the pair's input held over `hold` times the step.
+fast_lio::ExactImuStep23 sampledStep(const fast_lio::ImuStepInput & in,
+                                     const fast_lio::ImuContinuousPsd & psd,
+                                     const fast_lio::ImuSamplePair & pair,
+                                     double hold = 1.0)
+{
+  fast_lio::ExactImuStep23 step;
+  fast_lio::fillExactImuTransition23(in, step.phi);
+  const fast_lio::ImuContinuousPsd walks{kZero, kZero, psd.b_gyr, psd.b_acc};
+  fast_lio::fillExactImuNoise23(in, walks, step.qd);
+  fast_lio::addSampledReadingNoise23(
+    step.phi, pair.head.gyro_cov + pair.tail.gyro_cov, pair.head.force_cov + pair.tail.force_cov, hold, step.qd);
+  return step;
+}
+
 // A level body at rest over `scans` scans of `steps` filter steps each, the filter's covariance and the window
 // stepped together as ImuProcess steps them.
 struct RestingWindow
@@ -974,8 +1012,9 @@ RestingWindow restingWindow(const StateCov & prior, const SpecificForceEdge & st
   for (int scan = 0; scan < scans; ++scan) {
     out.window.openScan();
     for (int k = 0; k < steps; ++k) {
-      const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
-      out.window.accumulateSubstep(in, kZero, kLevelForce, psd, step.phi, step.qd);
+      const fast_lio::ImuSamplePair pair = densePair(scan * steps + k, psd);
+      const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+      out.window.accumulateSubstep(in, pair, kZero, kLevelForce, psd, step.phi, step.qd);
       out.covariance = (step.phi * out.covariance * step.phi.transpose() + step.qd).eval();
     }
     out.window.noteScan(true);
@@ -1000,10 +1039,12 @@ void levelScanWithNoise(ImuSpecificForceWindow & window, bool body_static, int s
   in.h = kDt;
   in.specific_force = kLevelForce;
   in.gravity_tangent = gravityTangent();
-  const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
   window.openScan();
-  for (int k = 0; k < steps; ++k)
-    window.accumulateSubstep(in, kZero, kLevelForce, psd, step.phi, step.qd);
+  for (int k = 0; k < steps; ++k) {
+    const fast_lio::ImuSamplePair pair = nextDensePair(psd);
+    const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+    window.accumulateSubstep(in, pair, kZero, kLevelForce, psd, step.phi, step.qd);
+  }
   window.noteScan(body_static);
 }
 
@@ -1077,8 +1118,9 @@ WalkingWindow walkingWindow(const WindowWalk & w, const StateCov & prior)
   for (int k = 0; k < kWindowSteps; ++k) {
     in.rotation = w.start_attitude * Eigen::AngleAxisd(turn_rate * k * kDt, axis).toRotationMatrix();
     in.specific_force = w.forces[static_cast<std::size_t>(k)];
-    const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
-    out.window.accumulateSubstep(in, w.rate, in.specific_force, psd, step.phi, step.qd);
+    const fast_lio::ImuSamplePair pair = densePair(k, psd);
+    const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+    out.window.accumulateSubstep(in, pair, w.rate, in.specific_force, psd, step.phi, step.qd);
     out.covariance = (step.phi * out.covariance * step.phi.transpose() + step.qd).eval();
   }
   out.window.noteScan(false);
@@ -1295,15 +1337,18 @@ TEST(ImuSpecificForceWindow, AWalkingWindowConsidersTheBiasAndTheGravity)
 
 // At rest the window's direction errs, per axis across the vertical, by
 //
-//   noise_static^2 + 2 sigma_v^2 / (g T)^2   +   q_g T / 3 + q_bg T^3 / 20 + q_a / (g^2 T) + q_ba T / (3 g^2)
+//   noise_static^2 + 2 sigma_v^2 / (g T)^2   +   W_g + q_bg T^3 / 20 + q_a (T - h / 2) / (g T)^2 + q_ba T / (3 g^2)
 //
-// with T its span and g the net force. The first two are the edges' own (the static floor, the edges' velocities over
-// the span). The rest is the IMU's noise, which the filter's prediction took too: the gyro's noise and, against the
-// bias at the window's end, its bias's walk before it, both through the turn of the end frame against the window's
-// mean frame; the accelerometer's noise and its bias's walk through the mean force. The window itself turns by
-// q_g T + q_bg T^3 / 3, and the mean of the gyro measures the bias at its end to q_g / T + q_bg T / 3. From no prior
-// at all, the filter's covariance is the IMU noise since the window started, all of it the window's part G. At rest a
-// step's noise is a polynomial the quadrature integrates exactly.
+// with T = N h its span of N steps over N + 1 samples, g the net force. The first two are the edges' own (the static
+// floor, the edges' velocities over the span). The rest is the IMU's noise, which the filter's prediction took too.
+// Each sample's own error has the variance q / h and enters by the weight the trapezoid gives it, half at the two ends
+// and one in between: the window turns by h^2 (q_g / h) (N - 1/2) = q_g (T - h / 2), plus its gyro bias's walk against
+// the bias at its end, q_bg T^3 / 3; the mean of the gyro measures that bias to q_g (T - h / 2) / T^2 + q_bg T / 3,
+// and the mean force errs by q_a (T - h / 2) / T^2, plus its bias's walk. The direction sees the turn of the end frame
+// against the window's mean frame, in which sample m weighs w_0 = h / (4 N), w_m = h m / N, w_N = h (N - 1/2) / (2 N):
+// W_g = (q_g / h) sum_m w_m^2 = q_g h (1/16 + (N - 1) N (2 N - 1) / 6 + (N - 1/2)^2 / 4) / N^2, 0.33208 q_g over a
+// second at 200 Hz where a white density would give q_g T / 3; and the gyro bias's walk, q_bg T^3 / 20. From no prior
+// at all, the filter's covariance is the IMU noise since the window started, all of it the window's part G.
 TEST(ImuSpecificForceWindow, AtRestTheWindowErrsByTheImuNoiseOverItsSpan)
 {
   constexpr double kEdgeSigma = 0.002;
@@ -1320,15 +1365,22 @@ TEST(ImuSpecificForceWindow, AtRestTheWindowErrsByTheImuNoiseOverItsSpan)
   const double q_g = psd.gyr.x();
   const double q_bg = psd.b_gyr.x();
   const double q_ba = psd.b_acc.x();
+  const double h = kDt;
+  const double n = std::round(t / h);
+  ASSERT_EQ(n, 200.0);
   const double own = params.noise_static * params.noise_static + 2.0 * kEdgeSigma * kEdgeSigma / (g_sq * t * t);
-  const double shared = q_g * t / 3.0 + q_bg * t * t * t / 20.0 + psd.acc.x() / (g_sq * t) + q_ba * t / (3.0 * g_sq);
+  const double mean_frame =
+    q_g * h * (1.0 / 16.0 + (n - 1.0) * n * (2.0 * n - 1.0) / 6.0 + (n - 0.5) * (n - 0.5) / 4.0) / (n * n);
+  EXPECT_NEAR(mean_frame / q_g, 0.33208127, 1e-8);
+  const double shared =
+    mean_frame + q_bg * t * t * t / 20.0 + psd.acc.x() * (t - 0.5 * h) / (g_sq * t * t) + q_ba * t / (3.0 * g_sq);
   EXPECT_LT((closure.own_noise - own * Eigen::Matrix2d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * own);
   EXPECT_LT((closure.shared_noise - shared * Eigen::Matrix2d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * shared);
   EXPECT_NEAR(closure.variance, own + shared, 1e-12 * (own + shared));
 
-  const Eigen::Matrix3d turn = (q_g * t + q_bg * t * t * t / 3.0) * Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d turn = (q_g * (t - 0.5 * h) + q_bg * t * t * t / 3.0) * Eigen::Matrix3d::Identity();
   EXPECT_LT((rest.window.errorCovariance().topLeftCorner<3, 3>() - turn).cwiseAbs().maxCoeff(), 1e-12 * turn(0, 0));
-  const double rate = q_g / t + q_bg * t / 3.0;
+  const double rate = q_g * (t - 0.5 * h) / (t * t) + q_bg * t / 3.0;
   EXPECT_LT((closure.rate_noise - rate * Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * rate);
   const double scale = rest.covariance.cwiseAbs().maxCoeff();
   EXPECT_LT((rest.window.dependentCovariance() - rest.covariance).cwiseAbs().maxCoeff(), 1e-12 * scale);
@@ -1987,4 +2039,230 @@ TEST(ImuSpecificForceWindow, AGravityAndAZeroRateUpdateOfOneWindowClaimNoLessTha
   const Eigen::GeneralizedSelfAdjointEigenSolver<StateCov> past(
     inflated.truth, inflated.claimed, Eigen::EigenvaluesOnly | Eigen::Ax_lBx);
   EXPECT_GT(past.eigenvalues().maxCoeff(), 1.05);
+}
+
+// Samples 50 ms apart whose readings have the variance of the nominal 5 ms period (q / h0): the window errs by its
+// samples, h^2 (q / h0) (N - 1/2) over N steps of h, 9.75 q over one second where a density would say q. A pair a
+// scan's end splits into two steps is the same pair, read once: the window over the forty half steps is the window over
+// the twenty.
+TEST(ImuSpecificForceWindow, AtTwentyHertzTheWindowErrsByItsSamplesWhereverAScanSplitsThem)
+{
+  constexpr double kSparse = 0.05;
+  constexpr int kPairs = 20;
+  const fast_lio::ImuContinuousPsd psd = windowPsd();
+  const auto rest = [&psd](int parts) {
+    ImuSpecificForceWindow window;
+    window.restart(fast_lio::restingEdge());
+    fast_lio::ImuStepInput in;
+    in.h = kSparse / parts;
+    in.specific_force = kLevelForce;
+    in.gravity_tangent = gravityTangent();
+    for (int k = 0; k < kPairs; ++k) {
+      fast_lio::ImuSamplePair pair;
+      pair.head.stamp_ns = k * 50000000LL;
+      pair.tail.stamp_ns = (k + 1) * 50000000LL;
+      pair.head.gyro_cov = pair.tail.gyro_cov = fast_lio::nominalReadingCovariance(psd.gyr, kDt);
+      pair.head.force_cov = pair.tail.force_cov = fast_lio::nominalReadingCovariance(psd.acc, kDt);
+      for (int part = 0; part < parts; ++part) {
+        window.openScan();
+        const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair, parts);
+        window.accumulateSubstep(in, pair, kZero, kLevelForce, psd, step.phi, step.qd);
+        window.noteScan(true);
+      }
+    }
+    return window;
+  };
+  const ImuSpecificForceWindow whole = rest(1);
+  const ImuSpecificForceWindow split = rest(2);
+  const double t = whole.duration();
+  ASSERT_NEAR(t, 1.0, 1e-12);
+  ASSERT_NEAR(split.duration(), t, 1e-12);
+  const double q_g = psd.gyr.x();
+  const double q_bg = psd.b_gyr.x();
+  const double samples = kSparse * kSparse * (q_g / kDt) * (kPairs - 0.5);
+  EXPECT_NEAR(samples / q_g, 9.75, 1e-12);
+  const Eigen::Matrix3d turn = (samples + q_bg * t * t * t / 3.0) * Eigen::Matrix3d::Identity();
+  EXPECT_LT((whole.errorCovariance().topLeftCorner<3, 3>() - turn).cwiseAbs().maxCoeff(), 1e-12 * turn(0, 0));
+  const double scale = whole.errorCovariance().cwiseAbs().maxCoeff();
+  EXPECT_LT((split.errorCovariance() - whole.errorCovariance()).cwiseAbs().maxCoeff(), 1e-12 * scale);
+
+  const SpecificForceWindowParams params;
+  const SpecificForceClosure once = whole.evaluateClosure(fast_lio::restingEdge(), params);
+  const SpecificForceClosure twice = split.evaluateClosure(fast_lio::restingEdge(), params);
+  ASSERT_TRUE(once.valid);
+  ASSERT_TRUE(twice.valid);
+  const double rate = samples / (t * t) + q_bg * t / 3.0;
+  EXPECT_LT((once.rate_noise - rate * Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * rate);
+  EXPECT_LT((twice.rate_noise - once.rate_noise).cwiseAbs().maxCoeff(), 1e-12 * rate);
+  const double shared = once.shared_noise.cwiseAbs().maxCoeff();
+  EXPECT_LT((twice.shared_noise - once.shared_noise).cwiseAbs().maxCoeff(), 1e-12 * shared);
+}
+
+// Two windows at rest in a row read no sample twice: the first measures and ends at its last sample (the watermark),
+// the next starts at the closing edge and skips the step that reads that sample again, so it is the window of the
+// samples after it alone, q_g (T - h / 2) over its own span T of 199 steps.
+TEST(ImuSpecificForceWindow, TwoWindowsAtRestInARowReadNoSampleTwice)
+{
+  const fast_lio::ImuContinuousPsd psd = windowPsd();
+  const std::int64_t period_ns = std::llround(kDt * 1e9);
+  fast_lio::ImuStepInput in;
+  in.h = kDt;
+  in.specific_force = kLevelForce;
+  in.gravity_tangent = gravityTangent();
+  ImuSpecificForceWindow window;
+  window.restart(fast_lio::restingEdge());
+  const SpecificForceWindowParams params;
+  std::vector<int> closed_after;
+  for (int scan = 0; scan < 20; ++scan) {
+    window.openScan();
+    for (int k = 0; k < 20; ++k) {
+      const fast_lio::ImuSamplePair pair = densePair(scan * 20 + k, psd);
+      const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+      window.accumulateSubstep(in, pair, kZero, kLevelForce, psd, step.phi, step.qd);
+    }
+    window.noteScan(true);
+    const std::optional<SpecificForceClosure> closed = window.closeIfComplete(1.0, fast_lio::restingEdge(), params);
+    if (!closed)
+      continue;
+    closed_after.push_back(scan);
+    EXPECT_NEAR(closed->duration, 1.0, 1e-12);
+    window.finishClosure();
+  }
+  ASSERT_EQ(closed_after, std::vector<int>{9});
+  EXPECT_EQ(window.sampleWatermark(), 200 * period_ns);
+  const double t = window.duration();
+  EXPECT_NEAR(t, 199 * kDt, 1e-12);
+  const Eigen::Matrix3d turn =
+    (psd.gyr.x() * (t - 0.5 * kDt) + psd.b_gyr.x() * t * t * t / 3.0) * Eigen::Matrix3d::Identity();
+  EXPECT_LT((window.errorCovariance().topLeftCorner<3, 3>() - turn).cwiseAbs().maxCoeff(), 1e-12 * turn(0, 0));
+}
+
+// A leg edge reads the gyro for its lever term, (omega - b_g) x r, with the bias the filter held when it was taken. A
+// window's start edge waits for its closure while the filter's gyro bias moves: read with the bias the closure's rows
+// are taken at, the start and the end edge of a body that does not accelerate state the same velocity, and the vertical
+// comes out exact. Left at its own bias, a change of 0.1 rad/s about x on a lever arm of (0.3238, 0, 0.2793) m moves
+// the start's velocity by 0.02793 m/s, a linear acceleration of 0.02793 m/s^2 over one second: a tilt of 2.847 mrad.
+TEST(ImuSpecificForceWindow, TheStartEdgeIsReadWithTheGyroBiasTheClosureIsTakenAt)
+{
+  const Eigen::Vector3d lever(0.3238, 0.0, 0.2793);
+  const Eigen::Vector3d bias_end(0.002, -0.001, 0.0015);
+  const Eigen::Vector3d bias_start = bias_end - Eigen::Vector3d(0.1, 0.0, 0.0);
+  const Eigen::Vector3d legs(0.8, 0.0, 0.0);  // the legs' velocity in the IMU frame, straight and steady
+  // The edge as taken with the gyro bias `bias`: the gyro reads its bias alone, the body does not turn.
+  const auto edge = [&](const Eigen::Vector3d & bias, bool kinematics) {
+    SpecificForceEdge e(legs + (bias_end - bias).cross(lever), kEdgeVariance, true);
+    e.has_leg_kinematics = kinematics;
+    e.lever_arm = lever;
+    e.gyro_bias = bias;
+    e.rate_body = bias_end - bias;
+    e.forward_vel_body = legs;
+    return e;
+  };
+  SpecificForceWindowParams params;
+  params.lin_accel_comp = true;
+  const auto tilt = [&](bool kinematics) {
+    ImuSpecificForceWindow window;
+    window.restart(edge(bias_start, kinematics));
+    window.openScan();
+    for (int k = 0; k < kWindowSteps; ++k)
+      window.accumulateSubstep(kZero, bias_end, kLevelForce, kDt);
+    window.noteScan(false);
+    const SpecificForceClosure closure = window.evaluateClosure(edge(bias_end, true), params, kZero, bias_end);
+    EXPECT_TRUE(closure.valid);
+    return angle(closure.up, Eigen::Vector3d::UnitZ());
+  };
+  EXPECT_LT(tilt(true), 1e-12);
+  EXPECT_NEAR(tilt(false), std::atan(0.1 * 0.2793 / fast_lio::G_m_s2), 1e-12);
+  EXPECT_NEAR(tilt(false), 0.002847, 1e-6);
+}
+
+// The legs' errors that stay over a window, the lever arm's, the mounting rotation's and a bias of their velocity
+// common to the window, are no window's own: every window and wheel update that reads the same legs reads them again.
+// The closure holds them apart, r = H e + S w + v with S = across (D^T S_start - S_end) and w at unit covariance, and
+// its own noise is the edges' independent part alone, which no sigma of the lever or the mounting moves. Folded into
+// each window's own noise, two windows of the same legs would claim what two independent measurements do: on a unit
+// prior x measured twice as x + w, w the same unit error, 1/3, where the estimate errs by 5/9. Held as the persistent
+// error it is (a considered state, the update's persistent sensitivity), the claim is 1/2, its error.
+TEST(ImuSpecificForceWindow, TheLegsPersistentErrorsAreTheClosuresStructureNotItsOwnNoise)
+{
+  const WindowWalk w = turnOnASlope();
+  const WalkingWindow walking = walkingWindow(w, correlatedCovariance(1e-6));
+  const SpecificForceClosure & closure = walking.closure;
+  ASSERT_TRUE(closure.valid);
+  const Eigen::Matrix3d now_from_start = w.end_attitude.transpose() * w.start_attitude;
+  const Eigen::Matrix<double, 2, 3> across = closure.basis.transpose() / (closure.duration * closure.net_force.norm());
+  const SpecificForceEdge start = walkingLegEdge(w.start_velocity, w.rate);
+  SpecificForceEdge end = walkingLegEdge(w.end_velocity, w.rate);
+  const Eigen::Matrix<double, 2, 9> structure = across * (now_from_start * start.structure() - end.structure());
+  ASSERT_GT(structure.cwiseAbs().maxCoeff(), 0.0);
+  EXPECT_LT((closure.persistent_structure - structure).cwiseAbs().maxCoeff(), 1e-9 * structure.cwiseAbs().maxCoeff());
+  const Eigen::Matrix2d own =
+    2.0 * kEdgeVariance * across * across.transpose() + 0.0008 * 0.0008 * Eigen::Matrix2d::Identity();
+  EXPECT_LT((closure.own_noise - own).cwiseAbs().maxCoeff(), 1e-12 * own.cwiseAbs().maxCoeff());
+
+  SpecificForceWindowParams params;
+  params.lin_accel_comp = true;
+  params.noise_static = 0.0008;
+  end.lever_sigma *= 3.0;
+  end.mount_sigma *= 3.0;
+  const SpecificForceClosure looser = walking.window.evaluateClosure(end, params);
+  ASSERT_TRUE(looser.valid);
+  EXPECT_TRUE(looser.own_noise == closure.own_noise);
+  EXPECT_GT((looser.persistent_structure - closure.persistent_structure).cwiseAbs().maxCoeff(),
+            0.1 * structure.cwiseAbs().maxCoeff());
+
+  // x measured twice as x + w: folded, each update takes w as its own unit noise.
+  const double first_gain = 1.0 / 2.0;
+  const double second_gain = (1.0 - first_gain) / ((1.0 - first_gain) + 1.0);
+  const double folded_claim = (1.0 - first_gain) * (1.0 - second_gain);
+  const double on_x = (1.0 - second_gain) * (1.0 - first_gain);
+  const double on_w = -(1.0 - second_gain) * first_gain - second_gain;
+  EXPECT_NEAR(folded_claim, 1.0 / 3.0, 1e-15);
+  EXPECT_NEAR(on_x * on_x + on_w * on_w, 5.0 / 9.0, 1e-15);
+  // Considered: after the first update the error x / 2 - w / 2 is correlated with w by -1/2; the second innovation,
+  // that error plus the same w, has the variance P + 2 C + 1 = 1/2 and no correlation with the error (P + C = 0): the
+  // second update takes nothing.
+  const double after_first = 0.5;
+  const double with_w = -0.5;
+  const double innovation = after_first + 2.0 * with_w + 1.0;
+  const double considered_gain = (after_first + with_w) / innovation;
+  EXPECT_EQ(considered_gain, 0.0);
+  EXPECT_EQ(after_first - considered_gain * innovation * considered_gain, 0.5);
+}
+
+// Ten windows in a row up a slope, each closure taken by the split update (its persistent rows as noise of its own
+// until the update carries them as a considered state, ImuProcess::dependentUpdate()) and G started again at each:
+// every update succeeds and claims no more than its prior P + G, the covariance stays one, and nothing compounds from
+// window to window: the variance of what the closure measures falls with each window.
+TEST(ImuSpecificForceWindow, TenWindowsInARowStayBounded)
+{
+  const WindowWalk w = straightUpASlope();
+  const state_ikfom at = restState(w.end_attitude, kWorldGravity, kZero);
+  StateCov P = correlatedCovariance(1e-2);
+  std::vector<double> measured;
+  for (int window = 0; window < 10; ++window) {
+    const WalkingWindow walking = walkingWindow(w, P);
+    const SpecificForceClosure & closure = walking.closure;
+    ASSERT_TRUE(closure.valid) << window;
+    const StateCov & G = walking.window.dependentCovariance();
+    const Eigen::Matrix<double, 2, kStateDim> rows = closureRows(closure, at);
+    Filter filter;
+    state_ikfom state = at;
+    filter.change_x(state);
+    StateCov prior = walking.covariance;
+    filter.change_P(prior);
+    const Eigen::Matrix2d noise = closure.own_noise + 2.0 * closure.shared_noise +
+                                  closure.persistent_structure * closure.persistent_structure.transpose();
+    Filter::LinearUpdateStep<2> step;
+    ASSERT_TRUE(filter.update_split<2>(2, rows, closureResidual(closure, at), noise, G, step)) << window;
+    P = filter.get_P();
+    const double scale = (walking.covariance + G).cwiseAbs().maxCoeff();
+    EXPECT_GE(leastEigenvalue(walking.covariance + G - P), -1e-9 * scale) << window;
+    EXPECT_GE(leastEigenvalue(P), -1e-12 * scale) << window;
+    measured.push_back((rows * P * rows.transpose()).trace());
+    if (window > 0) {
+      EXPECT_LT(measured[window], measured[window - 1]) << window;
+    }
+  }
+  EXPECT_GT(measured.back(), 0.0);
 }

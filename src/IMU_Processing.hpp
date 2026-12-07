@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 
+#include "engulf_release.hpp"
 #include "export_imu_substep.hpp"
 #include "gravity_align_kinematics.hpp"
 #include "imu_consumption_policy.hpp"
@@ -145,8 +146,11 @@ public:
   fast_lio::ImuStaticInitParams init_static_params;
   bool initializationDegraded() const { return initialization_degraded_; }
   // While initialising, cov_acc and cov_gyr are the window's sample variances; from its end on they are the
-  // continuous densities the prediction integrates (imu_exact_discretization.hpp): cov_acc_scale and cov_gyr_scale,
-  // m^2/s^3 and rad^2/s, beside the bias walks cov_bias_acc and cov_bias_gyr, m^2/s^5 and rad^2/s^3.
+  // white-noise densities cov_acc_scale and cov_gyr_scale, m^2/s^3 and rad^2/s, beside the bias walks cov_bias_acc
+  // and cov_bias_gyr, m^2/s^5 and rad^2/s^3. The prediction integrates the walks as the continuous noises they are
+  // (imu_exact_discretization.hpp); its white noise is the samples' own reading errors (the sampling model,
+  // fast_lio::addSampledReadingNoise23()), each sample's covariance its message's or, where that states none, the
+  // density over the sensor's nominal sample period (gyroSampleVariance(), accelSampleVariance()).
   V3D cov_acc;
   V3D cov_gyr;
   V3D cov_acc_scale;
@@ -159,11 +163,35 @@ public:
   // Magnitude of gravity in the raw IMU-message accel units (||mean_acc|| frozen after init). The filter's input
   // is the raw reading scaled by G_m_s2 / gravity_norm(), whatever unit the IMU reports in.
   double gravity_norm() const { return mean_acc.norm(); }
-  /// The gyro's single-sample variance, (rad/s)^2: the initialisation window's measured scatter, or before one
-  /// was measured the white-noise density over the nominal sample period.
+  /// The variance of one reading of the gyro, (rad/s)^2, and of the specific force, (m/s^2)^2 in the filter's
+  /// units, per axis, where the sample states none (fast_lio::imuReadingCovariance()): the white-noise density over
+  /// the nominal sample period, or the initialisation window's measured scatter where that is larger. The period is
+  /// the sensor's, never the time to the next sample: a dropped sample does not make the next one noisier.
   V3D gyroSampleVariance() const
   {
-    return gyro_sample_variance_measured_ ? gyro_sample_variance_ : V3D(cov_gyr_scale / kNominalImuPeriodS);
+    return fast_lio::nominalReadingCovariance(
+             cov_gyr_scale, kNominalImuPeriodS, sample_variance_measured_ ? gyro_sample_variance_ : V3D::Zero())
+      .diagonal();
+  }
+  V3D accelSampleVariance() const
+  {
+    return fast_lio::nominalReadingCovariance(
+             cov_acc_scale, kNominalImuPeriodS, sample_variance_measured_ ? accel_sample_variance_ : V3D::Zero())
+      .diagonal();
+  }
+  /// One sample as the prediction and the specific-force window read it: its stamp and its readings' covariances,
+  /// the message's own where it states one (its accelerometer's in the IMU's raw units, scaled into the filter's),
+  /// the nominal ones otherwise.
+  fast_lio::ImuSampleNoise sampleNoise(const sensor_msgs::msg::Imu & imu) const
+  {
+    const double scale = fast_lio::G_m_s2 / mean_acc.norm();
+    fast_lio::ImuSampleNoise sample;
+    sample.stamp_ns = static_cast<std::int64_t>(imu.header.stamp.sec) * 1000000000LL + imu.header.stamp.nanosec;
+    sample.gyro_cov =
+      fast_lio::imuReadingCovariance(imu.angular_velocity_covariance, M3D(gyroSampleVariance().asDiagonal()));
+    sample.force_cov = fast_lio::imuReadingCovariance(
+      imu.linear_acceleration_covariance, M3D(accelSampleVariance().asDiagonal()), scale * scale);
+    return sample;
   }
   /// The specific force since the gravity alignment's window started (imu_specific_force_window.hpp): every
   /// prediction step adds to it, an IMU gap restarts it, the end of initialisation starts it, and the scan thread
@@ -189,6 +217,8 @@ public:
   /// rest): the split covariance intersection's with half weights (esekf::update_split()), from the prior P + G and
   /// the noise own + 2 shared (imu_specific_force_window.hpp). The window follows the filter's earlier updates
   /// first and bounds G after this one itself, so the filter's update transition is not the window's to follow.
+  /// `persistent` is the residual's sensitivity S to the errors that persist across measurements (r = H e + S w + v,
+  /// Cov(w) = I; SpecificForceClosure::persistent_structure), none of it in `own`.
   template<int MaxRows>
   bool dependentUpdate(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                        int rows,
@@ -196,10 +226,15 @@ public:
                        const Eigen::Matrix<double, MaxRows, 1> & residual,
                        const Eigen::Matrix<double, MaxRows, MaxRows> & own,
                        const Eigen::Matrix<double, MaxRows, MaxRows> & shared,
-                       esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics * diagnostics = nullptr)
+                       esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics * diagnostics = nullptr,
+                       const Eigen::Matrix<double, MaxRows, 9> * persistent = nullptr)
   {
     followFilterUpdates(kf_state);
-    const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + 2.0 * shared;
+    Eigen::Matrix<double, MaxRows, MaxRows> noise = own + 2.0 * shared;
+    // MERGE-HOOK(Bucket 1): pass `persistent` to update_split as its persistent sensitivity and `&shared` (raw, not
+    // doubled) as its shared IMU noise, and drop the next line: until then S S^T is taken as the update's own noise.
+    if (persistent != nullptr)
+      noise.noalias() += (*persistent) * persistent->transpose();
     esekfom::esekf<state_ikfom, 12, input_ikfom>::LinearUpdateStep<MaxRows> step;
     if (!kf_state.template update_split<MaxRows>(
           rows, H_x, residual, noise, specific_force_window_.dependentCovariance(), step, diagnostics))
@@ -209,8 +244,23 @@ public:
     specific_force_window_.onDependentUpdate(step.transition, step.gain, shared);
     return true;
   }
+  /// A velocity written outside an update (engulf_release.hpp: the scan-hole clamp, a release), after the window has
+  /// followed the filter's earlier updates: one whose error holds IMU noise the prediction took too is bounded with
+  /// the window's G (fast_lio::applyVelocityAssignment()).
+  void applyVelocityAssignment(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
+                               const fast_lio::VelocityAssignment & assignment)
+  {
+    followFilterUpdates(kf_state);
+    fast_lio::applyVelocityAssignment(kf_state, specific_force_window_, assignment);
+  }
   /// What the last Process() propagated, for the scan's shared pose error (scan_coherent_pose_noise.hpp).
   const fast_lio::ScanDeskewSummary & scanDeskew() const { return scan_deskew_; }
+  /// The white-noise density the last Process()'s samples amount to, per axis: over the scan's steps a sample weighs
+  /// its support m_i (half of each step that reads it, within the scan), and its reading's variance Sigma_i stands for
+  /// a density m_i Sigma_i; the largest of those, by the largest eigenvalue of each Sigma_i. Samples at the nominal
+  /// period give the configured density, samples 50 ms apart ten times it.
+  V3D scanEffectiveGyrPsd() const { return V3D::Constant(scan_support_.effective(&SampleSupport::gyro)); }
+  V3D scanEffectiveAccPsd() const { return V3D::Constant(scan_support_.effective(&SampleSupport::accel)); }
 #ifdef FASTLIO_TEST_HOOKS
   const M3D & lidarRotationForTest() const { return Lidar_R_wrt_IMU; }
   const V3D & lidarTranslationForTest() const { return Lidar_T_wrt_IMU; }
@@ -233,6 +283,7 @@ private:
   // The initialisation window is done: from here on the noise is the configured densities, and the specific-force
   // window starts at rest. A start in motion knows the gyro bias no better than kDegradedGyroBiasVariance or its
   // window's scatter, and the velocity the window would start with not at all.
+  // The window reads no sample the initialisation read: the gyro bias and the levelling came from those.
   void finishInitialization(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state, bool degraded)
   {
     if (degraded) {
@@ -240,19 +291,26 @@ private:
       P.block<3, 3>(15, 15).diagonal() = cov_gyr.cwiseMax(kDegradedGyroBiasVariance);
       kf_state.change_P(P);
     }
+    const double scale = fast_lio::G_m_s2 / mean_acc.norm();
     gyro_sample_variance_ = cov_gyr;
-    gyro_sample_variance_measured_ = true;
+    accel_sample_variance_ = cov_acc * (scale * scale);
+    sample_variance_measured_ = true;
     imu_need_init_ = false;
     cov_acc = cov_acc_scale;
     cov_gyr = cov_gyr_scale;
     kf_state.restartUpdateTransition();
     specific_force_window_.reset();
+    specific_force_window_.setSampleWatermark(init_last_imu_ns_);
     specific_force_window_.restart(degraded ? fast_lio::SpecificForceEdge{} : fast_lio::restingEdge());
   }
-  // The raw samples' change per second across the pair the next steps integrate, for their quadrature remainder
-  // (imu_exact_discretization.hpp); over no span (a held or bridged input) the input does not change.
+  // The pair the next steps integrate: which samples they read, for the specific-force window, and their change per
+  // second, for the quadrature remainder (imu_exact_discretization.hpp); over no span (a bridged input) the input
+  // does not change.
   void noteSamplePair(const sensor_msgs::msg::Imu & head, const sensor_msgs::msg::Imu & tail, double span)
   {
+    step_pair_.head = sampleNoise(head);
+    step_pair_.tail = sampleNoise(tail);
+    pair_hold_s_ = 1e-9 * static_cast<double>(step_pair_.tail.stamp_ns - step_pair_.head.stamp_ns);
     step_rate_slope_.setZero();
     step_force_slope_.setZero();
     if (!(span > 0.0))
@@ -264,19 +322,92 @@ private:
     step_rate_slope_ = V3D(w1.x - w0.x, w1.y - w0.y, w1.z - w0.z) / span;
     step_force_slope_ = V3D(a1.x - a0.x, a1.y - a0.y, a1.z - a0.z) * (fast_lio::G_m_s2 / mean_acc.norm() / span);
   }
+  // A held input: the same pair, the input not changing over the steps it is held for.
   void holdSampleInput()
   {
     step_rate_slope_.setZero();
     step_force_slope_.setZero();
   }
+  // The covariance a step over dt charges for the held gyro input's own error, the mean of its pair's readings:
+  // what the steps of the pair's hold add up to, bounded per step (fast_lio::addSampledReadingNoise23()).
+  M3D heldGyroReadingCovariance(double dt) const
+  {
+    return 0.5 * sampleHold(dt) * (step_pair_.head.gyro_cov + step_pair_.tail.gyro_cov);
+  }
+  // T_g / h: the time the pair's input is held over all its steps, per the step's own.
+  double sampleHold(double dt) const { return dt > 0.0 ? std::max(pair_hold_s_, dt) / dt : 1.0; }
   fast_lio::ImuSpecificForceWindow specific_force_window_;
   fast_lio::ScanDeskewSummary scan_deskew_;
+  // A sample's support within the scan, m_i, and its reading's largest variances.
+  struct SampleSupport
+  {
+    std::int64_t stamp_ns = 0;
+    double support = 0.0;  // s
+    double gyro = 0.0;     // (rad/s)^2
+    double accel = 0.0;    // (m/s^2)^2
+  };
+  // The scan's samples by their support: the two the last step read, still open, and the largest m_i Sigma_i of
+  // those no later step reads.
+  struct ScanSampleSupport
+  {
+    SampleSupport open[2];
+    int open_count = 0;
+    double gyro_closed = 0.0;
+    double accel_closed = 0.0;
+
+    // A step of length h reads each of its pair's samples for h / 2 (the whole step for a pair of one sample); a
+    // gap step reads no specific force.
+    void step(const fast_lio::ImuSamplePair & pair, double h, bool reads_force)
+    {
+      if (!(h > 0.0))
+        return;
+      const fast_lio::ImuSampleNoise * reads[2] = {&pair.head, &pair.tail};
+      const int count = pair.head.stamp_ns == pair.tail.stamp_ns ? 1 : 2;
+      SampleSupport next[2];
+      for (int i = 0; i < count; ++i) {
+        next[i].stamp_ns = reads[i]->stamp_ns;
+        next[i].support = (count == 1 ? 1.0 : 0.5) * h;
+        next[i].gyro = fast_lio::largestVariance(reads[i]->gyro_cov);
+        next[i].accel = reads_force ? fast_lio::largestVariance(reads[i]->force_cov) : 0.0;
+        for (int j = 0; j < open_count; ++j) {
+          if (open[j].stamp_ns == next[i].stamp_ns) {
+            next[i].support += open[j].support;
+            next[i].accel = std::max(next[i].accel, open[j].accel);
+          }
+        }
+      }
+      for (int j = 0; j < open_count; ++j) {
+        if (open[j].stamp_ns != pair.head.stamp_ns && open[j].stamp_ns != pair.tail.stamp_ns)
+          close(open[j]);
+      }
+      for (int i = 0; i < count; ++i)
+        open[i] = next[i];
+      open_count = count;
+    }
+    void close(const SampleSupport & sample)
+    {
+      gyro_closed = std::max(gyro_closed, sample.support * sample.gyro);
+      accel_closed = std::max(accel_closed, sample.support * sample.accel);
+    }
+    double effective(double SampleSupport::* variance) const
+    {
+      double largest = variance == &SampleSupport::gyro ? gyro_closed : accel_closed;
+      for (int j = 0; j < open_count; ++j)
+        largest = std::max(largest, open[j].support * (open[j].*variance));
+      return largest;
+    }
+  };
+  ScanSampleSupport scan_support_;
+  fast_lio::ImuSamplePair step_pair_;   // the samples the step's input is the mean of
+  double pair_hold_s_ = 0.0;            // s, the time their mean is held over all the steps that read it
   V3D step_rate_slope_ = V3D::Zero();   // rad/s^2
   V3D step_force_slope_ = V3D::Zero();  // m/s^3
   V3D gyro_sample_variance_ = V3D::Zero();
-  bool gyro_sample_variance_measured_ = false;
+  V3D accel_sample_variance_ = V3D::Zero();  // (m/s^2)^2, the filter's units
+  bool sample_variance_measured_ = false;
   double init_first_imu_stamp_ = 0.0;
   double init_last_imu_stamp_ = 0.0;
+  std::int64_t init_last_imu_ns_ = std::numeric_limits<std::int64_t>::min();
   fast_lio::ScanHistoryAction
   prepareHistoryCloud(const MeasureGroup & meas, PointCloudXYZI::Ptr & history_cloud, fast_lio::ProcessAudit * audit);
   bool hasValidFrameTailImu(double & stamp) const
@@ -327,6 +458,7 @@ private:
   {
     gap_summary = fast_lio::ImuGapSummary{};
     scan_deskew_ = fast_lio::ScanDeskewSummary{};
+    scan_support_ = ScanSampleSupport{};
     specific_force_window_.openScan();
     export_substeps_.substeps.clear();
     export_substeps_.tStartNs = export_cursor_ns_ = fast_lio::exportStampNs(last_lidar_end_time_);
@@ -334,14 +466,17 @@ private:
   // One prediction step of the filter, from `begin` to `end`, in closed form (imu_exact_discretization.hpp). Every
   // propagation of a scan goes through here, so the filter, the export companion's records, the specific-force
   // window and the scan's deskew summary all take the one step. A gap step (imu_gap_prior.hpp) holds the world
-  // velocity and turns the attitude at the input's rate; it reads no specific force. The state is read in place
-  // and written in place: the step allocates nothing.
+  // velocity and turns the attitude at the input's rate; it reads no specific force. A projected gap step's rate is
+  // the held reading's part about gravity (fast_lio::projectedGapRate(), at this state): its transition takes the
+  // rate's derivatives over the attitude, the gyro bias and the gravity, and its noise the held reading's own error
+  // and the bias's walk. The state is read in place and written in place: the step allocates nothing.
   void predictStep(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                    double begin,
                    double end,
                    double dt,
                    const input_ikfom & in,
-                   bool gap = false)
+                   bool gap = false,
+                   const fast_lio::ProjectedGapRate * projected = nullptr)
   {
     integration_ledger_.observe(begin, end);
     followFilterUpdates(kf_state);
@@ -355,22 +490,47 @@ private:
     gravity_direction.S2_Mx(step_in.gravity_tangent, no_step);
     const V3D gravity = gravity_direction.get_vect();
     const fast_lio::ImuContinuousPsd psd{cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc};
+    // The white noise is the samples' own, by the sampling model; the biases' walks are continuous.
+    const fast_lio::ImuContinuousPsd walks{V3D::Zero(), V3D::Zero(), cov_bias_gyr, cov_bias_acc};
     fast_lio::ImuNominalStep nominal;
     if (gap) {
-      fast_lio::fillExactGapTransition23(step_in, step_.phi);
-      fast_lio::fillExactGapNoise23(step_in, psd, step_.qd);
+      const fast_lio::GapRateDerivatives held;
+      const fast_lio::GapRateDerivatives & rate = projected != nullptr ? projected->derivatives : held;
+      if (projected != nullptr)
+        step_in.rate = projected->rate;
+      fast_lio::fillExactGapTransition23(step_in, rate, step_.phi);
+      fast_lio::fillExactHeldGapNoise23(step_in,
+                                        walks,
+                                        rate,
+                                        projected != nullptr ? projected->reading_map : M3D(M3D::Identity()),
+                                        heldGyroReadingCovariance(dt),
+                                        step_.qd);
       nominal = fast_lio::propagateExactGapNominal(step_in, before.pos, before.vel);
-      specific_force_window_.onGapStep();
-      scan_deskew_.addGapStep(psd.gyr, step_in.rate, dt, step_in.rotation.transpose() * gravity);
-      last_step_segment_ = fast_lio::DeskewSegment{};
     } else {
       step_in.specific_force = V3D(in.acc) - before.ba;
       step_in.rate_change = step_rate_slope_ * dt;
       step_in.force_change = step_force_slope_ * dt;
       fast_lio::fillExactImuTransition23(step_in, step_.phi);
-      fast_lio::fillExactImuNoise23(step_in, psd, step_.qd);
+      fast_lio::fillExactImuNoise23(step_in, walks, step_.qd);
+      fast_lio::addSampledReadingNoise23(step_.phi,
+                                         step_pair_.head.gyro_cov + step_pair_.tail.gyro_cov,
+                                         step_pair_.head.force_cov + step_pair_.tail.force_cov,
+                                         sampleHold(dt),
+                                         step_.qd);
       nominal = fast_lio::propagateExactImuNominal(step_in, before.pos, before.vel, gravity);
-      specific_force_window_.accumulateSubstep(step_in, V3D(in.gyro), V3D(in.acc), psd, step_.phi, step_.qd);
+    }
+    // One qd for the covariance, the window's G and the export companion's record. The earliest raw sample the step
+    // reads is its pair's head (earliest_raw_sample_ns = step_pair_.head.stamp_ns).
+    // MERGE-HOOK(Bucket 1):
+    // step_.qd += kf_state.consumeSampleFeedbackCrossBudget(earliest_raw_sample_ns, step_.qd, step_.phi);
+    scan_support_.step(step_pair_, dt, !gap);
+    if (gap) {
+      specific_force_window_.onGapStep(step_pair_);
+      scan_deskew_.addGapStep(psd.gyr, step_in.rate, dt, step_in.rotation.transpose() * gravity);
+      last_step_segment_ = fast_lio::DeskewSegment{};
+    } else {
+      specific_force_window_.accumulateSubstep(
+        step_in, step_pair_, V3D(in.gyro), V3D(in.acc), psd, step_.phi, step_.qd);
       scan_deskew_.addStep(psd.gyr, step_in.rate, dt, step_in.specific_force);
       last_step_segment_ = fast_lio::DeskewSegment(step_in.rotation, step_in.rate, step_in.specific_force, gravity);
     }
@@ -388,6 +548,21 @@ private:
   }
   // The step being taken, kept as a member so the step allocates nothing on the stack's behalf either.
   fast_lio::ExactImuStep23 step_;
+  // A deskew segment's motion folded into the scan-end frame (UndistortPcl): the point at dt after the segment's
+  // head knot is (A0 + sin A1 + vers A2) P + d0 + sin d1 + vers d2 + U + V dt + dt^2 (acc + dt (c2 jerk + dt c3 snap)).
+  struct SegmentFold
+  {
+    M3D A0, A1, A2;
+    V3D d0, d1, d2, U, V, acc, jerk, snap;
+    double head_t = 0.0;   // s after the scan's start, the head knot's
+    double w = 0.0;        // rad/s, the segment's turn rate
+    double rate_sq = 0.0;  // (rad/s)^2, of the step that ended its tail knot
+  };
+  // The scan scratch: kept from scan to scan, so that a scan no larger than an earlier one allocates nothing.
+  std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> scan_imu_;
+  std::vector<double> imu_stamps_;
+  std::vector<SegmentFold, Eigen::aligned_allocator<SegmentFold>> deskew_fold_;
+  std::vector<int> seg_of_;
   // The motion the last step ended a deskew knot with.
   fast_lio::DeskewSegment last_step_segment_;
   std::vector<fast_lio::DeskewSegment> knot_segments_;
@@ -534,6 +709,8 @@ fast_lio::ImuProcessOutcome ImuProcess::IMU_init(const MeasureGroup & meas,
     init_first_imu_stamp_ = get_time_sec(meas.imu.front()->header.stamp);
   }
   init_last_imu_stamp_ = get_time_sec(meas.imu.back()->header.stamp);
+  init_last_imu_ns_ =
+    static_cast<std::int64_t>(meas.imu.back()->header.stamp.sec) * 1000000000LL + meas.imu.back()->header.stamp.nanosec;
 
   for (const auto & imu : meas.imu) {
     const auto & imu_acc = imu->linear_acceleration;
@@ -627,7 +804,8 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
                            gap_params);
   fast_lio::countImuFrameTail(&frame_tail_counts_, frame_tail);
   double dt = frame_tail.dt;
-  state_ikfom imu_state;
+  // The filter's state as each step leaves it: read in place, never copied (a copy allocates).
+  const state_ikfom & imu_state = kf_state.get_x();
   holdSampleInput();
   if (frame_tail.bracketed) {
     // The scan end lies inside the interval from the last sample to the next one: integrate the tail with that pair
@@ -648,14 +826,12 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
       gap_run += dt;
       gap_interval = std::max(gap_interval, frame_tail.interval);
       close_gap();
-      imu_state = kf_state.get_x();
       acc_s_last = Zero3d;
     } else {
       close_gap();
       in.acc = acc_avr;
       in.gyro = angvel_avr;
       predictStep(kf_state, frame_tail.begin, pcl_end_time, dt, in);
-      imu_state = kf_state.get_x();
       acc_s_last = imu_state.rot * (acc_avr - imu_state.ba) + imu_state.grav.get_vect();
     }
     angvel_last = angvel_avr - imu_state.bg;
@@ -665,17 +841,20 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
   } else if (frame_tail.gap) {
     // No usable sample after the scan end: the last pair's input is held to it (imuFrameTail).
     // The IMU stops before the scan ends: hold the velocity to the end as well, carry on only the rotation about
-    // gravity (imu_gap_prior.hpp: rotationAboutGravityInput), and give the points past the last sample a deskew pose
-    // that moves the way the state did. The input is no average of samples.
-    const state_ikfom & s_end = kf_state.get_x();
-    const V3D gyro_last =
-      fast_lio::rotationAboutGravityInput(V3D(in.gyro), s_end.bg, s_end.rot.toRotationMatrix(), s_end.grav.get_vect());
+    // gravity (imu_gap_prior.hpp: projectedGapRate), and give the points past the last sample a deskew pose that
+    // moves the way the state did. The rate is a function of the state, and the step differentiates it as one.
+    S2 gravity_direction = imu_state.grav;
+    Eigen::Matrix<double, 3, 2> gravity_tangent;
+    const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+    gravity_direction.S2_Mx(gravity_tangent, no_step);
+    const fast_lio::ProjectedGapRate projected = fast_lio::projectedGapRate(
+      V3D(in.gyro), imu_state.bg, imu_state.rot.toRotationMatrix(), imu_state.grav.get_vect(), gravity_tangent);
+    const V3D gyro_last = projected.valid ? V3D(projected.rate + imu_state.bg) : V3D(in.gyro);
     in = gap_input(gyro_last);
-    predictStep(kf_state, prop_time, pcl_end_time, dt, in, true);
+    predictStep(kf_state, prop_time, pcl_end_time, dt, in, true, projected.valid ? &projected : nullptr);
     gap_run += dt;
     gap_interval = std::max(gap_interval, pcl_end_time - imu_end_time);
     close_gap();
-    imu_state = kf_state.get_x();
     angvel_last = gyro_last - imu_state.bg;
     acc_s_last = Zero3d;
     pushKnot(pcl_end_time - pcl_beg_time, acc_s_last, angvel_last, imu_state);
@@ -705,8 +884,18 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
                               const PointCloudXYZI & working_cloud)
 {
   /*** add the imu of the last frame-tail to the of current frame-head ***/
-  auto v_imu = meas.imu;
-  v_imu.push_front(last_imu_);
+  // Into the scan scratch: a scan no larger than the ones before allocates nothing (scan_imu_, the knots, the export
+  // records and the deskew fold all keep their capacity from scan to scan). Each sample makes one step at most, and
+  // the scan's start and tail one more each.
+  std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> & v_imu = scan_imu_;
+  v_imu.clear();
+  v_imu.reserve(meas.imu.size() + 1);
+  v_imu.push_back(last_imu_);
+  v_imu.insert(v_imu.end(), meas.imu.begin(), meas.imu.end());
+  const std::size_t step_bound = v_imu.size() + 2;
+  IMUpose.reserve(step_bound);
+  knot_segments_.reserve(step_bound);
+  export_substeps_.substeps.reserve(step_bound);
   const double & imu_beg_time = rclcpp::Time(v_imu.front()->header.stamp).seconds();
   const double & imu_end_time = rclcpp::Time(v_imu.back()->header.stamp).seconds();
   const double & pcl_beg_time = meas.lidar_beg_time;
@@ -719,7 +908,8 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   //          <<meas.imu.size()<<" imu msgs from "<<imu_beg_time<<" to "<<imu_end_time<<endl;
 
   /*** Initialize IMU pose ***/
-  state_ikfom imu_state = kf_state.get_x();
+  // The filter's state as each step leaves it: read in place, never copied (a copy allocates).
+  const state_ikfom & imu_state = kf_state.get_x();
   IMUpose.clear();
   knot_segments_.clear();
 
@@ -751,7 +941,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   const auto close_gap = [&]() {
     if (gap_run <= 0.0)
       return;
-    const state_ikfom s = kf_state.get_x();
+    const state_ikfom & s = kf_state.get_x();
     const V3D up = -s.grav.get_vect();
     const fast_lio::ImuGapInflation inflation =
       fast_lio::imuGapInflation(gap_run, up, s.rot.toRotationMatrix(), gap_params);
@@ -784,7 +974,6 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
         gap_run += dt_start;
         gap_interval = std::max(gap_interval, first_stamp - before_stamp);
         prop_time = pcl_beg_time;
-        imu_state = kf_state.get_x();
         angvel_last = gyro_avr - imu_state.bg;
         acc_s_last = Zero3d;
       }
@@ -792,6 +981,13 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     }
   }
   pushKnot(prop_time - pcl_beg_time, acc_s_last, angvel_last, imu_state);
+  // A tail with no sample after the scan's end holds the last pair's input past its later sample: that pair's input
+  // is held to the scan's end over all its steps (sampleHold()).
+  double next_stamp = 0.0;
+  const bool has_next = hasValidFrameTailImu(next_stamp);
+  const fast_lio::ImuFrameTail planned_tail = fast_lio::imuFrameTail(
+    std::max(prop_time, imu_end_time), imu_end_time, pcl_end_time, has_next, next_stamp, gap_params);
+  const bool last_pair_held = !planned_tail.bracketed && planned_tail.dt > 0.0;
   for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
     auto && head = *(it_imu);
     auto && tail = *(it_imu + 1);
@@ -825,6 +1021,8 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
 
     const bool gap = fast_lio::isImuGap(tail_stamp - head_stamp, gap_params);
     noteSamplePair(*head, *tail, gap ? 0.0 : tail_stamp - head_stamp);
+    if (last_pair_held && it_imu + 2 == v_imu.end())
+      pair_hold_s_ = std::max(pair_hold_s_, pcl_end_time - head_stamp);
     if (gap) {
       // Gyro average as upstream; the bracketing accelerometer mean is NOT integrated over the gap.
       in = gap_input(angvel_avr);
@@ -841,7 +1039,6 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
 
     prop_time = tail_stamp;
     /* save the poses at each IMU measurements */
-    imu_state = kf_state.get_x();
     angvel_last = angvel_avr - imu_state.bg;
     if (gap) {
       acc_s_last = Zero3d;  // the held velocity: no world acceleration inside the gap, for the deskew as well
@@ -857,7 +1054,6 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   integrateFrameTail(
     meas, v_imu.back(), imu_end_time, prop_time, kf_state, in, held_gap, gap_input, close_gap, gap_run, gap_interval);
 
-  imu_state = kf_state.get_x();
   if (!meas.imu.empty())
     last_imu_ = meas.imu.back();
   last_lidar_end_time_ = pcl_end_time;
@@ -871,19 +1067,6 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   const int n_seg = static_cast<int>(IMUpose.size()) - 1;
   if (n_seg < 1)
     return;
-  std::vector<double> seg_head_t(IMUpose.size());
-  for (size_t j = 0; j < IMUpose.size(); j++)
-    seg_head_t[j] = IMUpose[j].offset_time;
-  std::vector<M3D, Eigen::aligned_allocator<M3D>> seg_R(n_seg);
-  std::vector<V3D, Eigen::aligned_allocator<V3D>> seg_vel(n_seg), seg_pos(n_seg), seg_gyr(n_seg);
-  for (int j = 0; j < n_seg; j++) {
-    const auto & head = IMUpose[j];
-    const auto & tail = IMUpose[j + 1];
-    seg_R[j] << MAT_FROM_ARRAY(head.rot);
-    seg_vel[j] << VEC_FROM_ARRAY(head.vel);
-    seg_pos[j] << VEC_FROM_ARRAY(head.pos);
-    seg_gyr[j] << VEC_FROM_ARRAY(tail.gyr);
-  }
   // Knots carry their actual propagation times, including negative offsets
   // before scan begin. The backward sweep preserves internal boundary ownership.
   // Per-segment affine folding. The compensation below is affine in the point and every
@@ -897,67 +1080,75 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   const V3D c_li = R_li.transpose() * t_li;
   // A point's position along its segment is the closed form of the step that ended the segment's tail knot
   // (DeskewSegment), so a point stamped at a knot lands on it.
-  std::vector<M3D, Eigen::aligned_allocator<M3D>> segA0(n_seg), segA1(n_seg), segA2(n_seg);
-  std::vector<V3D, Eigen::aligned_allocator<V3D>> segd0(n_seg), segd1(n_seg), segd2(n_seg), segU(n_seg), segV(n_seg),
-    segAcc(n_seg), segJerk(n_seg), segSnap(n_seg);
-  std::vector<double> seg_w(n_seg), seg_rate_sq(n_seg);
+  deskew_fold_.resize(static_cast<std::size_t>(n_seg));
   for (int j = 0; j < n_seg; j++) {
-    const double w = seg_gyr[j].norm();
-    seg_w[j] = w;
+    const auto & head = IMUpose[j];
+    const auto & tail = IMUpose[j + 1];
+    SegmentFold & fold = deskew_fold_[static_cast<std::size_t>(j)];
+    M3D seg_R;
+    V3D seg_vel, seg_pos, seg_gyr;
+    seg_R << MAT_FROM_ARRAY(head.rot);
+    seg_vel << VEC_FROM_ARRAY(head.vel);
+    seg_pos << VEC_FROM_ARRAY(head.pos);
+    seg_gyr << VEC_FROM_ARRAY(tail.gyr);
+    fold.head_t = head.offset_time;
+    const double w = seg_gyr.norm();
+    fold.w = w;
     M3D K = M3D::Zero();
     if (w > 1e-7) {
-      const V3D axis = seg_gyr[j] / w;
+      const V3D axis = seg_gyr / w;
       K << SKEW_SYM_MATRX(axis);
     }
-    const M3D MR0 = M_fold * seg_R[j];
+    const M3D MR0 = M_fold * seg_R;
     const M3D MR1 = MR0 * K;
     const M3D MR2 = MR1 * K;
-    segA0[j] = MR0 * R_li;
-    segA1[j] = MR1 * R_li;
-    segA2[j] = MR2 * R_li;
-    segd0[j] = MR0 * t_li - c_li;
-    segd1[j] = MR1 * t_li;
-    segd2[j] = MR2 * t_li;
-    segU[j] = M_fold * (seg_pos[j] - imu_state.pos);
-    segV[j] = M_fold * seg_vel[j];
+    fold.A0 = MR0 * R_li;
+    fold.A1 = MR1 * R_li;
+    fold.A2 = MR2 * R_li;
+    fold.d0 = MR0 * t_li - c_li;
+    fold.d1 = MR1 * t_li;
+    fold.d2 = MR2 * t_li;
+    fold.U = M_fold * (seg_pos - imu_state.pos);
+    fold.V = M_fold * seg_vel;
     const fast_lio::DeskewSegment & motion = knot_segments_[static_cast<std::size_t>(j) + 1];
-    segAcc[j] = M_fold * motion.half_acceleration;
-    segJerk[j] = M_fold * motion.jerk;
-    segSnap[j] = M_fold * motion.snap;
-    seg_rate_sq[j] = motion.rate_sq;
+    fold.acc = M_fold * motion.half_acceleration;
+    fold.jerk = M_fold * motion.jerk;
+    fold.snap = M_fold * motion.snap;
+    fold.rate_sq = motion.rate_sq;
   }
 
-  std::vector<int> seg_of(n_pts);
+  seg_of_.resize(static_cast<std::size_t>(n_pts));
   {
     int p = n_pts - 1;
     for (int j = n_seg; j >= 1 && p >= 0; j--) {
-      const double head_t = seg_head_t[j - 1];
+      const double head_t = deskew_fold_[static_cast<std::size_t>(j) - 1].head_t;
       while (p >= 0 && (pcl_out.points[p].curvature / double(1000) > head_t ||
                         (j == 1 && pcl_out.points[p].curvature / double(1000) == head_t))) {
-        seg_of[p] = j - 1;
+        seg_of_[p] = j - 1;
         --p;
       }
     }
     for (; p >= 0; --p)
-      seg_of[p] = -1;  // earlier than available history (rejected by Process)
+      seg_of_[p] = -1;  // earlier than available history (rejected by Process)
   }
 #ifdef MP_EN
 #pragma omp parallel for
 #endif
   for (int i = 0; i < n_pts; i++) {
     auto & pt = pcl_out.points[i];
-    const int s = seg_of[i];
+    const int s = seg_of_[i];
     if (s < 0)
       continue;
+    const SegmentFold & fold = deskew_fold_[static_cast<std::size_t>(s)];
     const double t = pt.curvature / double(1000);
-    const double dt_i = t - seg_head_t[s];
+    const double dt_i = t - fold.head_t;
 
     /* Compensate to the 'end' frame (direction is INVERSE of the frame's motion), as the
      * per-segment affine folded above: P' = (A0 + sin*A1 + vers*A2) P + d0 + sin*d1 + vers*d2
      * + U + V dt + Acc dt^2. Intra-segment angles are milliradians, where the series is exact
      * to double precision and far cheaper than sin/cos; the branch keeps a pathological
      * gyro/dt honest. */
-    const double th = seg_w[s] * dt_i;
+    const double th = fold.w * dt_i;
     double sn, vers;
     if (std::fabs(th) < 0.1) {
       const double th2 = th * th;
@@ -968,11 +1159,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
       vers = 1.0 - std::cos(th);
     }
 
-    const std::array<double, 2> turn = fast_lio::turnSecondCoefficients(seg_rate_sq[s] * dt_i * dt_i);
+    const std::array<double, 2> turn = fast_lio::turnSecondCoefficients(fold.rate_sq * dt_i * dt_i);
     const V3D P_i(pt.x, pt.y, pt.z);
-    const V3D P_compensate = segA0[s] * P_i + sn * (segA1[s] * P_i) + vers * (segA2[s] * P_i) + segd0[s] +
-                             sn * segd1[s] + vers * segd2[s] + segU[s] + dt_i * segV[s] +
-                             (dt_i * dt_i) * (segAcc[s] + dt_i * (turn[0] * segJerk[s] + dt_i * turn[1] * segSnap[s]));
+    const V3D P_compensate = fold.A0 * P_i + sn * (fold.A1 * P_i) + vers * (fold.A2 * P_i) + fold.d0 + sn * fold.d1 +
+                             vers * fold.d2 + fold.U + dt_i * fold.V +
+                             (dt_i * dt_i) * (fold.acc + dt_i * (turn[0] * fold.jerk + dt_i * turn[1] * fold.snap));
 
     pt.x = P_compensate(0);
     pt.y = P_compensate(1);
@@ -1137,7 +1328,8 @@ bool ImuProcess::Process(const MeasureGroup & meas,
   if (prepareHistoryCloud(meas, history_cloud, audit) == fast_lio::ScanHistoryAction::kReject)
     return finish(fast_lio::ImuDisposition::kUncommitted, fast_lio::ImuProcessReason::kHistory);
 
-  std::vector<double> imu_stamps;
+  std::vector<double> & imu_stamps = imu_stamps_;
+  imu_stamps.clear();
   imu_stamps.reserve(meas.imu.size() + 1);
   imu_stamps.push_back(rclcpp::Time(last_imu_->header.stamp).seconds());
   for (const auto & imu : meas.imu)

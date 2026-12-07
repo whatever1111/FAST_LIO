@@ -86,14 +86,28 @@ struct ImuNominalStep
 };
 
 /// The gravity window's error (imu_specific_force_window.hpp) over the same step: z = (phi_w, eta_w), its attitude
-/// error and its force integral's, moves as z+ = f_ww z + f_wbg delta_b_g + w, delta_b_g a gyro bias error the step
-/// held, and q_ww is Cov(w). The window states its error against the biases at its end, so w holds the walk of both
-/// biases before the end as well as the step's white noise.
+/// error and its force integral's, moves as z+ = f_ww z + f_wbg delta_b_g + f_wn epsilon + w, delta_b_g a gyro bias
+/// error the step held, epsilon = (epsilon_g, epsilon_a) the error of the step's input, held over it as the input is,
+/// and q_ww = Cov(w). The window states its error against the biases at its end, so w is the walk of both biases
+/// before the end. The input is the mean of two raw samples, so epsilon is their reading errors' mean: the window
+/// carries it sample by sample, a sample two steps read once (ImuSpecificForceWindow::accumulateSubstep).
 struct ExactWindowStep
 {
   Eigen::Matrix<double, 6, 6> f_ww = Eigen::Matrix<double, 6, 6>::Identity();
   Eigen::Matrix<double, 6, 3> f_wbg = Eigen::Matrix<double, 6, 3>::Zero();
+  Eigen::Matrix<double, 6, 6> f_wn = Eigen::Matrix<double, 6, 6>::Zero();
   Eigen::Matrix<double, 6, 6> q_ww = Eigen::Matrix<double, 6, 6>::Zero();
+};
+
+/// How a gap step's rate w(x) depends on the error state, over which its transition differentiates it: the attitude's
+/// right perturbation, the gyro bias and the gravity's tangent. A gap that holds the bracketing samples' mean less
+/// the bias has d w / d b_g = -I and nothing else; one that carries on only the rate about gravity
+/// (imu_gap_prior.hpp: projectedGapRate) has all three.
+struct GapRateDerivatives
+{
+  Eigen::Matrix3d attitude = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d bias = -Eigen::Matrix3d::Identity();
+  Eigen::Matrix<double, 3, 2> gravity = Eigen::Matrix<double, 3, 2>::Zero();
 };
 
 namespace imu_step_detail
@@ -306,6 +320,31 @@ inline void fillExactImuNoise23(const ImuStepInput & in, const ImuContinuousPsd 
   }
 }
 
+/// The step noise of the input's own reading errors, under the sampling model. The input is the mean of two samples
+/// held over the step, so its error (n_0 + n_1) / 2 moves the state as bias errors held over the step do: by the
+/// transition's bias columns B (but for the biases' own rows, which no reading moves). A sample is read by every step
+/// of the two pairs it belongs to, and a pair's input is held over several steps where a scan's end splits its span or
+/// a scan's tail holds it past its later sample: the sample's contributions add before they square. With T_g >= h the
+/// time a pair's input is held over all its steps, Cauchy-Schwarz bounds each sample's share by 2 (T_g / h) B Sigma
+/// B^T / 4 per step (two pairs, then the steps of each): `hold` = T_g / h, `*_cov_sum` the two samples' covariances
+/// summed. A pair held over one step at the nominal period gives B Sigma B^T = h q per step, the continuous density's
+/// to first order in the step's turn; samples 50 ms apart with the nominal period's variance give ten times that.
+inline void addSampledReadingNoise23(const ExactImuStep23::Matrix & phi,
+                                     const Eigen::Matrix3d & gyro_cov_sum,
+                                     const Eigen::Matrix3d & force_cov_sum,
+                                     double hold,
+                                     ExactImuStep23::Matrix & qd)
+{
+  using namespace imu_step_detail;
+  Eigen::Matrix<double, 23, 3> gyro = phi.middleCols<3>(kGyroBias);
+  gyro.middleRows<3>(kGyroBias).setZero();
+  Eigen::Matrix<double, 23, 3> force = phi.middleCols<3>(kAccelBias);
+  force.middleRows<3>(kAccelBias).setZero();
+  const double weight = 0.5 * hold;
+  qd.noalias() += gyro * (weight * gyro_cov_sum) * gyro.transpose();
+  qd.noalias() += force * (weight * force_cov_sum) * force.transpose();
+}
+
 /// The step's transition and noise. h must be positive.
 inline ExactImuStep23 computeExactImuDiscretization(const ImuStepInput & in, const ImuContinuousPsd & psd)
 {
@@ -323,11 +362,14 @@ inline ExactImuStep23 computeExactImuDiscretization(const ImuStepInput & in, con
 ///   eta_w += D [f]x phi_w:        r D_s Exp(w r / 2) [f]x Exp(-w r / 2) phi_w
 ///                                   - (r^2 / 2) D_s Exp(w r / 2) [f]x J_r(w r / 2) delta_b_g
 ///
-/// and the noise of an instant tau into the step adds -n_g to phi_w, D(tau) n_a and -B(tau) n_ba to eta_w (the bias's
-/// walk after tau is in the filter's end bias, not in the window's readings), with B(tau) = B + tau D Exp(w tau / 2).
-/// The gyro bias's walk is read the same way, against the bias at the window's end: the window's error from a gyro
-/// bias error held since its start is S delta_b_g (gyro_bias_map S, S+ = f_ww S + f_wbg), so a walk at tau, which the
-/// readings before it did not see, adds f_wbg(rest) - S+ to z, f_wbg(rest) the stretch's over the rest of the step.
+/// An error of the step's input held over it moves z by f_wn epsilon, the derivative of the window's own integration
+/// rule: the gyro's like a gyro bias error held over the step (f_wbg), the force's h D_mid. The accelerometer bias's
+/// walk at tau adds -B(tau) n_ba to eta_w (the walk after tau is in the filter's end bias, not in
+/// the window's readings), with B(tau) = B + tau D Exp(w tau / 2). The gyro bias's walk is read the same way, against
+/// the bias at the window's end: the window's error from a gyro bias error held since its start is S delta_b_g
+/// (gyro_bias_map S, S+ = f_ww S + f_wbg), so a walk at tau, which the readings before it did not see, adds
+/// f_wbg(rest) - S+ to z, f_wbg(rest) the stretch's over the rest of the step. psd's white densities are not read:
+/// what the samples' own errors are is the window's to say, sample by sample.
 inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
                                               const ImuContinuousPsd & psd,
                                               const Eigen::Matrix3d & window_rotation,
@@ -350,8 +392,9 @@ inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
     };
   ExactWindowStep out;
   stretch(in.h, window_rotation, out.f_ww, out.f_wbg);
+  out.f_wn.leftCols<3>() = out.f_wbg;
+  out.f_wn.block<3, 3>(3, 3) = in.h * window_rotation * Turn(in.rate * (0.5 * in.h)).expPos();
   const Eigen::Matrix<double, 6, 3> map_after = out.f_ww * gyro_bias_map + out.f_wbg;
-  const Eigen::Matrix<double, 12, 1> density = noiseDensity(psd);
   // The nodes' instants alone: the filter's gain at a node (noiseNode()) is not the window's.
   for (const auto & rule : gaussLegendre4()) {
     const double tau = 0.5 * in.h * (1.0 + rule[0]);
@@ -360,12 +403,12 @@ inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
     Eigen::Matrix<double, 6, 6> ww;
     Eigen::Matrix<double, 6, 3> wbg;
     stretch(in.h - tau, d_tau, ww, wbg);
-    Eigen::Matrix<double, 6, 12> m = Eigen::Matrix<double, 6, 12>::Zero();
-    m.leftCols<3>() = -ww.leftCols<3>();
-    m.block<3, 3>(3, 3) = d_tau;
-    m.middleCols<3>(6) = wbg - map_after;
-    m.block<3, 3>(3, 9) = -(window_bias_integral + tau * window_rotation * Turn(in.rate * (0.5 * tau)).expPos());
-    out.q_ww.noalias() += m * (weight * (density.asDiagonal() * m.transpose()));
+    Eigen::Matrix<double, 6, 6> walk = Eigen::Matrix<double, 6, 6>::Zero();
+    walk.leftCols<3>() = wbg - map_after;
+    walk.block<3, 3>(3, 3) = -(window_bias_integral + tau * window_rotation * Turn(in.rate * (0.5 * tau)).expPos());
+    Eigen::Matrix<double, 6, 1> density;
+    density << psd.b_gyr, psd.b_acc;
+    out.q_ww.noalias() += walk * (weight * (density.asDiagonal() * walk.transpose()));
   }
   out.q_ww = (0.5 * (out.q_ww + out.q_ww.transpose())).eval();
   return out;
@@ -383,16 +426,27 @@ propagateExactGapNominal(const ImuStepInput & in, const Eigen::Vector3d & positi
   return out;
 }
 
-/// The gap step's error transition: the attitude turns and takes the gyro bias, the position takes the velocity;
-/// nothing reaches the velocity or the position from the attitude, the biases or the gravity.
-inline void fillExactGapTransition23(const ImuStepInput & in, ExactImuStep23::Matrix & phi)
+/// The gap step's error transition: the attitude turns, R+ = R Exp(h w(x)), the position takes the velocity; nothing
+/// reaches the velocity or the position from the attitude, the biases or the gravity. Of a rate that depends on the
+/// state the attitude takes its derivatives through the turn's right Jacobian: R Exp(theta) Exp(h w + h A e) =
+/// R Exp(h w) Exp(Exp(-h w) theta + h J_r(h w) A e).
+inline void
+fillExactGapTransition23(const ImuStepInput & in, const GapRateDerivatives & rate, ExactImuStep23::Matrix & phi)
 {
   using namespace imu_step_detail;
   const Turn turn(in.rate * in.h);
+  const Eigen::Matrix3d carry = in.h * turn.right();
   phi.setIdentity();
-  phi.block<3, 3>(kRot, kRot) = turn.expNeg();
-  phi.block<3, 3>(kRot, kGyroBias) = -in.h * turn.right();
+  phi.block<3, 3>(kRot, kRot) = turn.expNeg() + carry * rate.attitude;
+  phi.block<3, 3>(kRot, kGyroBias) = carry * rate.bias;
+  phi.block<3, 2>(kRot, kGravity) = carry * rate.gravity;
   phi.block<3, 3>(kPos, kVel) = in.h * Eigen::Matrix3d::Identity();
+}
+
+/// The transition of a gap step that holds the bracketing samples' mean less the bias.
+inline void fillExactGapTransition23(const ImuStepInput & in, ExactImuStep23::Matrix & phi)
+{
+  fillExactGapTransition23(in, GapRateDerivatives{}, phi);
 }
 
 /// The gap step's noise: the gyro's white noise and the two biases' walks, by the same quadrature as a step with
@@ -412,6 +466,39 @@ inline void fillExactGapNoise23(const ImuStepInput & in, const ImuContinuousPsd 
     att.noalias() += weight * (gyro * psd.gyr.asDiagonal() * gyro.transpose());
     att.noalias() += weight * (walk * psd.b_gyr.asDiagonal() * walk.transpose());
     att_bg.noalias() -= weight * (walk * psd.b_gyr.asDiagonal());
+  }
+  qd.setZero();
+  qd.block<3, 3>(kRot, kRot) = 0.5 * (att + att.transpose());
+  qd.block<3, 3>(kRot, kGyroBias) = att_bg;
+  qd.block<3, 3>(kGyroBias, kRot) = att_bg.transpose();
+  qd.block<3, 3>(kGyroBias, kGyroBias) = in.h * psd.b_gyr.asDiagonal();
+  qd.block<3, 3>(kAccelBias, kAccelBias) = in.h * psd.b_acc.asDiagonal();
+}
+
+/// The noise of a gap step whose rate holds one gyro reading, w = A (reading - b_g) with A = reading_map (the identity
+/// for the reading itself, u u^T for its part about gravity, GapRateDerivatives): the reading's own error n, of
+/// covariance reading_cov (what its hold over all the steps that read it is charged per step,
+/// addSampledReadingNoise23()), is the same over the whole step and turns the attitude by h J_r(h w) A n, not as a
+/// white noise would; the gyro bias walks within the step and reaches the rate through rate.bias (the walk at tau,
+/// h - tau before the end); the biases walk.
+inline void fillExactHeldGapNoise23(const ImuStepInput & in,
+                                    const ImuContinuousPsd & psd,
+                                    const GapRateDerivatives & rate,
+                                    const Eigen::Matrix3d & reading_map,
+                                    const Eigen::Matrix3d & reading_cov,
+                                    ExactImuStep23::Matrix & qd)
+{
+  using namespace imu_step_detail;
+  const Eigen::Matrix3d carry = in.h * Turn(in.rate * in.h).right() * reading_map;
+  Eigen::Matrix3d att = carry * reading_cov * carry.transpose();
+  Eigen::Matrix3d att_bg = Eigen::Matrix3d::Zero();
+  for (const auto & rule : gaussLegendre4()) {
+    const double tau = 0.5 * in.h * (1.0 + rule[0]);
+    const double rest = in.h - tau;
+    const double weight = 0.5 * in.h * rule[1];
+    const Eigen::Matrix3d walk = rest * Turn(in.rate * rest).right() * rate.bias;
+    att.noalias() += weight * (walk * psd.b_gyr.asDiagonal() * walk.transpose());
+    att_bg.noalias() += weight * (walk * psd.b_gyr.asDiagonal());
   }
   qd.setZero();
   qd.block<3, 3>(kRot, kRot) = 0.5 * (att + att.transpose());

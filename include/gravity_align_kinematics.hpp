@@ -149,8 +149,9 @@ inline double legEdgeForwardVariance(const WheelFit & fit, double gain, bool var
 ///  - gyro_end_cov: the gyro endpoint's error, which reaches the velocity through the lever;
 ///  - structure(): the lever's and the mounting rotation's errors and the window-common bias of the legs' velocity
 ///    (per axis the declared wheel sigma beyond the edge's own).
-/// The gyro bias estimate's error is the filter's own and stays out. Invalid without a fit, an endpoint or a gain,
-/// and without any statement of noise unless the model allows none.
+/// The gyro bias estimate's error is the filter's own and stays out; the edge keeps the bias it was taken with, so a
+/// window's closure reads it at the bias it closes with (SpecificForceEdge::atGyroBias()). Invalid without a fit, an
+/// endpoint or a gain, and without any statement of noise unless the model allows none.
 inline SpecificForceEdge legSpecificForceEdge(const std::optional<WheelFit> & fit,
                                               const WheelAngularEndpoint & angular,
                                               std::optional<double> forward_gain,
@@ -194,12 +195,14 @@ inline SpecificForceEdge legSpecificForceEdge(const std::optional<WheelFit> & fi
   edge.lever_arm = model.lever_arm;
   edge.gyro_end_cov = angular.covariance;
   edge.rate_body = rate;
+  edge.gyro_bias = gyro_bias;
   edge.forward_vel_body = model.robot_to_imu * Eigen::Vector3d(gain * fit->v, 0.0, 0.0);
   edge.coherent_bias_root_imu = model.robot_to_imu * common_root.asDiagonal();
   edge.lever_sigma = model.lever_sigma;
   edge.mount_sigma = model.mount_sigma;
   edge.first_wheel_stamp_ns = fit->first_stamp_ns;
   edge.last_wheel_stamp_ns = fit->last_stamp_ns;
+  edge.first_imu_stamp_ns = angular.first_stamp_ns;
   edge.last_imu_stamp_ns = angular.last_stamp_ns;
   edge.has_leg_kinematics = true;
   edge.valid = edge.velocity.allFinite() && edge.covariance.allFinite() && edge.gyro_end_cov.allFinite() &&

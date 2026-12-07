@@ -42,6 +42,7 @@
 #include <cstdint>
 
 #include "covariance_reset.hpp"
+#include "imu_exact_discretization.hpp"
 
 namespace fast_lio
 {
@@ -94,23 +95,59 @@ zeroAccelerationInput(const Eigen::Matrix3d & R_wb, const Eigen::Vector3d & ba, 
   return ba - R_wb.transpose() * grav_w;
 }
 
-/// The gyro input for a stretch past the last IMU sample (no sample closes it): only the rotation about gravity is
-/// carried on. A walking or driving platform turns steadily but rocks about level, and a held roll/pitch rate of the
-/// gait (45 deg/s at 354.2 s on m20 0826) would tilt the state by degrees within one scan. The rate is split in the
-/// body frame after removing the bias the model subtracts again; a degenerate gravity or attitude returns the input.
+/// The rate of a stretch past the last IMU sample (no sample closes it): only the rotation about gravity is carried
+/// on. A walking or driving platform turns steadily but rocks about level, and a held roll/pitch rate of the gait
+/// (45 deg/s at 354.2 s on m20 0826) would tilt the state by degrees within one scan. The held reading less the bias,
+/// rho = gyro - b_g, is projected on the body's up, u = -R^T g / |g|: w_p = u u^T rho. w_p is a function of the state,
+/// and the step's transition takes its derivatives (fillExactGapTransition23): with M = (u^T rho) I + u rho^T,
+///   d w_p / d theta = M [u]x      (R Exp(theta) turns u by [u]x theta, the attitude's right perturbation)
+///   d w_p / d b_g   = -u u^T
+///   d w_p / d g     = -M R^T N / |g|   (N = d g / d delta_g, the gravity's tangent; |g| stays on S2)
+/// and the reading's own error n reaches it as u u^T n (reading_map). What the projection drops of the true rate is
+/// the gap's model error, which the gap prior adds once the gap closes (imuGapInflation: rate_rp_max and rate_yaw_max
+/// over its length). Invalid for a degenerate gravity or attitude or a non-finite reading.
+struct ProjectedGapRate
+{
+  bool valid = false;
+  Eigen::Vector3d rate = Eigen::Vector3d::Zero();  ///< rad/s, w_p, the bias removed
+  GapRateDerivatives derivatives;
+  Eigen::Matrix3d reading_map = Eigen::Matrix3d::Zero();  ///< u u^T
+};
+
+inline ProjectedGapRate projectedGapRate(const Eigen::Vector3d & gyro,
+                                         const Eigen::Vector3d & bg,
+                                         const Eigen::Matrix3d & R_wb,
+                                         const Eigen::Vector3d & grav_w,
+                                         const Eigen::Matrix<double, 3, 2> & gravity_tangent)
+{
+  ProjectedGapRate out;
+  const Eigen::Vector3d up_body = -(R_wb.transpose() * grav_w);
+  const double norm = up_body.norm();
+  if (!gyro.allFinite() || !bg.allFinite() || !up_body.allFinite() || !gravity_tangent.allFinite() || !(norm > 0.0)) {
+    return out;
+  }
+  const Eigen::Vector3d u = up_body / norm;
+  const Eigen::Vector3d rho = gyro - bg;
+  const double along = rho.dot(u);
+  const Eigen::Matrix3d m = along * Eigen::Matrix3d::Identity() + u * rho.transpose();
+  out.rate = along * u;
+  out.reading_map = u * u.transpose();
+  out.derivatives.attitude = m * imu_step_detail::skew(u);
+  out.derivatives.bias = -out.reading_map;
+  out.derivatives.gravity = -m * R_wb.transpose() * gravity_tangent / norm;
+  out.valid = true;
+  return out;
+}
+
+/// The gyro input of that stretch, the projected rate with the bias the model subtracts again added back; a
+/// degenerate gravity or attitude returns the input.
 inline Eigen::Vector3d rotationAboutGravityInput(const Eigen::Vector3d & gyro,
                                                  const Eigen::Vector3d & bg,
                                                  const Eigen::Matrix3d & R_wb,
                                                  const Eigen::Vector3d & grav_w)
 {
-  const Eigen::Vector3d up_body = -(R_wb.transpose() * grav_w);
-  const double norm = up_body.norm();
-  if (!gyro.allFinite() || !bg.allFinite() || !up_body.allFinite() || !(norm > 0.0)) {
-    return gyro;
-  }
-  const Eigen::Vector3d u = up_body / norm;
-  const Eigen::Vector3d rate = gyro - bg;
-  return rate.dot(u) * u + bg;
+  const ProjectedGapRate projected = projectedGapRate(gyro, bg, R_wb, grav_w, Eigen::Matrix<double, 3, 2>::Zero());
+  return projected.valid ? Eigen::Vector3d(projected.rate + bg) : gyro;
 }
 
 /// How a scan's tail, from the propagated time to the scan end, is integrated. The scan end falls into the IMU

@@ -4,14 +4,80 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <optional>
 #include <vector>
 
 #include "IMU_Processing.hpp"
 #include "imu_process_outcome.hpp"
+
+namespace
+{
+// Allocations of this thread while observed: around Process() alone, never around the scans' construction or gtest.
+thread_local bool observe_allocations = false;
+thread_local std::size_t allocations = 0;
+}  // namespace
+void * operator new(std::size_t size)
+{
+  if (observe_allocations)
+    ++allocations;
+  if (void * result = std::malloc(size ? size : 1))
+    return result;
+  throw std::bad_alloc();
+}
+void * operator new[](std::size_t size)
+{
+  return ::operator new(size);
+}
+void operator delete(void * ptr) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr) noexcept
+{
+  std::free(ptr);
+}
+void operator delete(void * ptr, std::size_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr, std::size_t) noexcept
+{
+  std::free(ptr);
+}
+void * operator new(std::size_t size, std::align_val_t alignment)
+{
+  if (observe_allocations)
+    ++allocations;
+  void * result = nullptr;
+  if (posix_memalign(&result, static_cast<std::size_t>(alignment), size ? size : 1) != 0)
+    throw std::bad_alloc();
+  return result;
+}
+void * operator new[](std::size_t size, std::align_val_t alignment)
+{
+  return ::operator new(size, alignment);
+}
+void operator delete(void * ptr, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete(void * ptr, std::size_t, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr, std::size_t, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
 
 TEST(ImuProcessOutcome, CoverageReanchorsCommitButMalformedCoverageDoesNot)
 {
@@ -195,22 +261,117 @@ FirstUpdate firstLidarUpdate(std::optional<double> start_bias_variance)
 }
 }  // namespace
 
-// Before any window the gyro's single-sample variance is its density over the nominal period; a still start
-// measures it, as the scatter of its samples.
-TEST(ImuStillStart, TheGyroSampleVarianceIsTheStartsScatter)
+// Before any window the gyro's single-sample variance is its density over the nominal period; a still start measures
+// the scatter of its samples, and a sample's variance is the larger of the two on each axis: the density's under a
+// scatter of 1 mrad/s, the scatter's under one of 20 mrad/s.
+TEST(ImuStillStart, TheGyroSampleVarianceIsTheDensitysOrTheStartsScatterWhicheverIsLarger)
 {
   ImuProcess fresh;
   fresh.set_gyr_cov(V3D::Constant(kGyroDensity));
-  EXPECT_EQ(fresh.gyroSampleVariance(), V3D::Constant(kGyroDensity / kPeriod));
+  const V3D nominal = V3D::Constant(kGyroDensity / kPeriod);
+  EXPECT_EQ(fresh.gyroSampleVariance(), nominal);
 
-  StillStart start(kScatter);
-  V3D mean = V3D::Zero();
-  for (const V3D & sample : start.window)
-    mean += sample / kStillSamples;
-  V3D scatter = V3D::Zero();
-  for (const V3D & sample : start.window)
-    scatter += (sample - mean).cwiseAbs2() / kStillSamples;
-  EXPECT_LT((start.process.gyroSampleVariance() - scatter).cwiseAbs().maxCoeff(), 1e-18);
+  for (const double amplitude : {kScatter, 0.02}) {
+    StillStart start(amplitude);
+    ASSERT_EQ(start.process.lastOutcome().reason, fast_lio::ImuProcessReason::kInitializationComplete) << amplitude;
+    V3D mean = V3D::Zero();
+    for (const V3D & sample : start.window)
+      mean += sample / kStillSamples;
+    V3D scatter = V3D::Zero();
+    for (const V3D & sample : start.window)
+      scatter += (sample - mean).cwiseAbs2() / kStillSamples;
+    if (amplitude == kScatter) {
+      EXPECT_LT(scatter.maxCoeff(), nominal.minCoeff());
+    } else {
+      EXPECT_GT(scatter.minCoeff(), nominal.maxCoeff());
+    }
+    EXPECT_LT((start.process.gyroSampleVariance() - scatter.cwiseMax(nominal)).cwiseAbs().maxCoeff(), 1e-18)
+      << amplitude;
+  }
+}
+
+// A scan's tail past its last sample holds the last pair's input over two steps, the pair's own and the stretch to
+// the scan's end: the filter charges both for the pair's hold over them (fast_lio::addSampledReadingNoise23(), hold 2).
+// Over a scan of twenty samples 5 ms apart at rest, from no covariance and with no bias walk, the attitude's charge is
+// 22 h q against an error of 20.5 h q (the pair's earlier sample is read over 1.5 h); charged one step's hold apiece it
+// would be 20 h q, under the error. With a sample 2.5 ms after the scan's end the tail reads that sample's pair, held
+// 7.5 ms over its 5 ms in the scan: 20.5 h q against 19.5 h q. The scan's effective gyro density, the largest support
+// of a sample times its variance, is 1.5 q and q.
+TEST(ImuStillStart, AScansTailIsChargedForThePairItHolds)
+{
+  for (const bool after_end : {false, true}) {
+    StillStart start(0.0);
+    start.process.set_gyr_bias_cov(V3D::Zero());
+    Filter::cov none = Filter::cov::Zero();
+    start.filter.change_P(none);
+    if (after_end) {
+      auto next = std::make_shared<sensor_msgs::msg::Imu>(*stillScan(start.next_scan, 0.0).imu.back());
+      const double stamp = kStart + (start.next_scan + 1) * kScanPeriod + 0.5 * kPeriod;
+      next->header.stamp = rclcpp::Time(static_cast<int64_t>(std::llround(stamp * 1e9)));
+      start.process.setFrameTailImu(next);
+    }
+    ASSERT_TRUE(start.propagate(0.0)) << after_end;
+    const double h_q = kPeriod * kGyroDensity;
+    const double charged = (after_end ? 20.5 : 22.0) * h_q;
+    const double error = (after_end ? 19.5 : 20.5) * h_q;
+    const M3D attitude = start.filter.get_P().block<3, 3>(kRotation, kRotation);
+    EXPECT_LT((attitude - charged * M3D::Identity()).cwiseAbs().maxCoeff(), 1e-9 * charged) << after_end;
+    EXPECT_GT(charged, error);
+    if (!after_end) {
+      EXPECT_LT(20.0 * h_q, error);
+    }
+    const double effective = (after_end ? 1.0 : 1.5) * kGyroDensity;
+    EXPECT_LT((start.process.scanEffectiveGyrPsd() - V3D::Constant(effective)).cwiseAbs().maxCoeff(), 1e-9 * effective)
+      << after_end;
+  }
+}
+
+// The production entry allocates nothing once its scratch has grown to the scans it sees: Process() over scans no
+// larger than the ones before (a hundred points, twenty IMU samples) takes the prediction, the specific-force window,
+// the deskew and the export's records through their kept capacity. A larger scan grows the scratch once, and the scans
+// after it allocate nothing again.
+TEST(ImuHotPath, ProcessAllocatesNothingOnceItsScratchHasGrown)
+{
+  StillStart start(0.0);
+  const auto scanOf = [](int index, int points) {
+    MeasureGroup scan = stillScan(index, 0.0);
+    for (int i = 1; i < points; ++i) {
+      PointType point{};
+      point.x = 1.0f + 0.01f * static_cast<float>(i);
+      point.y = 0.5f;
+      point.curvature = static_cast<float>(100.0 * i / points);  // ms after the scan's start
+      scan.lidar->push_back(point);
+    }
+    return scan;
+  };
+  const auto observe = [&start](const std::vector<MeasureGroup> & scans) {
+    std::size_t counted = 0;
+    for (const MeasureGroup & scan : scans) {
+      allocations = 0;
+      observe_allocations = true;
+      const bool processed = start.process.Process(scan, start.filter, start.output);
+      observe_allocations = false;
+      EXPECT_TRUE(processed);
+      counted += allocations;
+    }
+    return counted;
+  };
+  std::vector<MeasureGroup> warm;
+  for (int k = 0; k < 2; ++k)
+    warm.push_back(scanOf(start.next_scan++, 100));
+  observe(warm);
+  std::vector<MeasureGroup> steady;
+  for (int k = 0; k < 10; ++k)
+    steady.push_back(scanOf(start.next_scan++, 100));
+  EXPECT_EQ(observe(steady), 0u);
+
+  std::vector<MeasureGroup> larger{scanOf(start.next_scan++, 400)};
+  EXPECT_GT(observe(larger), 0u);
+  std::vector<MeasureGroup> after;
+  for (int k = 0; k < 5; ++k)
+    after.push_back(scanOf(start.next_scan++, 400));
+  EXPECT_EQ(observe(after), 0u);
+  EXPECT_EQ(start.output->size(), 400u);
 }
 
 // A still start knows the gyro bias as well as its window's mean does: the rate noise averaged over the span T, the

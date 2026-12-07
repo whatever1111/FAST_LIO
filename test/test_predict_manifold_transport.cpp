@@ -6,6 +6,8 @@
 // The oracle differentiates that map by central differences through the manifold's own boxplus, oplus and
 // boxminus, so it shares no expression with the filter's analytic transition. The prior is dense, anisotropic and
 // correlated across components: a covariance that is not carried through the step's rotation differs from J P J^T.
+#include <Eigen/Eigenvalues>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,6 +20,7 @@
 
 #include "export_imu_substep.hpp"
 #include "imu_exact_discretization.hpp"
+#include "imu_gap_prior.hpp"
 #include "imu_specific_force_window.hpp"
 #include "scan_coherent_pose_noise.hpp"
 #include "stationary_gravity_rows.hpp"
@@ -631,6 +634,168 @@ TEST(ExactImuDiscretization, TheFilterTakesThePairItKeepsForTheExport)
 
 namespace
 {
+// A step whose input is the mean of samples `head` and `tail` held over it, `hold` the time that pair's input is held
+// over all its steps per this step's length.
+struct SampledStep
+{
+  fast_lio::ImuStepInput in;
+  int head = 0;
+  int tail = 0;
+  double hold = 1.0;
+};
+
+// A run of such steps from no covariance, each sample's readings of the covariances given: what the sampling model
+// charges (fast_lio::addSampledReadingNoise23(), the biases' walks left out), and the error's own covariance, each
+// sample's reading error carried by every step that reads it: x+ = Phi x + B (n_head + n_tail) / 2, B the
+// transition's bias columns but for the biases' own rows.
+struct SampledRun
+{
+  Cov reported = Cov::Zero();
+  Cov truth = Cov::Zero();
+};
+
+SampledRun sampledRun(const std::vector<SampledStep> & steps,
+                      int samples,
+                      const Eigen::Matrix3d & gyro_cov,
+                      const Eigen::Matrix3d & force_cov)
+{
+  using Carried = Eigen::Matrix<double, state_ikfom::DOF, 6>;
+  constexpr int kGyroBias = 15;
+  constexpr int kAccelBias = 18;
+  SampledRun run;
+  std::vector<Carried, Eigen::aligned_allocator<Carried>> carried(static_cast<std::size_t>(samples), Carried::Zero());
+  for (const SampledStep & s : steps) {
+    fast_lio::ExactImuStep23 step;
+    fast_lio::fillExactImuTransition23(s.in, step.phi);
+    step.qd.setZero();
+    fast_lio::addSampledReadingNoise23(step.phi, 2.0 * gyro_cov, 2.0 * force_cov, s.hold, step.qd);
+    run.reported = (step.phi * run.reported * step.phi.transpose() + step.qd).eval();
+    Carried input;
+    input.leftCols<3>() = step.phi.middleCols<3>(kGyroBias);
+    input.rightCols<3>() = step.phi.middleCols<3>(kAccelBias);
+    input.middleRows<3>(kGyroBias).setZero();
+    input.middleRows<3>(kAccelBias).setZero();
+    for (Carried & sample : carried)
+      sample = (step.phi * sample).eval();
+    carried[static_cast<std::size_t>(s.head)] += 0.5 * input;
+    carried[static_cast<std::size_t>(s.tail)] += 0.5 * input;
+  }
+  Eigen::Matrix<double, 6, 6> reading = Eigen::Matrix<double, 6, 6>::Zero();
+  reading.topLeftCorner<3, 3>() = gyro_cov;
+  reading.bottomRightCorner<3, 3>() = force_cov;
+  for (const Carried & sample : carried)
+    run.truth += sample * reading * sample.transpose();
+  return run;
+}
+
+double leastEigenvalue(const Cov & m)
+{
+  return Eigen::SelfAdjointEigenSolver<Cov>(0.5 * (m + m.transpose()), Eigen::EigenvaluesOnly).eigenvalues().minCoeff();
+}
+}  // namespace
+
+// The readings' own errors under the sampling model: a step's input is the mean of two samples held over it, every
+// sample is read by two pairs, and the filter charges each step for both its samples as if each were held over all the
+// pair's steps twice (Cauchy-Schwarz): a bound on whatever the steps make of them together.
+//  - At the nominal period the attitude's and the velocity's charge is the density's, h q: no doubling.
+//  - 20 Hz, each sample with the nominal 5 ms period's variance: one step errs by 0.25 q and is charged 0.5 q; twenty
+//    steps err by 9.75 q and are charged 10 q.
+//  - A pair a scan's end splits into two steps (hold 2) is charged as the whole step.
+//  - A tail held past its last sample: samples 2.5 ms apart (q / h each), the last pair held one step past its later
+//    sample. Charged one step's hold apiece, the steps would claim 0.0075 q against the 0.00875 q they err by; charged
+//    the pair's hold over both its steps (2), 0.0125 q.
+// Whatever the motion, the charge bounds the error: what the steps report less the error's covariance is positive
+// semidefinite.
+TEST(ExactImuDiscretization, TheSampledReadingNoiseBoundsTheSamplesErrorsWhateverTheirSpacing)
+{
+  constexpr double kNominal = 0.005;
+  constexpr double kSparse = 0.05;
+  constexpr double kDense = 0.0025;
+  const double q = 2.5e-7;
+  const double q_a = 2.3e-5;
+  const Eigen::Matrix3d identity = Eigen::Matrix3d::Identity();
+  const auto still = [](double h) {
+    fast_lio::ImuStepInput in;
+    in.h = h;
+    return in;
+  };
+  const auto turning = [](double h) {
+    fast_lio::ImuStepInput in;
+    in.h = h;
+    in.rotation = Eigen::AngleAxisd(0.4, Eigen::Vector3d(1.0, -2.0, 3.0).normalized()).toRotationMatrix();
+    in.rate = Eigen::Vector3d(0.3, -0.2, 0.5);
+    in.specific_force = Eigen::Vector3d(0.5, -0.3, 9.6);
+    return in;
+  };
+
+  fast_lio::ExactImuStep23 nominal;
+  fast_lio::fillExactImuTransition23(still(kNominal), nominal.phi);
+  fast_lio::addSampledReadingNoise23(
+    nominal.phi, 2.0 * (q / kNominal) * identity, 2.0 * (q_a / kNominal) * identity, 1.0, nominal.qd);
+  fast_lio::ImuContinuousPsd density;
+  density.gyr.setConstant(q);
+  density.acc.setConstant(q_a);
+  fast_lio::ExactImuStep23 white;
+  fast_lio::fillExactImuNoise23(still(kNominal), density, white.qd);
+  for (const int block : {kRotError, kVelError}) {
+    const double expected = (block == kRotError ? q : q_a) * kNominal;
+    EXPECT_LT((nominal.qd.block<3, 3>(block, block) - expected * identity).cwiseAbs().maxCoeff(), 1e-12 * expected);
+    EXPECT_LT((white.qd.block<3, 3>(block, block) - expected * identity).cwiseAbs().maxCoeff(), 1e-12 * expected);
+  }
+
+  const Eigen::Matrix3d gyro_cov = (q / kNominal) * identity;
+  const Eigen::Matrix3d force_cov = (q_a / kNominal) * identity;
+  for (const bool turns : {false, true}) {
+    const auto input = [&](double h) {
+      return turns ? turning(h) : still(h);
+    };
+    std::vector<SampledStep> sparse;
+    std::vector<SampledStep> split;
+    for (int k = 0; k < 20; ++k) {
+      sparse.push_back({input(kSparse), k, k + 1, 1.0});
+      split.push_back({input(0.5 * kSparse), k, k + 1, 2.0});
+      split.push_back({input(0.5 * kSparse), k, k + 1, 2.0});
+    }
+    const SampledRun one = sampledRun({sparse.front()}, 2, gyro_cov, force_cov);
+    const SampledRun twenty = sampledRun(sparse, 21, gyro_cov, force_cov);
+    const SampledRun halves = sampledRun(split, 21, gyro_cov, force_cov);
+    const Eigen::Matrix3d dense_gyro = (q / kDense) * identity;
+    const Eigen::Matrix3d dense_force = (q_a / kDense) * identity;
+    const auto tail = [&](double hold) {
+      return sampledRun({{input(kDense), 0, 1, 1.0}, {input(kDense), 1, 2, hold}, {input(kDense), 1, 2, hold}},
+                        3,
+                        dense_gyro,
+                        dense_force);
+    };
+    const SampledRun naive = tail(1.0);
+    const SampledRun held = tail(2.0);
+    for (const SampledRun * run : {&one, &twenty, &halves, &held}) {
+      const double scale = run->truth.cwiseAbs().maxCoeff();
+      EXPECT_GE(leastEigenvalue(run->reported - run->truth), -1e-12 * scale) << turns;
+    }
+    if (turns)
+      continue;
+    // At rest the halves are the whole step: the same error, and the same charge on the attitude and the velocity.
+    EXPECT_LT((halves.truth - twenty.truth).cwiseAbs().maxCoeff(), 1e-12 * twenty.truth.cwiseAbs().maxCoeff());
+    for (const int block : {kRotError, kVelError}) {
+      const double difference = (halves.reported - twenty.reported).block<3, 3>(block, block).cwiseAbs().maxCoeff();
+      const double charge = twenty.reported.block<3, 3>(block, block).cwiseAbs().maxCoeff();
+      EXPECT_LT(difference, 1e-12 * charge);
+    }
+    EXPECT_NEAR(one.truth(kRotError, kRotError), 0.25 * q, 1e-12 * q);
+    EXPECT_NEAR(one.reported(kRotError, kRotError), 0.5 * q, 1e-12 * q);
+    EXPECT_NEAR(twenty.truth(kRotError, kRotError), 9.75 * q, 1e-12 * q);
+    EXPECT_NEAR(twenty.reported(kRotError, kRotError), 10.0 * q, 1e-12 * q);
+    EXPECT_NEAR(halves.truth(kRotError, kRotError), 9.75 * q, 1e-12 * q);
+    EXPECT_NEAR(held.truth(kRotError, kRotError), 0.00875 * q, 1e-12 * q);
+    EXPECT_NEAR(naive.reported(kRotError, kRotError), 0.0075 * q, 1e-12 * q);
+    EXPECT_NEAR(held.reported(kRotError, kRotError), 0.0125 * q, 1e-12 * q);
+    EXPECT_LT(naive.reported(kRotError, kRotError), naive.truth(kRotError, kRotError));
+  }
+}
+
+namespace
+{
 // The state after a gap step, in closed form, as ImuProcess::predictStep hands it to the filter.
 state_ikfom gapStep(const state_ikfom & state, const input_ikfom & input, double h)
 {
@@ -669,6 +834,71 @@ TEST(ExactGapDiscretization, TheTransitionIsTheGapStepsDerivativeOverTheFiltersT
   fast_lio::ExactImuStep23::Matrix phi;
   fast_lio::fillExactGapTransition23(stepInput(before, input, kH), phi);
   EXPECT_LT((phi - numerical).cwiseAbs().maxCoeff(), 1e-9);
+}
+
+namespace
+{
+// A stretch past the last sample, its rate the held reading's part about the body's up at this state
+// (fast_lio::projectedGapRate()), with the rate's derivatives over the state.
+fast_lio::ProjectedGapRate projectedRate(const state_ikfom & state, const Eigen::Vector3d & gyro, double h)
+{
+  const fast_lio::ImuStepInput in = stepInput(state, turningInput(), h);
+  return fast_lio::projectedGapRate(gyro, state.bg, in.rotation, state.grav.get_vect(), in.gravity_tangent);
+}
+
+state_ikfom projectedGapStep(const state_ikfom & state, const Eigen::Vector3d & gyro, double h)
+{
+  fast_lio::ImuStepInput in = stepInput(state, turningInput(), h);
+  in.rate = projectedRate(state, gyro, h).rate;
+  const fast_lio::ImuNominalStep nominal = fast_lio::propagateExactGapNominal(in, state.pos, state.vel);
+  state_ikfom next = state;
+  next.rot = state.rot * SO3::exp(nominal.turn);
+  next.vel = nominal.velocity;
+  next.pos = nominal.position;
+  return next;
+}
+}  // namespace
+
+// Past the last sample only the held reading's rate about the body's up carries on, w_p = u u^T (gyro - b_g) with
+// u = -R^T g / |g|: a rate that moves with the attitude, the gyro bias and the gravity. Its step's transition takes
+// those derivatives (fast_lio::projectedGapRate()), and every column of it is the step's derivative over the filter's
+// tangent. Without them, as for a rate that does not depend on the state, the attitude's and the gravity's columns
+// are off by what the projection turns.
+TEST(ExactGapDiscretization, AProjectedRatesTransitionIsTheStepsDerivativeOverTheFiltersTangent)
+{
+  constexpr double kH = 0.05;
+  const state_ikfom before = initialState();
+  const Eigen::Vector3d gyro = Eigen::Vector3d(turningInput().gyro);
+  const state_ikfom after = projectedGapStep(before, gyro, kH);
+  Cov numerical;
+  for (int col = 0; col < numerical.cols(); ++col) {
+    state_ikfom plus_state = before;
+    state_ikfom minus_state = before;
+    plus_state.boxplus(Delta(kStep * Delta::Unit(col)));
+    minus_state.boxplus(Delta(-kStep * Delta::Unit(col)));
+    Delta plus;
+    Delta minus;
+    projectedGapStep(plus_state, gyro, kH).boxminus(plus, after);
+    projectedGapStep(minus_state, gyro, kH).boxminus(minus, after);
+    numerical.col(col) = (plus - minus) / (2.0 * kStep);
+  }
+  const fast_lio::ProjectedGapRate projected = projectedRate(before, gyro, kH);
+  ASSERT_TRUE(projected.valid);
+  fast_lio::ImuStepInput in = stepInput(before, turningInput(), kH);
+  in.rate = projected.rate;
+  fast_lio::ExactImuStep23::Matrix phi;
+  fast_lio::fillExactGapTransition23(in, projected.derivatives, phi);
+  EXPECT_LT((phi - numerical).cwiseAbs().maxCoeff(), 1e-9);
+
+  fast_lio::GapRateDerivatives bias_only;
+  bias_only.bias = projected.derivatives.bias;
+  fast_lio::ExactImuStep23::Matrix held;
+  fast_lio::fillExactGapTransition23(in, bias_only, held);
+  const fast_lio::ExactImuStep23::Matrix missed = held - numerical;
+  const double missed_turn = missed.block<3, 3>(kRotError, kRotError).cwiseAbs().maxCoeff();
+  const double missed_gravity = missed.block<3, 2>(kRotError, kGravityError).cwiseAbs().maxCoeff();
+  EXPECT_GT(missed_turn, 1e-3);
+  EXPECT_GT(missed_gravity, 1e-3);
 }
 
 // The gap step's noise is the gyro's white noise and the two biases' walks alone: no accelerometer reading exists to
@@ -1084,14 +1314,17 @@ bool dependentUpdate(Filter & filter,
 // The IMU's hot path allocates nothing: the prediction steps as ImuProcess::predictStep takes them, gap steps among
 // them, with the gravity window, the scan's deskew summary and knots and the export's records following each step,
 // and the window's closures with their levelling and zero-rate updates. Ten scans of twenty 5 ms steps of a body
-// turning slowly in place; the export's records and the knots keep their capacity from scan to scan.
+// turning slowly in place; the export's records and the knots keep their capacity from scan to scan. A window at rest
+// starts again past the last sample its predecessor read, a step after the closure: 59 steps of the next three scans
+// span the window.
 TEST(ImuHotPath, PredictionStepsAndTheWindowsClosuresAllocateNothing)
 {
   constexpr int kScans = 10;
   constexpr int kStepsPerScan = 20;
   constexpr int kGapSteps = 5;
   constexpr double kH = 0.005;
-  constexpr double kWindowSpan = 0.3;
+  constexpr double kWindowSpan = 0.29;
+  constexpr std::int64_t kPeriodNs = 5000000;
   Filter filter;
   std::array<double, state_ikfom::DOF> epsilon;
   epsilon.fill(0.001);
@@ -1145,21 +1378,31 @@ TEST(ImuHotPath, PredictionStepsAndTheWindowsClosuresAllocateNothing)
       const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
       gravity_direction.S2_Mx(in.gravity_tangent, no_step);
       const Eigen::Vector3d gravity = gravity_direction.get_vect();
+      const std::int64_t sample = scan * kStepsPerScan + k;
+      fast_lio::ImuSamplePair pair;
+      pair.head.stamp_ns = sample * kPeriodNs;
+      pair.tail.stamp_ns = (sample + 1) * kPeriodNs;
+      pair.head.gyro_cov = pair.tail.gyro_cov = fast_lio::nominalReadingCovariance(psd.gyr, kH);
+      pair.head.force_cov = pair.tail.force_cov = fast_lio::nominalReadingCovariance(psd.acc, kH);
+      const fast_lio::ImuContinuousPsd walks{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), psd.b_gyr, psd.b_acc};
       fast_lio::ImuNominalStep nominal;
       if (scan == 0 && k < kGapSteps) {
         fast_lio::fillExactGapTransition23(in, step.phi);
-        fast_lio::fillExactGapNoise23(in, psd, step.qd);
+        fast_lio::fillExactHeldGapNoise23(
+          in, walks, fast_lio::GapRateDerivatives{}, Eigen::Matrix3d::Identity(), pair.head.gyro_cov, step.qd);
         nominal = fast_lio::propagateExactGapNominal(in, before.pos, before.vel);
-        window.onGapStep();
+        window.onGapStep(pair);
         deskew.addGapStep(psd.gyr, in.rate, kH, in.rotation.transpose() * gravity);
         knots.push_back(fast_lio::DeskewSegment{});
       } else {
         const Eigen::Vector3d acc = -(in.rotation.transpose() * gravity) + Eigen::Vector3d(before.ba);
         in.specific_force = acc - before.ba;
         fast_lio::fillExactImuTransition23(in, step.phi);
-        fast_lio::fillExactImuNoise23(in, psd, step.qd);
+        fast_lio::fillExactImuNoise23(in, walks, step.qd);
+        fast_lio::addSampledReadingNoise23(
+          step.phi, pair.head.gyro_cov + pair.tail.gyro_cov, pair.head.force_cov + pair.tail.force_cov, 1.0, step.qd);
         nominal = fast_lio::propagateExactImuNominal(in, before.pos, before.vel, gravity);
-        window.accumulateSubstep(in, gyro, acc, psd, step.phi, step.qd);
+        window.accumulateSubstep(in, pair, gyro, acc, psd, step.phi, step.qd);
         deskew.addStep(psd.gyr, in.rate, kH, in.specific_force);
         knots.push_back(fast_lio::DeskewSegment(in.rotation, in.rate, in.specific_force, gravity));
       }

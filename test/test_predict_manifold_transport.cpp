@@ -13,6 +13,7 @@
 #include <iterator>
 
 #include "imu_exact_discretization.hpp"
+#include "scan_coherent_pose_noise.hpp"
 #include "use-ikfom.hpp"
 
 namespace
@@ -428,4 +429,97 @@ TEST(ExactImuDiscretization, TheFilterTakesThePairItKeepsForTheExport)
   Delta state_error;
   filter.get_x().boxminus(state_error, propagate(before, Delta::Zero(), input, kDt, get_f));
   EXPECT_LT(state_error.cwiseAbs().maxCoeff(), 1e-12);
+}
+
+// Strategy D oscillatory moments vanish identically at rest and under any constant angular velocity or constant
+// vertical acceleration, match exact piecewise-linear integration under gait oscillation, and remain strictly PSD.
+TEST(ScanDeskewSummaryStrategyD, OscillatoryMomentsVanishAtRestAndSteadyTurnAndMatchExactIntegral)
+{
+  constexpr double kDt = 0.005;
+  constexpr int kSteps = 20;  // 0.1 s scan
+
+  // 1. Rest: identically zero.
+  fast_lio::ScanDeskewSummary rest;
+  for (int k = 0; k < kSteps; ++k) {
+    rest.addStep(Eigen::Matrix3d::Zero(), Eigen::Vector3d::Zero(), kDt, Eigen::Vector3d(0.0, 0.0, 9.81));
+  }
+  EXPECT_LT(rest.oscillatoryRotCov().cwiseAbs().maxCoeff(), 1e-15);
+  EXPECT_EQ(rest.verticalVelocityVibrationVariance(), 0.0);
+
+  // 2. Arbitrary constant turn rate + constant specific force: invariant (exact zero to roundoff, PSD).
+  fast_lio::ScanDeskewSummary steady;
+  const Eigen::Vector3d steady_rate(10.0, -20.0, 30.0);
+  const Eigen::Vector3d steady_force(1.2, -0.7, 9.81);
+  for (int k = 0; k < kSteps; ++k) {
+    steady.addStep(Eigen::Matrix3d::Zero(), steady_rate, kDt, steady_force);
+  }
+  const Eigen::Matrix3d steady_cov = steady.oscillatoryRotCov();
+  EXPECT_LT(steady_cov.cwiseAbs().maxCoeff(), 1e-13);
+  const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> steady_eig(steady_cov, Eigen::EigenvaluesOnly);
+  EXPECT_GE(steady_eig.eigenvalues()(0), 0.0);
+  EXPECT_LT(steady.verticalVelocityVibrationVariance(), 1e-13);
+
+  // 3. Gait oscillation superposed on a constant turn rate: must match direct numerical Simpson integral of the
+  // detrended piecewise-linear trajectories delta_theta_tilde(t) and delta_vz_tilde(t) to machine precision, and be
+  // invariant to adding a constant rate offset.
+  fast_lio::ScanDeskewSummary osc_only;
+  fast_lio::ScanDeskewSummary osc_plus_turn;
+  const Eigen::Vector3d turn_offset(0.15, -0.25, 0.8);
+  std::vector<Eigen::Vector3d> rates;
+  std::vector<double> fzs;
+  for (int k = 0; k < kSteps; ++k) {
+    const double t_mid = (static_cast<double>(k) + 0.5) * kDt;
+    const Eigen::Vector3d w_osc(0.12 * std::sin(2.0 * M_PI * 25.0 * t_mid),
+                                0.09 * std::cos(2.0 * M_PI * 35.0 * t_mid),
+                                0.04 * std::sin(2.0 * M_PI * 15.0 * t_mid));
+    const double fz = 9.81 + 2.5 * std::sin(2.0 * M_PI * 20.0 * t_mid);
+    rates.push_back(w_osc);
+    fzs.push_back(fz);
+    osc_only.addStep(Eigen::Matrix3d::Zero(), w_osc, kDt, Eigen::Vector3d(0.0, 0.0, fz));
+    osc_plus_turn.addStep(Eigen::Matrix3d::Zero(), w_osc + turn_offset, kDt, Eigen::Vector3d(0.0, 0.0, fz));
+  }
+
+  // Direct oracle: integrate piecewise-linear Theta(t) - (t/T)*Theta(T) with fine quadrature on each step.
+  const double T = kSteps * kDt;
+  Eigen::Vector3d theta_total = Eigen::Vector3d::Zero();
+  double vz_total = 0.0;
+  for (int k = 0; k < kSteps; ++k) {
+    theta_total += kDt * rates[static_cast<std::size_t>(k)];
+    vz_total += kDt * fzs[static_cast<std::size_t>(k)];
+  }
+  const Eigen::Vector3d w_mean = theta_total / T;
+  const double fz_mean = vz_total / T;
+  Eigen::Matrix3d oracle_rot = Eigen::Matrix3d::Zero();
+  double oracle_vz = 0.0;
+  Eigen::Vector3d th = Eigen::Vector3d::Zero();
+  double vz = 0.0;
+  for (int k = 0; k < kSteps; ++k) {
+    const Eigen::Vector3d dw = rates[static_cast<std::size_t>(k)] - w_mean;
+    const double dfz = fzs[static_cast<std::size_t>(k)] - fz_mean;
+    const Eigen::Vector3d th_m = th + 0.5 * kDt * dw;
+    const Eigen::Vector3d th_1 = th + kDt * dw;
+    oracle_rot += (kDt / 6.0) * (th * th.transpose() + 4.0 * th_m * th_m.transpose() + th_1 * th_1.transpose());
+    const double vz_m = vz + 0.5 * kDt * dfz;
+    const double vz_1 = vz + kDt * dfz;
+    oracle_vz += (kDt / 6.0) * (vz * vz + 4.0 * vz_m * vz_m + vz_1 * vz_1);
+    th = th_1;
+    vz = vz_1;
+  }
+  oracle_rot /= T;
+  oracle_vz /= T;
+
+  const Eigen::Matrix3d actual_rot = osc_only.oscillatoryRotCov();
+  const Eigen::Matrix3d shifted_rot = osc_plus_turn.oscillatoryRotCov();
+  ASSERT_GT(oracle_rot.trace(), 1e-8);
+  ASSERT_GT(oracle_vz, 1e-5);
+  EXPECT_LT((actual_rot - oracle_rot).cwiseAbs().maxCoeff(), 1e-15);
+  EXPECT_LT((shifted_rot - oracle_rot).cwiseAbs().maxCoeff(), 1e-14);
+  EXPECT_NEAR(osc_only.verticalVelocityVibrationVariance(), oracle_vz, 1e-15);
+
+  // Adding oscillatory_rot_cov into computeScanCoherentRotCov adds it directly with zero scaling factor.
+  const Eigen::Matrix3d base =
+    fast_lio::computeScanCoherentRotCov(1e-3, Eigen::Matrix3d::Zero(), 1e-3, Eigen::Vector3d::Zero(), 0.0);
+  const Eigen::Matrix3d with_vib =
+    fast_lio::computeScanCoherentRotCov(1e-3, Eigen::Matrix3d::Zero(), 1e-3, Eigen::Vector3d::Zero(), 0.0, actual_rot);
+  EXPECT_LT(((with_vib - base) - actual_rot).cwiseAbs().maxCoeff(), 1e-16);
 }

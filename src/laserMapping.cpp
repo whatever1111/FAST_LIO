@@ -5987,11 +5987,10 @@ private:
   }
 
   // The levelling update of a closed window: the direction of its net force against the one the state predicts,
-  // J b_a − Rᵀg (specificForceRows). At rest the update holds the attitude, the accelerometer bias and the
-  // gravity's direction against it together: one window cannot tell a tilt from a bias across the vertical, and
-  // the covariance says so; heading lies in the null space. Under way the gait is in the window as well, so the
-  // update corrects the others alone: the bias's and the gravity's rows of its gain are zero while its innovation
-  // still counts their uncertainty (a consider update). A vertical more than 30 degrees off the filter's is none.
+  // J b_a − Rᵀg (specificForceRows). Rest and motion obey the same unified Bayesian observation model: the window's
+  // exact variance (static floor + white accel noise + edge-velocity variance) continuously scales the Kalman gain on
+  // attitude, accelerometer bias and gravity together, allowing heading changes under way to separate b_a from g
+  // rather than ratcheting them in a static-only branch. A vertical more than 30 degrees off the filter's is none.
   void levelToSpecificForce(const fast_lio::FrontendParams & p, const fast_lio::SpecificForceClosure & closure)
   {
     constexpr double kMaxChord = 0.5;  // |up − h| of a 30 degree angle
@@ -6006,14 +6005,7 @@ private:
     Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
     if (p.kalman_channel_diag_en)
       covarianceBefore = kf.get_P();
-    if (closure.all_static) {
-      kf.update_simple(H, closure.up - model.predicted, R_diag, recorded);
-    } else {
-      Eigen::Matrix<double, 23, 1> gain_rows = Eigen::Matrix<double, 23, 1>::Ones();
-      gain_rows.segment<3>(decltype(state_ikfom::ba)::IDX).setZero();
-      gain_rows.segment<2>(decltype(state_ikfom::grav)::IDX).setZero();
-      kf.update_simple_consider(H, closure.up - model.predicted, R_diag, gain_rows, recorded);
-    }
+    kf.update_simple(H, closure.up - model.predicted, R_diag, recorded);
     state_point = kf.get_x();
     if (degeneracy_debug && closure.all_static) {
       const V3D deul = SO3ToEuler(state_point.rot) - SO3ToEuler(before.rot);

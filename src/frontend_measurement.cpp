@@ -968,11 +968,12 @@ Eigen::Matrix<double, 6, 6> scanSharedPoseError(const FrontendParams & params,
   const ScanDeskewSummary & deskew = inputs.scan_deskew;
   const M3D to_body = state.rot.toRotationMatrix().transpose();
   const M3D body_velocity = to_body * inputs.prior_covariance.block<3, 3>(kVelocity, kVelocity) * to_body.transpose();
-  const double shear = deskewShearVariance(deskew.duration, telemetry.lidar_rot_obs_rp_min, rows, body_velocity(2, 2));
+  const double vz_var = body_velocity(2, 2) + deskew.verticalVelocityVibrationVariance();
+  const double shear = deskewShearVariance(deskew.duration, telemetry.lidar_rot_obs_rp_min, rows, vz_var);
   const double tau = params.fe_calibration_ledger.present ? params.fe_calibration_ledger.tau_s : 0.0;
   Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
-  shared.bottomRightCorner<3, 3>() =
-    computeScanCoherentRotCov(params.lidar_noise.alpha_bin_rad, deskew.rot_noise, tau, deskew.rateChange(), shear);
+  shared.bottomRightCorner<3, 3>() = computeScanCoherentRotCov(
+    params.lidar_noise.alpha_bin_rad, deskew.rot_noise, tau, deskew.rateChange(), shear, deskew.oscillatoryRotCov());
   return shared;
 }
 

@@ -307,7 +307,7 @@ private:
     const fast_lio::ExactImuStep23 step =
       fast_lio::computeExactImuDiscretization(step_in, {cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc});
     specific_force_window_.accumulateSubstep(step_in.rate, V3D(in.gyro), V3D(in.acc), dt);
-    scan_deskew_.addStep(step.qd.block<3, 3>(3, 3), step_in.rate, dt);
+    scan_deskew_.addStep(step.qd.block<3, 3>(3, 3), step_in.rate, dt, step_in.specific_force);
     kf_state.predict_exact_step(dt, in, step.phi, step.qd);
     const state_ikfom & state = kf_state.get_x();
     const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};

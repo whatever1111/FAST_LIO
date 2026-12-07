@@ -907,3 +907,100 @@ TEST(ImuSpecificForceWindow, AWalkingWindowConsidersTheBiasAndTheGravity)
   const Eigen::Matrix2d gravity_after = filter.get_P().block<2, 2>(kGravity, kGravity);
   EXPECT_LT((gravity_after - prior.block<2, 2>(kGravity, kGravity)).cwiseAbs().maxCoeff(), 1e-16);
 }
+
+// Unified closure continuity: resting, transition (resting->moving), and moving windows obey one exact physical
+// variance and magnitude gate with no discontinuous 3x jump across the static/moving boundary.
+TEST(ImuSpecificForceWindow, UnifiedEdgeVarianceAndMagnitudeGateAreContinuousAcrossRestAndMotion)
+{
+  constexpr double kStaticSigma = 0.0008;
+  constexpr double kAccPsd = 2.3e-5;
+  constexpr double kAccelTol = 0.05;
+  SpecificForceWindowParams params;
+  params.accel_tol = kAccelTol;
+  params.noise_static = kStaticSigma;
+  params.acc_psd = kAccPsd;
+  params.lin_accel_comp = true;
+
+  const auto closeWithEdges = [&](const SpecificForceEdge & start,
+                                  const SpecificForceEdge & end,
+                                  bool all_static,
+                                  double force_scale) -> SpecificForceClosure {
+    ImuSpecificForceWindow window;
+    window.restart(start);
+    window.openScan();
+    for (int k = 0; k < kWindowSteps; ++k) {
+      window.accumulateSubstep(kZero, kZero, Eigen::Vector3d(0.0, 0.0, force_scale * fast_lio::G_m_s2), kDt);
+    }
+    window.noteScan(all_static);
+    return window.evaluateClosure(end, params);
+  };
+
+  const double base_var = kStaticSigma * kStaticSigma + kAccPsd / (fast_lio::G_m_s2 * fast_lio::G_m_s2);
+  const double one_edge_var = kEdgeVariance / (fast_lio::G_m_s2 * fast_lio::G_m_s2);
+
+  const SpecificForceClosure rest = closeWithEdges(fast_lio::restingEdge(), fast_lio::restingEdge(), true, 1.0);
+  const SpecificForceClosure trans = closeWithEdges(fast_lio::restingEdge(), {kZero, kEdgeVariance, true}, false, 1.0);
+  const SpecificForceClosure moving =
+    closeWithEdges({kZero, kEdgeVariance, true}, {kZero, kEdgeVariance, true}, false, 1.0);
+  ASSERT_TRUE(rest.valid);
+  ASSERT_TRUE(trans.valid);
+  ASSERT_TRUE(moving.valid);
+  EXPECT_NEAR(rest.variance, base_var, 1e-15);
+  EXPECT_NEAR(trans.variance, base_var + one_edge_var, 1e-15);
+  EXPECT_NEAR(moving.variance, base_var + 2.0 * one_edge_var, 1e-15);
+
+  // Magnitude gate widens continuously by 3 * sqrt(edge_var): a 12% excursion (which an ad-hoc 3x factor at 15%
+  // would have accepted) is rejected when 3*sqrt(edge_var) is only ~6.5%, while a 9% excursion is accepted.
+  const double expected_tol =
+    kAccelTol + ImuSpecificForceWindow::kEdgeMagnitudeGateSigma * std::sqrt(2.0 * one_edge_var);
+  EXPECT_TRUE(
+    closeWithEdges({kZero, kEdgeVariance, true}, {kZero, kEdgeVariance, true}, false, 1.0 + expected_tol - 0.005)
+      .valid);
+  EXPECT_FALSE(
+    closeWithEdges({kZero, kEdgeVariance, true}, {kZero, kEdgeVariance, true}, false, 1.0 + expected_tol + 0.005)
+      .valid);
+  // A moving window whose edges both vanish in variance approaches the exact resting gate with zero jump.
+  const SpecificForceClosure zero_var_moving =
+    closeWithEdges({kZero, 0.0, true}, {kZero, 0.0, true}, false, 1.0 + kAccelTol + 0.005);
+  EXPECT_FALSE(zero_var_moving.valid);
+}
+
+// Unified Bayesian update on walking windows observes and separates accelerometer bias from world gravity across a
+// heading change, preventing the one-way b_a / g ratchet that a moving consider-mask induces.
+TEST(ImuSpecificForceWindow, UnifiedWalkingUpdateSeparatesBiasAndGravityAcrossHeadingChange)
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+
+  // True world has zero tilt, zero accelerometer bias, vertical gravity (0, 0, -g).
+  // Initialize the filter with a 1-sigma yaw=0 nullspace corruption: ba_x = g_x = +0.05 m/s^2 (cancels at yaw=0!).
+  const Eigen::Vector3d corrupted_ba(0.05, 0.0, 0.0);
+  const Eigen::Vector3d corrupted_g = Eigen::Vector3d(0.05, 0.0, -fast_lio::G_m_s2).normalized() * fast_lio::G_m_s2;
+  state_ikfom st = restState(Eigen::Matrix3d::Identity(), corrupted_g, corrupted_ba);
+  Cov P = Cov::Identity() * 1e-6;
+  P.block<3, 3>(kAccelBias, kAccelBias) = Eigen::Matrix3d::Identity() * (0.05 * 0.05);
+  P.block<2, 2>(kGravity, kGravity) =
+    Eigen::Matrix2d::Identity() * (0.05 * 0.05 / (fast_lio::G_m_s2 * fast_lio::G_m_s2));
+
+  Filter filter;
+  filter.change_x(st);
+  filter.change_P(P);
+
+  // Robot walks with heading rotating 0 -> 180 deg across 10 windows, observing true vertical up = (0, 0, 1).
+  constexpr double kWalkNoiseVar = 2.0 * (0.045 * 0.045) / (fast_lio::G_m_s2 * fast_lio::G_m_s2);
+  const Eigen::Vector3d R_diag = Eigen::Vector3d::Constant(kWalkNoiseVar);
+  for (int k = 0; k < 10; ++k) {
+    state_ikfom cur = filter.get_x();
+    const double yaw = M_PI * static_cast<double>(k) / 9.0;
+    cur.rot = MTK::SO3<double>(Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix());
+    filter.change_x(cur);
+    const fast_lio::StationaryGravityRows model = fast_lio::specificForceRows(cur, Eigen::Matrix3d::Identity());
+    filter.update_simple(model.jacobian, Eigen::Vector3d::UnitZ() - model.predicted, R_diag);
+  }
+
+  const state_ikfom after = filter.get_x();
+  EXPECT_LT(std::abs(after.ba[0]), 0.5 * std::abs(corrupted_ba.x()));
+  EXPECT_LT(std::abs(after.grav[0]), 0.5 * std::abs(corrupted_g.x()));
+  EXPECT_LT(filter.get_P()(kAccelBias, kAccelBias), 0.5 * P(kAccelBias, kAccelBias));
+  EXPECT_LT(filter.get_P()(kGravity, kGravity), 0.5 * P(kGravity, kGravity));
+}

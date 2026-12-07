@@ -75,9 +75,9 @@ struct SpecificForceClosure
 class ImuSpecificForceWindow
 {
 public:
-  /// A window under way may miss gravity's magnitude by this many times the tolerance of one at rest: what the
-  /// edges' velocity error leaves in the linear acceleration is in it as well.
-  static constexpr double kMovingMagnitudeGateFactor = 3.0;
+  /// Edge velocity uncertainty adds this many standard deviations to the scalar magnitude gate (in units of g), so
+  /// the gate widens continuously with edge_var rather than jumping discontinuously across rest/motion transitions.
+  static constexpr double kEdgeMagnitudeGateSigma = 3.0;
 
   /// Starts a window at an edge, with nothing accumulated.
   void restart(const SpecificForceEdge & start)
@@ -142,27 +142,23 @@ public:
     const Eigen::Vector3d mean_force = now_from_start * force_integral_ / duration_;
     out.bias_map = now_from_start * bias_integral_ / duration_;
     out.mean_rate = rate_integral_ / duration_;
-    // Unified variance model across rest and motion: the static direction scatter floor and the
-    // accelerometer white noise always enter; edge velocity uncertainty adds continuously when
-    // the window moved (never dropping below the stationary floor on resting-edge transitions).
+    // Unified kinematics, variance and magnitude gate across rest and motion: an all-static window
+    // starts at a resting edge even right after startup or an IMU gap; otherwise both boundary edges
+    // carry their measured body velocity and variance into the exact same Fundamental-Theorem-of-Calculus
+    // closure, with no binary static/moving mode split or discontinuous gate jump.
+    const SpecificForceEdge start = all_static_ ? restingEdge() : start_;
+    if ((!all_static_ && !params.lin_accel_comp) || !start.valid || !end.valid) {
+      return out;
+    }
     const double static_var = params.noise_static * params.noise_static;
     const double white = params.acc_psd / (G_m_s2 * G_m_s2 * duration_);
-    double tolerance = params.accel_tol;
-    double edge_var = 0.0;
-    if (all_static_) {
-      out.net_force = mean_force;
-    } else {
-      if (!params.lin_accel_comp || !start_.valid || !end.valid) {
-        return out;
-      }
-      out.linear_acceleration = (end.velocity - now_from_start * start_.velocity) / duration_;
-      out.net_force = mean_force - out.linear_acceleration;
-      const double scale = std::max(1.0, params.vel_sigma_scale);
-      const double span = G_m_s2 * duration_;
-      edge_var = (start_.variance + end.variance) * scale * scale / (span * span);
-      tolerance *= kMovingMagnitudeGateFactor;
-    }
+    out.linear_acceleration = (end.velocity - now_from_start * start.velocity) / duration_;
+    out.net_force = mean_force - out.linear_acceleration;
+    const double scale = std::max(1.0, params.vel_sigma_scale);
+    const double span = G_m_s2 * duration_;
+    const double edge_var = (start.variance + end.variance) * scale * scale / (span * span);
     out.variance = static_var + white + edge_var;
+    const double tolerance = params.accel_tol + kEdgeMagnitudeGateSigma * std::sqrt(edge_var);
     const double magnitude = out.net_force.norm();
     if (!(std::abs(magnitude - params.reference) <= tolerance * params.reference)) {
       return out;

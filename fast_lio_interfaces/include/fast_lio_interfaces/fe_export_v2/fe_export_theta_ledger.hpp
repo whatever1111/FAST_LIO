@@ -15,6 +15,11 @@
 // accelerometer-bias group has no ledger entry: evidence that is sensitive to it as a known
 // group gets no prior.
 //
+// The wheel odometer's rigid extrinsic (lever arm and mounting rotation) is the one group the ledger
+// does not weigh: the front end exports its columns in units of their own standard deviation, so its
+// prior is the unit matrix, with a ledger or without one. It is given that prior only when its
+// reference is fe_export_v2::makeUnitWheelCalibrationRef().
+//
 // Pure C++ and Eigen.
 #pragma once
 
@@ -67,12 +72,12 @@ public:
   bool present() const noexcept { return present_; }
 
   /// Sigma_Theta over the evidence's parameter columns, for synthesizeRelativeCovariance(): the
-  /// ledger's variances on the diagonal of every known group the evidence is sensitive to, zero
-  /// elsewhere. The ledger has no cross terms between groups. Unless every such group is proven
-  /// independent of the others, the G of them are each weighed G times: by Cauchy-Schwarz,
-  /// G * sum(J_g S_g J_g^T) bounds the covariance of their sum however they are correlated. Empty
-  /// when the evidence is sensitive to a known group this ledger has no prior for. The evidence has
-  /// passed validateRelativeEvidenceV2().
+  /// ledger's variances (the wheel group's unit variances) on the diagonal of every known group the
+  /// evidence is sensitive to, zero elsewhere. There are no cross terms between groups. Unless every
+  /// such group is proven independent of the others, the G of them are each weighed G times: by
+  /// Cauchy-Schwarz, G * sum(J_g S_g J_g^T) bounds the covariance of their sum however they are
+  /// correlated. Empty when the evidence is sensitive to a known group this provider has no prior
+  /// for. The evidence has passed validateRelativeEvidenceV2().
   std::optional<Eigen::MatrixXd> priorFor(const fe_export_v2::RelativeEvidenceV2 & evidence) const
   {
     using fe_export_v2::SourceRelationship;
@@ -86,8 +91,7 @@ public:
       if (evidence.jTheta.middleCols(group.colOffset, group.colDim).squaredNorm() == 0.0) {
         continue;
       }
-      if (!present_ || fe_export_v2::ledgerItemsOf(group.kind) == nullptr ||
-          group.calibrationRef != fe_export_v2::makeLedgerCalibrationRef(group.kind, digest_)) {
+      if (!hasPriorOf(group)) {
         return std::nullopt;
       }
       weighed.push_back(&group);
@@ -110,10 +114,26 @@ private:
     }
   }
 
-  /// Extrinsic groups are [translation (3, m); rotation (3, rad)]; the time offset is one column (s).
+  /// The wheel group refers to its unit prior; any other group to this ledger, when there is one
+  /// and it has an entry for the group.
+  bool hasPriorOf(const fe_export_v2::ThetaColumnGroup & group) const
+  {
+    if (group.kind == fe_export_v2::ThetaGroupKind::kWheelRigidExtrinsic) {
+      return group.calibrationRef == fe_export_v2::makeUnitWheelCalibrationRef();
+    }
+    return present_ && fe_export_v2::ledgerItemsOf(group.kind) != nullptr &&
+           group.calibrationRef == fe_export_v2::makeLedgerCalibrationRef(group.kind, digest_);
+  }
+
+  /// Extrinsic groups are [translation (3, m); rotation (3, rad)]; the time offset is one column (s);
+  /// the wheel group's columns are each in units of their own standard deviation.
   void fillGroup(const fe_export_v2::ThetaColumnGroup & group, double inflation, Eigen::MatrixXd & prior) const
   {
     const Eigen::Index offset = group.colOffset;
+    if (group.kind == fe_export_v2::ThetaGroupKind::kWheelRigidExtrinsic) {
+      prior.diagonal().segment(offset, group.colDim).setConstant(inflation);
+      return;
+    }
     if (group.kind == fe_export_v2::ThetaGroupKind::kHeadTimeOffset) {
       prior(offset, offset) = inflation * tauVariance_;
       return;

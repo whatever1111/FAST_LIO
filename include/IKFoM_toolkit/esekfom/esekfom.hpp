@@ -2849,6 +2849,17 @@ public:
     breakUpdateTransition();
   }
 
+  /// Sets the velocity, and nothing else of the state, as a linear step of the error: e+ = transition e + n, Cov(n) =
+  /// noise, the new velocity's rows of `transition` being what its value takes of the state before (a clamp's
+  /// derivative, a rotated measurement's attitude) and its noise its own error. Every cross term moves with the rows;
+  /// the covariance, the linear-step record and the update transition all take the one step (applyLinearStep).
+  template<typename Velocity>
+  void assign_velocity_linear(const Velocity & vel_new, const cov & transition, const cov & noise)
+  {
+    x_.vel = vel_new;
+    applyLinearStep(transition, noise);
+  }
+
   const state & get_x() const { return x_; }
   const cov & get_P() const { return P_; }
   /// The last predict() over dt: P = F P F^T + (dt G) Q (dt G)^T with this F and this G. After

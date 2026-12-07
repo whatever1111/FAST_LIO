@@ -6140,7 +6140,10 @@ private:
       before = kf.get_x();
       covarianceBefore = kf.get_P();
     }
-    if (!p_imu->dependentUpdate<2>(kf, 2, H, residual, closure.own_noise, closure.shared_noise, recorded)) {
+    // The legs' persistent errors (closure.persistent_structure) are no window's own noise: the update takes them as
+    // its persistent sensitivity (ImuProcess::dependentUpdate()).
+    if (!p_imu->dependentUpdate<2>(
+          kf, 2, H, residual, closure.own_noise, closure.shared_noise, recorded, &closure.persistent_structure)) {
       closure.reject = fast_lio::GravityClosureReject::kUnobservable;
       return false;
     }
@@ -6267,11 +6270,9 @@ private:
         if (gap > p.guard_hole_min_sec) {
           const V3D vel_imu(kf.get_x().vel);
           const double spd_imu = vel_imu.norm();
-          const V3D dv = vel_imu - hole_vel_pre;
           const double dv_max = p.guard_hole_max_accel * gap;
-          const double dv_n = dv.norm();
-          if (dv_n > dv_max)
-            kf.assign_velocity_with_covariance(V3D(hole_vel_pre + dv * (dv_max / dv_n)), p.guard_vel_reset_sigma);
+          p_imu->applyVelocityAssignment(
+            kf, fast_lio::clampedVelocityAssignment(vel_imu, hole_vel_pre, dv_max, p.guard_vel_reset_sigma));
           state_point = kf.get_x();
           // With the IMU-gap prior the part of the hole without IMU samples was already crossed at the held
           // velocity, so |dv| here is what the samples that do exist integrated and the clamp rarely engages.
@@ -6857,15 +6858,29 @@ private:
           consec_engulf = 0;
           // The blind stretch's velocity: the legacy policy discards it (see block comment); the release
           // policy (engulf_release.hpp) can take the legs or keep the estimate, each with the 1-σ the
-          // assignment deserves, so the next innovations are not forced through stale cross terms.
+          // assignment deserves, so the next innovations are not forced through stale cross terms. The legs'
+          // velocity is the IMU point's at this scan's end, the edge a gravity window would take there
+          // (legEdgeAtScanEnd()): once the release takes it, its samples are no later edge's or wheel update's.
           const state_ikfom & st = kf.get_x();
-          const auto wheel = wheelEvidenceAt(lidar_end_time);
-          const V3D leg_v(wheel.body_velocity[0], wheel.body_velocity[1], wheel.body_velocity[2]);
+          const M3D attitude = st.rot.toRotationMatrix();
+          fast_lio::SpecificForceEdge leg;
+          double leg_age = -1.0;
+          bool leg_bounded = false;
+          if (release_vel_params.source == fast_lio::ReleaseVelocitySource::kLeg) {
+            leg = legEdgeAtScanEnd(p);
+            if (leg.valid)
+              leg_age = lidar_end_time - 1e-9 * static_cast<double>(leg.last_wheel_stamp_ns);
+            p_imu->followFilterUpdates(kf);
+            leg_bounded = p_imu->specificForceWindow().holdsNoiseOfSamplesFrom(leg.first_imu_stamp_ns);
+          }
           release_vel_params.zero_sigma = p.guard_vel_reset_sigma;
           release_vel_params.max_speed = p.divergence_guard_max_speed;
-          const auto rel = fast_lio::releaseVelocity(
-            st.vel, st.rot.toRotationMatrix(), leg_v, wheel.valid ? wheel.age : -1.0, release_vel_params);
-          kf.assign_velocity_with_covariance(rel.velocity, rel.sigma);
+          const auto rel = fast_lio::releaseVelocity(st.vel, attitude, leg, leg_age, leg_bounded, release_vel_params);
+          p_imu->applyVelocityAssignment(kf, fast_lio::releaseVelocityAssignment(rel, attitude, leg));
+          if (rel.used == fast_lio::ReleaseVelocitySource::kLeg) {
+            edge_samples_ = {leg.last_wheel_stamp_ns, leg.last_imu_stamp_ns};
+            edge_took_scan_samples_ = true;
+          }
           const double blind_s = engulf_latch_time > 0.0 ? lidar_end_time - engulf_latch_time : 0.0;
           engulf_release_time = lidar_end_time;
           state_point = kf.get_x();

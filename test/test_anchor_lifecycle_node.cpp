@@ -727,7 +727,22 @@ public:
     if (error.empty() && scenario_.external_pose_ack >= 0) {
       pollfd ack{scenario_.external_pose_ack, POLLIN, 0};
       char received = 0;
-      if (!spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }) || ::read(ack.fd, &received, 1) != 1 || received != 'P')
+      // FrontendObservation is best-effort volatile (KeepLast 1 on the publisher): under host load
+      // the two initial warm-up frames can be dropped or emitted before the external observer's
+      // reader finishes bidirectional SEDP matching. Advance static warm-up scans until it acks.
+      for (int extra = 0; ::poll(&ack, 1, 0) == 0 && extra < kWarmupMaxScans; ++extra) {
+        if (spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }, 0.25))
+          break;
+        const fast_lio::AnchorScanRecord * record = nullptr;
+        error = sendAndWait(-1, &record);
+        if (!error.empty()) {
+          error = "warm-up ack retry: " + error;
+          break;
+        }
+        observe(-1, *record);
+      }
+      if (error.empty() &&
+          (!spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }) || ::read(ack.fd, &received, 1) != 1 || received != 'P'))
         error = "independent DDS observer did not acknowledge a legal legacy and typed pose";
     }
     for (std::size_t i = 0; error.empty() && i < scenario_.steps.size(); ++i)

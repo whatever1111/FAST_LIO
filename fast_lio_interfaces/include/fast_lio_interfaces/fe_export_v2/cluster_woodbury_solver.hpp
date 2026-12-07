@@ -15,7 +15,9 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace lio_slam_core
 {
@@ -24,6 +26,9 @@ struct ClusterLidarRow
 {
   Eigen::Matrix<double, Dim, 1> h = Eigen::Matrix<double, Dim, 1>::Zero();
   Eigen::Vector3d point = Eigen::Vector3d::Zero();
+  // Optional gyro deskew lever (S(t_i) q_{I,i}) x (R_T^T n_i) in the scan-end body frame, without the
+  // folded body translation R_T^T (p(t_i) - p(T)). Falls back to h.segment<3>(3) when absent.
+  std::optional<Eigen::Vector3d> opticalLever;
   double residual = 0;
   double diagonalVariance = 0;
   std::size_t cluster = 0;
@@ -203,10 +208,11 @@ public:
       if (elapsed < tail_start && tail_start < time)
         integrate(tail_start);
       integrate(time);
-      // This lever is expressed at scan end. During translation the deskewed
-      // point includes body displacement; close-range optical gyro sensitivity
-      // then needs the acquisition pose as an additional input.
-      gyro.noalias() += weights_[i] * rows[i].h.template segment<3>(3).transpose();
+      // Prefer the acquisition optical lever (S(t_i) q_{I,i}) x (R_T^T n_i) when supplied, so a point
+      // scanned near the end-of-scan body position during translation never collapses the gyro lever arm.
+      const Eigen::Vector3d gyroLever =
+        rows[i].opticalLever.has_value() ? *rows[i].opticalLever : Eigen::Vector3d(rows[i].h.template segment<3>(3));
+      gyro.noalias() += weights_[i] * gyroLever.transpose();
       normals.noalias() += weights_[i] * rows[i].h.template head<3>().transpose();
     }
     if (elapsed < tail_start && tail_start < duration)
@@ -608,7 +614,9 @@ struct LidarDeskewUpdate
   Eigen::Matrix<double, 12, 3> velocity = Eigen::Matrix<double, 12, 3>::Zero();
   double duration = 0, gyro_psd = 0, accel_psd = 0;
   bool closed = false, has_shared = false;
-  const Eigen::Matrix<double, 23, 7> * live_calibration = nullptr;
+  const Eigen::Matrix<double, 23, 13> * live_calibration = nullptr;
+  // Optional per-point world displacement p_world(t_i) - p_world(T) indexed by downsampled point index.
+  const std::vector<Eigen::Vector3d> * point_world_displacement = nullptr;
   bool calibration_unavailable = false;
 
   // Sample i occupies weight b_i(t) in the held input, m_i = integral b_i.
@@ -856,6 +864,14 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
       prior.liveTheta.cols() != dTheta || prior.poseTheta.rows() != 6 || prior.poseTheta.cols() != dTheta ||
       prior.anchorTheta.rows() < out.anchor.cols || (out.anchor.cols > 0 && prior.anchorTheta.cols() != dTheta))
     throw std::invalid_argument("considered calibration dimensions");
+  const bool zeroSensitivities = prior.liveTheta.isZero(0.0) && prior.poseTheta.isZero(0.0) &&
+                                 (out.anchor.cols == 0 || prior.anchorTheta.topRows(out.anchor.cols).isZero(0.0));
+  if (zeroSensitivities) {
+    out.deltaTheta.setZero(ActiveDim, dTheta);
+    out.thetaCross.setZero();
+    out.thetaInnovation.setZero();
+    return false;
+  }
   const Eigen::Matrix<double, LiveDim, Eigen::Dynamic, Eigen::ColMajor, LiveDim, kMaxTheta> live =
     transport * prior.liveTheta;
   Eigen::Matrix<double, ActiveDim, Eigen::Dynamic, Eigen::ColMajor, ActiveDim, kMaxTheta> observed =
@@ -868,6 +884,11 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
   if (out.anchor.cols > 0)
     out.deltaTheta.noalias() -=
       out.anchor.transform.leftCols(out.anchor.cols) * prior.anchorTheta.topRows(out.anchor.cols);
+  if (prior.thetaCov.isZero(0.0)) {
+    out.thetaCross.setZero();
+    out.thetaInnovation.setZero();
+    return false;
+  }
   const Eigen::Matrix<double, Eigen::Dynamic, ActiveDim, Eigen::ColMajor, kMaxTheta, ActiveDim> spread =
     prior.thetaCov * out.deltaTheta.transpose();
   out.thetaCross.noalias() = live * spread;

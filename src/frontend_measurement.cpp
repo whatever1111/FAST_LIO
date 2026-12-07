@@ -831,6 +831,7 @@ void fillClusterRows(const MeasurementScratch & scratch,
                      const fe::FixedMapSkfCompanion * companion,
                      const state_ikfom & s,
                      const esekfom::dyn_share_datastruct<double> & data,
+                     double scan_duration,
                      MeasurementClusters & clusters,
                      std::vector<lio_slam_core::ClusterLidarRow<Dim>> & rows)
 {
@@ -879,9 +880,14 @@ void fillClusterRows(const MeasurementScratch & scratch,
     clusters.unanchored_rows |= attachment.unanchored;
   }
   const M3D rot = s.rot.toRotationMatrix();
+  const M3D rot_T = rot.transpose();
   const M3D lidar_rot = s.offset_R_L_I.toRotationMatrix();
   const V3D lidar_pos = s.offset_T_L_I;
   const V3D pos = s.pos;
+  const V3D vel = s.vel;
+  const auto * deskew = clusters.keyframes.deskew;
+  const double duration = (deskew != nullptr && deskew->duration > 0.0) ? deskew->duration : scan_duration;
+  const auto * world_disp = deskew != nullptr ? deskew->point_world_displacement : nullptr;
   // The sensor's angular noise turns the whole frame: the scan's shared pose error carries it once
   // (scanSharedPoseError), so a row's own variance leaves it out. The planes keep it.
   lio_slam_core::PhysicalPointNoiseParams ray_noise = noise;
@@ -891,6 +897,7 @@ void fillClusterRows(const MeasurementScratch & scratch,
 #pragma omp parallel for schedule(static)
 #endif
   for (std::int64_t r = 0; r < count; ++r) {
+    const std::uint32_t raw_point = scratch.selected_raw_indices[static_cast<std::size_t>(r)];
     const PointType & lidar_point = scratch.laserCloudOri.points[static_cast<std::size_t>(r)];
     const V3D ray = lidar_rot * V3D(lidar_point.x, lidar_point.y, lidar_point.z);
     const double range = ray.norm();
@@ -908,9 +915,18 @@ void fillClusterRows(const MeasurementScratch & scratch,
       row.residual = -row.residual;
     }
     const V3D normal = row.h.template head<3>();
+    const double clamped_time = duration > 0.0 ? std::clamp(row.time, 0.0, duration) : 0.0;
+    const V3D delta_p_world = (world_disp != nullptr && raw_point < world_disp->size())
+                                ? (*world_disp)[raw_point]
+                                : (clamped_time - duration) * vel;
+    if (delta_p_world.isZero(0.0)) {
+      row.opticalLever = Eigen::Vector3d(row.h.template segment<3>(3));
+    } else {
+      row.opticalLever = Eigen::Vector3d(row.h.template segment<3>(3)) - (rot_T * delta_p_world).cross(rot_T * normal);
+    }
     const double sin_incidence = range > 0.0 ? (rot * ray).cross(normal).norm() / range : 0.0;
     row.diagonalVariance = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, ray_noise);
-    row.slot = clusters.attachments[scratch.selected_raw_indices[static_cast<std::size_t>(r)]].slot;
+    row.slot = clusters.attachments[raw_point].slot;
   }
 }
 
@@ -959,32 +975,44 @@ void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
   }
 }
 
-// The fixed calibration as the update considers it (cluster_woodbury_solver.hpp, considerCalibration()): the
-// ledger's covariance, diagonal in its physical units, and the sensitivities to it the companion carries, of the
-// filter's prior (its live rows, carried by the scan's prediction) and of each hit keyframe, in their order. The
-// frame's own sensitivity moves with the iterate and is set at each evaluation.
+// The 13-column rigid parameter set as the update considers it (cluster_woodbury_solver.hpp, considerCalibration()):
+// the ledger's variances on columns 0..6 when a ledger is present (zero otherwise), the unit prior I_6 on columns
+// 7..12 for the standardized wheel rigid extrinsic, and the sensitivities to all 13 columns the companion carries,
+// of the filter's prior (carried by scan_transition plus any pre-update increment) and of each hit keyframe.
 void readCalibrationSensitivity(const fe::FixedMapSkfCompanion * companion,
                                 const fe::LiveStateMatrix & scan_transition,
+                                const fe::LiveThetaMatrix * pre_theta,
                                 const std::vector<std::uint16_t> & slots,
                                 const FrontendParams::CalibrationLedger & ledger,
                                 lio_slam_core::HitKeyframePrior & prior)
 {
-  constexpr double kRadPerDeg = M_PI / 180.0;
-  const double rot_rad = ledger.rot_deg * kRadPerDeg;
-  Eigen::Matrix<double, kLedgerThetaCols, 1> variance;
-  variance << Eigen::Vector3d::Constant(ledger.trans_m * ledger.trans_m), Eigen::Vector3d::Constant(rot_rad * rot_rad),
-    ledger.tau_s * ledger.tau_s;
-  prior.thetaCov = variance.asDiagonal();
+  if (prior.thetaCov.rows() != kConsiderThetaCols || prior.thetaCov.cols() != kConsiderThetaCols)
+    prior.thetaCov.resize(kConsiderThetaCols, kConsiderThetaCols);
+  prior.thetaCov.setZero();
+  if (ledger.present) {
+    constexpr double kRadPerDeg = M_PI / 180.0;
+    const double trans_var = ledger.trans_m * ledger.trans_m;
+    const double rot_rad = ledger.rot_deg * kRadPerDeg;
+    const double rot_var = rot_rad * rot_rad;
+    prior.thetaCov.diagonal().head<3>().setConstant(trans_var);
+    prior.thetaCov.diagonal().segment<3>(3).setConstant(rot_var);
+    prior.thetaCov(kTimeOffsetThetaCol, kTimeOffsetThetaCol) = ledger.tau_s * ledger.tau_s;
+  }
+  prior.thetaCov.diagonal().segment<kWheelRigidThetaCols>(kWheelRigidThetaOffset).setConstant(1.0);
   if (!companion) {
     return;
   }
   const auto & storage = companion->storage();
-  const Eigen::Matrix<double, fe::kLiveUpdateDim, kLedgerThetaCols> live = scan_transition * storage.jL();
-  prior.liveTheta.setZero(state_ikfom::DOF, kLedgerThetaCols);
+  fe::LiveThetaMatrix live = scan_transition * storage.jL();
+  if (pre_theta != nullptr && pre_theta->rows() == live.rows() && pre_theta->cols() == live.cols())
+    live += *pre_theta;
+  if (prior.liveTheta.rows() != state_ikfom::DOF || prior.liveTheta.cols() != kConsiderThetaCols)
+    prior.liveTheta.resize(state_ikfom::DOF, kConsiderThetaCols);
+  prior.liveTheta.setZero();
   for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
     prior.liveTheta.row(kExportLiveFromFilter[row]) = live.row(static_cast<Eigen::Index>(row));
   const auto hits = static_cast<Eigen::Index>(slots.size());
-  prior.prepareAnchorSensitivity(fe::kPoseTangentDim * hits, kLedgerThetaCols);
+  prior.prepareAnchorSensitivity(fe::kPoseTangentDim * hits, kConsiderThetaCols);
   for (Eigen::Index r = 0; r < hits; ++r)
     prior.anchorTheta.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * r) =
       storage.jB().middleRows<fe::kPoseTangentDim>(
@@ -1042,7 +1070,8 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
                                            esekfom::dyn_share_datastruct<double> & data,
                                            int rows,
                                            const Eigen::Matrix<double, 6, 6> & shared_pose_error,
-                                           const Eigen::Vector3d & end_rate)
+                                           const Eigen::Vector3d & end_rate,
+                                           double scan_duration)
 {
   const auto count = static_cast<std::size_t>(rows);
   if (clusters_.keyframes.deskew && clusters_.keyframes.deskew->calibration_unavailable) {
@@ -1083,7 +1112,8 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
   };
   if (params_.extrinsic_est_en) {
     clusters_.extrinsic_rows.resize(count);
-    fillClusterRows(scratch_, params_.lidar_noise, nullptr, state, data, clusters_, clusters_.extrinsic_rows);
+    fillClusterRows(
+      scratch_, params_.lidar_noise, nullptr, state, data, scan_duration, clusters_, clusters_.extrinsic_rows);
     auto & equations =
       reduce(std::get<MeasurementClusters::ExtrinsicSolver>(clusters_.solver), clusters_.extrinsic_rows);
     clusters_.keyframes.gamma.clear();
@@ -1094,7 +1124,8 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     return;
   }
   clusters_.pose_rows.resize(count);
-  fillClusterRows(scratch_, params_.lidar_noise, clusters_.companion, state, data, clusters_, clusters_.pose_rows);
+  fillClusterRows(
+    scratch_, params_.lidar_noise, clusters_.companion, state, data, scan_duration, clusters_, clusters_.pose_rows);
   auto & equations = reduce(std::get<MeasurementClusters::PoseSolver>(clusters_.solver), clusters_.pose_rows);
   noteRotationInformation(equations, clusters_.keyframes.deskew, clusters_.planes.size(), telemetry_);
   clusters_.pose_equations = &equations;
@@ -1103,9 +1134,12 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
   // The hit keyframes come in slot order, so one set of them is one list: what was read for it stands until the
   // scan's evaluations hit another.
   const std::vector<std::uint16_t> & slots = clusters_.pose_equations->hit_slots;
+  const auto * deskew = clusters_.keyframes.deskew;
   const bool borrowed_calibration =
-    clusters_.companion != nullptr && clusters_.companion->storage().thetaDim() == kLedgerThetaCols;
-  const bool calibration = params_.fe_calibration_ledger.present || borrowed_calibration;
+    clusters_.companion != nullptr && clusters_.companion->storage().thetaDim() == kConsiderThetaCols;
+  const bool unborrowed_sensitivity =
+    deskew != nullptr && (deskew->live_calibration == nullptr || !deskew->live_calibration->isZero(0.0));
+  const bool calibration = params_.fe_calibration_ledger.present || borrowed_calibration || unborrowed_sensitivity;
   if (calibration && !borrowed_calibration &&
       !clusters_.keyframes.useUnborrowedCalibration(!clusters_.unanchored_rows && slots.empty())) {
     // With unknown anchor or live sensitivity, J Sigma J^T has no finite upper
@@ -1129,6 +1163,7 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     if (calibration)
       readCalibrationSensitivity(borrowed_calibration ? clusters_.companion : nullptr,
                                  clusters_.scan_transition,
+                                 clusters_.has_pre_theta ? &clusters_.pre_theta : nullptr,
                                  slots,
                                  params_.fe_calibration_ledger,
                                  clusters_.keyframes);
@@ -1138,13 +1173,19 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     clusters_.keyframes_read = true;
   }
   if (calibration) {
-    clusters_.calibration_pose = calibrationAsPoseError(state.rot.toRotationMatrix(),
-                                                        state.offset_R_L_I.toRotationMatrix(),
-                                                        V3D(state.offset_T_L_I),
-                                                        V3D(state.vel),
-                                                        end_rate);
-    clusters_.keyframes.poseTheta = clusters_.calibration_pose;
-    clusters_.calibration_considered = true;
+    if (clusters_.keyframes.poseTheta.rows() != fe::kPoseTangentDim ||
+        clusters_.keyframes.poseTheta.cols() != kConsiderThetaCols)
+      clusters_.keyframes.poseTheta.resize(fe::kPoseTangentDim, kConsiderThetaCols);
+    clusters_.keyframes.poseTheta.setZero();
+    if (params_.fe_calibration_ledger.present) {
+      clusters_.calibration_pose = calibrationAsPoseError(state.rot.toRotationMatrix(),
+                                                          state.offset_R_L_I.toRotationMatrix(),
+                                                          V3D(state.offset_T_L_I),
+                                                          V3D(state.vel),
+                                                          end_rate);
+      clusters_.keyframes.poseTheta.leftCols<kLidarLedgerThetaCols>() = clusters_.calibration_pose;
+      clusters_.calibration_considered = true;
+    }
   }
   data.keyframes = &clusters_.keyframes;
 }
@@ -1327,7 +1368,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
                    data,
                    outputs.effective_rows,
                    scanSharedPoseError(params_, inputs, telemetry_, state, up_body, outputs.effective_rows),
-                   inputs.scan_deskew.end_rate);
+                   inputs.scan_deskew.end_rate,
+                   inputs.scan_deskew.duration);
   if (params_.degeneracy_spectrum_trace) {
     traceSpectrum(params_, spectrum_clock_, inputs, outputs, data);
   }

@@ -149,6 +149,10 @@ struct CompanionFeed
   fe::LiveThetaMatrix resetJL;
   bool calibrationUnknown = false;
   // Only a producer that witnesses every measurement update of the main filter feeds them.
+  bool hasPreStep = false;
+  fe::LiveStateMatrix preTransition;
+  fe::LiveStateMatrix preNoise;
+  fe::LiveThetaMatrix preTheta;
   bool hasLidarUpdate = false;
   fe::LidarUpdateWitness lidarUpdate;
   // The frozen receiver checks exact column count. Keep already-used shapes
@@ -168,6 +172,20 @@ struct CompanionFeed
         gain.resize(fe::kLiveUpdateDim, static_cast<Eigen::Index>(hits) * fe::kPoseTangentDim);
     }
     gain.setZero();
+  }
+  void prepareWitnessTheta(Eigen::Index thetaCols)
+  {
+    if (lidarUpdate.cThetaTop18.rows() != fe::kLiveUpdateDim || lidarUpdate.cThetaTop18.cols() != thetaCols) {
+      lidarUpdate.cThetaTop18.resize(fe::kLiveUpdateDim, thetaCols);
+    }
+    lidarUpdate.cThetaTop18.setZero();
+  }
+  void prepareWriteTheta(Eigen::Index thetaCols)
+  {
+    if (write.lWriteTheta.rows() != fe::kPoseTangentDim || write.lWriteTheta.cols() != thetaCols) {
+      write.lWriteTheta.resize(fe::kPoseTangentDim, thetaCols);
+    }
+    write.lWriteTheta.setZero();
   }
   // What the main filter did to its covariance after that update, composed into one step P = A P A^T + Q;
   // postTheta is its part in the live state's sensitivity to the parameters.
@@ -204,6 +222,7 @@ struct CompanionFeed
   {
     kind = newKind;
     imu.substeps.clear();
+    hasPreStep = false;
     hasLidarUpdate = false;
     lidarUpdate.unanchoredRows = false;
     hasPostStep = false;
@@ -398,6 +417,9 @@ public:
     }
     if (feed == nullptr) {
       feed = std::make_unique<CompanionFeed>();
+      feed->prepareWitnessTheta(config_.thetaCols);
+      feed->prepareWriteTheta(config_.thetaCols);
+      feed->write.fWriteClone.setZero(fe::kPoseTangentDim, liveDim());
     }
     feed->reuse(kind);
     return feed;
@@ -647,13 +669,21 @@ private:
     companion_.onEpochTransition(change);
   }
 
-  // The filter's steps of the scan in the order it took them: the predictions, the measurement update, what
-  // followed it. A scan that seeded the map brings only the last: the companion started from the seed.
+  // The filter's steps of the scan in the order it took them: the predictions, any linear step before the
+  // measurement update, the measurement update, and what followed it. A scan that seeded the map brings only
+  // the last: the companion started from the seed.
   bool followFilter(const CompanionFeed & feed)
   {
-    if (!feed.afterSeed && !(companion_.predictImu(feed.imu) &&
-                             (!feed.hasLidarUpdate || companion_.onLidarClusterUpdate(feed.lidarUpdate)))) {
-      return false;
+    if (!feed.afterSeed) {
+      if (!companion_.predictImu(feed.imu)) {
+        return false;
+      }
+      if (feed.hasPreStep && !companion_.onLiveJosephStep(feed.preTransition, feed.preNoise, feed.preTheta)) {
+        return false;
+      }
+      if (feed.hasLidarUpdate && !companion_.onLidarClusterUpdate(feed.lidarUpdate)) {
+        return false;
+      }
     }
     return !feed.hasPostStep || companion_.onLiveJosephStep(feed.postTransition, feed.postNoise, feed.postTheta);
   }
@@ -680,12 +710,17 @@ private:
   }
 
   // The endpoint's own sensitivity to the parameters: the primary head's time offset moves it along the
-  // platform's motion; the others reach it only through the filter's state.
+  // platform's motion when a calibration ledger weighs it; without one the group's column stays at zero.
   const fe::JacobianThetaMatrix & endpointSensitivity(const fe::EndpointSummary & endpoint)
   {
+    const fe::Hash256 unconfiguredTau = fe::makeUnconfiguredLidarCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset);
     for (const fe::ThetaColumnGroup & group : config_.thetaLayout) {
       if (group.kind == fe::ThetaGroupKind::kHeadTimeOffset && group.headIndex == kPrimaryHeadIndex) {
-        lBase_.col(group.colOffset) = endpoint.timeJacobianOdom;
+        if (group.calibrationRef == unconfiguredTau) {
+          lBase_.col(group.colOffset).setZero();
+        } else {
+          lBase_.col(group.colOffset) = endpoint.timeJacobianOdom;
+        }
       }
     }
     return lBase_;

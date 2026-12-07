@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
@@ -892,11 +893,11 @@ TEST(CollectiveAnchorTest, KeyframesTakenOneByOneGiveTheProductsOfTheirBlocksSid
 TEST(CollectiveAnchorTest, ConfiguredCalibrationWithoutACompanionLoanKeepsExternalMapGain)
 {
   lio_slam_core::HitKeyframePrior prior;
-  prior.thetaCov = Eigen::MatrixXd::Identity(7, 7);
-  prior.poseTheta = Eigen::MatrixXd::Zero(6, 7);
+  prior.thetaCov = Eigen::MatrixXd::Identity(13, 13);
+  prior.poseTheta = Eigen::MatrixXd::Zero(6, 13);
   prior.poseTheta(0, 0) = 1;
   lio_slam_core::LidarDeskewUpdate scan;
-  Eigen::Matrix<double, 23, 7> history = Eigen::Matrix<double, 23, 7>::Zero();
+  Eigen::Matrix<double, 23, 13> history = Eigen::Matrix<double, 23, 13>::Zero();
   scan.live_calibration = &history;
   prior.deskew = &scan;
   ASSERT_TRUE(prior.useUnborrowedCalibration(true));
@@ -911,6 +912,63 @@ TEST(CollectiveAnchorTest, ConfiguredCalibrationWithoutACompanionLoanKeepsExtern
   EXPECT_TRUE(scan.calibration_unavailable);
   scan.live_calibration = nullptr;
   EXPECT_FALSE(prior.useUnborrowedCalibration(true));
+}
+
+TEST(CollectiveAnchorTest, ZeroSensitivityFastPathHasZeroUlpDriftAndOpticalLeverPreventsCollapse)
+{
+  using Cov = Eigen::Matrix<double, 23, 23>;
+  std::mt19937_64 rng(kSeed + 17U);
+  const Cov p = kInitialVariance * Cov::Identity() + randomPsd(rng, 23, kInitialCorrelationScale);
+  const Cov transport = Cov::Identity() + randomMatrix(rng, 23, 23, kTransitionScale);
+  lio_slam_core::SaturatedLidarNormalEquations<6> eq;
+  eq.G = randomPsd(rng, 6, 25.0);
+  eq.b = randomMatrix(rng, 6, 1, 25.0);
+
+  lio_slam_core::HitKeyframePrior emptyPrior;
+  lio_slam_core::CollectiveSkfUpdate<6, 23> emptyUpdate;
+  lio_slam_core::solveCollectiveGain(p, emptyPrior, eq, transport, nullptr, emptyUpdate);
+
+  // Route A without a lidar ledger and before any wheel update: thetaCov has I_6 on columns 7..12 while all
+  // sensitivities are strictly zero. considerCalibration() must short-circuit and leave zero ULP drift.
+  lio_slam_core::HitKeyframePrior zeroSensPrior;
+  zeroSensPrior.thetaCov = Eigen::MatrixXd::Zero(13, 13);
+  zeroSensPrior.thetaCov.diagonal().tail<6>().setOnes();
+  zeroSensPrior.liveTheta = Eigen::MatrixXd::Zero(23, 13);
+  zeroSensPrior.poseTheta = Eigen::MatrixXd::Zero(6, 13);
+  lio_slam_core::CollectiveSkfUpdate<6, 23> zeroSensUpdate;
+  const auto statistic = lio_slam_core::whitenLidarStatistic(eq);
+  EXPECT_FALSE(lio_slam_core::considerCalibration(statistic, zeroSensPrior, transport, zeroSensUpdate));
+  EXPECT_EQ(zeroSensUpdate.deltaTheta.rows(), 6);
+  EXPECT_EQ(zeroSensUpdate.deltaTheta.cols(), 13);
+  EXPECT_TRUE(zeroSensUpdate.deltaTheta.isZero(0.0));
+  lio_slam_core::solveCollectiveGain(p, zeroSensPrior, eq, transport, nullptr, zeroSensUpdate);
+  EXPECT_EQ(std::memcmp(emptyUpdate.gain.data(), zeroSensUpdate.gain.data(), sizeof(double) * emptyUpdate.gain.size()),
+            0);
+
+  // Carbon §3.2: a point at q_I(0) = (0.4, 0, 0) m on a ground plane n = (0, 0, 1) scanned at t = 0 during a
+  // 0.2 s scan at v = 2 m/s lands at the scan-end body origin p'_I = 0, collapsing h.segment<3>(3) to zero.
+  lio_slam_core::ClusterWoodburySolver<6> solver(4, 2, 1);
+  lio_slam_core::ClusterPlaneUncertainty plane;
+  plane.normal = Eigen::Vector3d::UnitZ();
+  plane.e1 = Eigen::Vector3d::UnitX();
+  plane.e2 = Eigen::Vector3d::UnitY();
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes{plane};
+  lio_slam_core::ClusterLidarRow<6> row;
+  row.h.head<3>() = Eigen::Vector3d::UnitZ();
+  row.h.tail<3>().setZero();
+  row.diagonalVariance = 1.0;
+  row.cluster = 0;
+  row.time = 0.0;
+  std::vector<lio_slam_core::ClusterLidarRow<6>> rows{row};
+  solver.solve(rows, planes);
+  const auto collapsed = solver.deskewScore(rows, 0.2, 1.5, 0.0);
+  EXPECT_DOUBLE_EQ(collapsed.noise.norm(), 0.0);
+
+  rows[0].opticalLever = Eigen::Vector3d(0.4, 0.0, 0.0).cross(Eigen::Vector3d::UnitZ());
+  solver.solve(rows, planes);
+  const auto restored = solver.deskewScore(rows, 0.2, 1.5, 0.0);
+  // Single row weight w = h / 1.0 = e_2; Gram integral over [0, 0.2] is dt * gyro_psd * |opticalLever|^2 * e_2 e_2^T.
+  EXPECT_NEAR(restored.noise(2, 2), 0.2 * 1.5 * 0.16, 1e-15);
 }
 
 TEST(CollectiveAnchorTest, RestartCarriesKnownLedgerAndLatchesUnknownHistory)
@@ -1040,6 +1098,277 @@ TEST(CollectiveAnchorTest, AConsideredCalibrationEntersTheGainAsTheJointErrorItM
     Update whole;
     lio_slam_core::solveCollectiveGain(live, bare, unhit, unmoved, nullptr, whole);
     EXPECT_LT((whole.deltaTheta - statistic.modes * own).cwiseAbs().maxCoeff(), 1e-12 * share);
+  }
+}
+
+std::vector<ThetaColumnGroup> routeAThetaLayout13()
+{
+  Hash256 digest{};
+  EXPECT_TRUE(parseHash256Hex("0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", digest));
+  std::vector<ThetaColumnGroup> layout = makeFixedExtrinsicThetaLayout(digest, false, SourceRelationship::kKnown);
+  ThetaColumnGroup timeOffset;
+  timeOffset.kind = ThetaGroupKind::kHeadTimeOffset;
+  timeOffset.headIndex = 1;
+  timeOffset.colOffset = 6;
+  timeOffset.colDim = 1;
+  timeOffset.calibrationRef = makeLedgerCalibrationRef(ThetaGroupKind::kHeadTimeOffset, digest);
+  timeOffset.relationship = SourceRelationship::kKnown;
+  layout.push_back(timeOffset);
+
+  ThetaColumnGroup wheelRigid;
+  wheelRigid.kind = ThetaGroupKind::kWheelRigidExtrinsic;
+  wheelRigid.headIndex = 0;
+  wheelRigid.colOffset = 7;
+  wheelRigid.colDim = 6;
+  wheelRigid.calibrationRef = makeUnitWheelCalibrationRef();
+  wheelRigid.relationship = SourceRelationship::kKnown;
+  layout.push_back(wheelRigid);
+  return layout;
+}
+
+class RouteADrive13D
+{
+public:
+  static constexpr std::uint16_t kThetaCols = 13;
+  static constexpr int kLidarCols = 7;
+  static constexpr int kWheelOffset = 7;
+  static constexpr int kWheelCols = 6;
+
+  RouteADrive13D()
+  {
+    CompanionConfig cfg;
+    cfg.mapInsertionMode = MapInsertionPoseMode::kMainFilterPose;
+    cfg.keyframeConfig.deltaPosThreshM = kAnchorSpacingM;
+    cfg.thetaCols = kThetaCols;
+    cfg.thetaLayout = routeAThetaLayout13();
+    cfg.liveSourcesWitnessed = true;
+    cfg.bodyFrameAttitudeError = true;
+    fBase_ = Eigen::MatrixXd::Zero(kPoseTangentDim, kLiveDimStage2MainPose);
+    fBase_.block<kPositionDim, kPositionDim>(0, 0).setIdentity();
+    fBase_.block<kRotationDim, kRotationDim>(kPositionDim, kPositionDim) =
+      endpointAt(kStartNs).qOdomBase.toRotationMatrix();
+    std::mt19937_64 rng(kSeed + 901U);
+    const Eigen::MatrixXd initP =
+      kInitialVariance * Eigen::MatrixXd::Identity(kLiveDimStage2MainPose, kLiveDimStage2MainPose) +
+      randomPsd(rng, kLiveDimStage2MainPose, kInitialCorrelationScale);
+    const Eigen::MatrixXd initJ = randomMatrix(rng, kLiveDimStage2MainPose, kThetaCols, kSensitivityScale);
+    initialized_ = companion.initialize(cfg, initP, initJ, endpointAt(kStartNs), fBase_, endpointTheta(kStartNs));
+  }
+
+  ScanImuCompound compound(int scan) const
+  {
+    std::mt19937_64 rng(kSeed + 5000U + static_cast<std::uint64_t>(scan) * kImuSeedStride);
+    ScanImuCompound out;
+    out.tStartNs = Drive::scanStampNs(scan - 1);
+    out.substeps.resize(kSubstepsPerScan);
+    std::int64_t endNs = out.tStartNs;
+    for (ImuSubstepRecord & sub : out.substeps) {
+      endNs += kSubstepNs;
+      sub.dtNs = kSubstepNs;
+      sub.phiStep = Eigen::MatrixXd::Identity(kLiveDimStage2MainPose, kLiveDimStage2MainPose) +
+                    randomMatrix(rng, kLiveDimStage2MainPose, kLiveDimStage2MainPose, kTransitionScale);
+      sub.qStep = randomPsd(rng, kLiveDimStage2MainPose, kProcessNoiseScale);
+      sub.bThetaStep = LiveThetaMatrix::Zero(kLiveDimStage2MainPose, kThetaCols);
+      const EndpointSummary end = endpointAt(endNs);
+      sub.pEndOdom = end.pOdomBase;
+      sub.qEndOdom = end.qOdomBase;
+      sub.timeJacobianEndOdom = end.timeJacobianOdom;
+    }
+    return out;
+  }
+
+  void prerecordNextScan() { recordAhead(companion, compound(scan_ + 1)); }
+
+  void advance()
+  {
+    ++scan_;
+    std::mt19937_64 rng(kSeed + 9000U + static_cast<std::uint64_t>(scan_) * kScanSeedStride);
+    ASSERT_TRUE(companion.predictImu(compound(scan_)));
+
+    // Pre-LiDAR linear step (including a singular rank-2 scan-hole velocity clamp on kReleaseScan).
+    if (scan_ % 3 == 2) {
+      LiveStateMatrix preA = LiveStateMatrix::Identity(kLiveDimStage2MainPose, kLiveDimStage2MainPose);
+      LiveStateMatrix preQ = LiveStateMatrix::Zero(kLiveDimStage2MainPose, kLiveDimStage2MainPose);
+      if (scan_ == kReleaseScan) {
+        const Eigen::Vector3d dir = Eigen::Vector3d(1.0, -0.5, 0.25).normalized();
+        preA.block<3, 3>(6, 6) = 0.35 * (Eigen::Matrix3d::Identity() - dir * dir.transpose());
+        preQ.block<3, 3>(6, 6) = 0.35 * 0.35 * (dir * dir.transpose()) + 1e-4 * Eigen::Matrix3d::Identity();
+      } else {
+        preA += randomMatrix(rng, kLiveDimStage2MainPose, kLiveDimStage2MainPose, kTransitionScale);
+        preQ = randomPsd(rng, kLiveDimStage2MainPose, kProcessNoiseScale);
+      }
+      const LiveThetaMatrix preB = LiveThetaMatrix::Zero(kLiveDimStage2MainPose, kThetaCols);
+      ASSERT_TRUE(companion.onLiveJosephStep(preA, preQ, preB));
+    }
+
+    // LiDAR clustered update: direct cThetaTop18 touches cols 0..6 only; cols 7..12 stay zero.
+    LidarUpdateWitness lidar;
+    lidar.aTop18 = kUpdateContraction * SkfPackedUpperStorage::Matrix18d::Identity() +
+                   randomMatrix(rng, kLiveUpdateDim, kLiveUpdateDim, kUpdateScale);
+    const auto hits = std::min<std::size_t>(anchors_.size(), kMaxHitsPerScan);
+    lidar.hitSlots.assign(anchors_.begin(), anchors_.begin() + static_cast<std::ptrdiff_t>(hits));
+    lidar.wTop18 = randomMatrix(rng, kLiveUpdateDim, static_cast<int>(hits) * kPoseTangentDim, kGainScale);
+    lidar.cThetaTop18 = Eigen::MatrixXd::Zero(kLiveUpdateDim, kThetaCols);
+    lidar.cThetaTop18.leftCols(kLidarCols) = randomMatrix(rng, kLiveUpdateDim, kLidarCols, kSensitivityScale);
+    lidar.qKTop18 = randomPsd(rng, kLiveUpdateDim, kProcessNoiseScale);
+    ASSERT_TRUE(companion.onLidarClusterUpdate(lidar));
+
+    // Post-LiDAR wheel / gravity step: injects cols 7..12 only; cols 0..6 stay zero.
+    LiveStateMatrix postA = LiveStateMatrix::Identity(kLiveDimStage2MainPose, kLiveDimStage2MainPose) +
+                            randomMatrix(rng, kLiveDimStage2MainPose, kLiveDimStage2MainPose, kUpdateScale);
+    LiveStateMatrix postQ = randomPsd(rng, kLiveDimStage2MainPose, kProcessNoiseScale);
+    LiveThetaMatrix postB = LiveThetaMatrix::Zero(kLiveDimStage2MainPose, kThetaCols);
+    postB.middleCols(kWheelOffset, kWheelCols) =
+      randomMatrix(rng, kLiveDimStage2MainPose, kWheelCols, kSensitivityScale);
+    ASSERT_TRUE(companion.onLiveJosephStep(postA, postQ, postB));
+
+    const std::int64_t ns = Drive::scanStampNs(scan_);
+    const EndpointSummary ep = endpointAt(ns);
+    Row6xLiveMatrix fCommit = Row6xLiveMatrix::Zero(kPoseTangentDim, kLiveDimStage2MainPose);
+    fCommit.block<kPositionDim, kPositionDim>(0, 0).setIdentity();
+    fCommit.block<kRotationDim, kRotationDim>(kPositionDim, kPositionDim) = ep.qOdomBase.toRotationMatrix();
+    ASSERT_TRUE(companion.onScanCommitted(ep, fCommit, endpointTheta(ns)));
+
+    MapWriteWitness write;
+    write.writeKey = WritePoseKey{static_cast<std::uint64_t>(scan_), 1, 0};
+    write.scanTimeSec = static_cast<double>(ns) * kNsToSec;
+    write.positionOdom = ep.pOdomBase;
+    write.rotationOdom = ep.qOdomBase;
+    write.fWriteClone = fCommit;
+    write.lWriteTheta = Eigen::MatrixXd::Zero(kPoseTangentDim, kThetaCols);
+    write.lWriteTheta.leftCols(kLidarCols) = randomMatrix(rng, kPoseTangentDim, kLidarCols, kSensitivityScale);
+    write.lWriteTheta.col(6) = ep.timeJacobianOdom;
+    const MapWriteResult result = companion.onMapWriteCommitted(write);
+    ASSERT_NE(result.decision.action, AnchorAction::kCapacityExceeded);
+    if (result.decision.action == AnchorAction::kCreateNewAnchor) {
+      anchors_.push_back(static_cast<std::uint16_t>(result.decision.anchorSlot));
+      ++anchorsCreated_;
+    }
+    if (anchorsCreated_ == 1) {
+      firstAnchorWrites_.push_back(write.writeKey);
+    }
+    if (scan_ == kRetireScan && !anchors_.empty()) {
+      ASSERT_EQ(companion.onWritePosesRetired(firstAnchorWrites_), 1U);
+      anchors_.erase(anchors_.begin());
+    }
+  }
+
+  void advanceTo(int target)
+  {
+    while (scan_ < target && !::testing::Test::HasFatalFailure()) {
+      advance();
+    }
+  }
+
+  std::uint64_t pin(const std::string & name, std::int64_t stampNs, ConsumerRole role = ConsumerRole::kGraphBackend)
+  {
+    const PinOutcome out = companion.pinBase(consumer, role, Drive::stamp(stampNs), makeId(4, nextObservation_++));
+    EXPECT_EQ(out.error, PinError::kNone) << name;
+    handles[name] = out.receipt.pinHandleId;
+    stamps[name] = stampNs;
+    return out.receipt.pinHandleId;
+  }
+
+  bool initialized() const { return initialized_; }
+
+  FixedMapSkfCompanion companion;
+  ConsumerId consumer = makeId(5, 1);
+  std::map<std::string, std::uint64_t> handles;
+  std::map<std::string, std::int64_t> stamps;
+
+private:
+  static JacobianThetaMatrix endpointTheta(std::int64_t ns)
+  {
+    JacobianThetaMatrix lBase = JacobianThetaMatrix::Zero(kPoseTangentDim, kThetaCols);
+    lBase.col(6) = endpointAt(ns).timeJacobianOdom;
+    return lBase;
+  }
+
+  bool initialized_ = false;
+  int scan_ = 0;
+  std::uint64_t nextObservation_ = 1;
+  Eigen::MatrixXd fBase_;
+  std::vector<std::uint16_t> anchors_;
+  std::vector<WritePoseKey> firstAnchorWrites_;
+  std::size_t anchorsCreated_ = 0;
+};
+
+TEST(PastPin13DTest, RouteAThirteenColumnLayoutWithPreAndPostStepsMatchesOnTimePin)
+{
+  RouteADrive13D onTime;
+  RouteADrive13D late;
+  ASSERT_TRUE(onTime.initialized());
+  ASSERT_TRUE(late.initialized());
+  const std::int64_t pinScanNs = Drive::scanStampNs(kPinScan);
+
+  for (RouteADrive13D * drive : {&onTime, &late}) {
+    drive->advanceTo(kEarlyPinScan);
+    drive->pin("early", Drive::scanStampNs(kEarlyPinScan), ConsumerRole::kYawTracker);
+    drive->advanceTo(kReleasedPinScan);
+    drive->pin("released", Drive::scanStampNs(kReleasedPinScan));
+    drive->advanceTo(kPinScan);
+  }
+  ASSERT_FALSE(HasFatalFailure());
+
+  onTime.pin("at scan", pinScanNs);
+  onTime.prerecordNextScan();
+  onTime.pin("inside sub-step", pinScanNs + kInsideSubstepOffsetNs, ConsumerRole::kYawTracker);
+  onTime.pin("on boundary", pinScanNs + kOnBoundaryOffsetNs);
+
+  for (RouteADrive13D * drive : {&onTime, &late}) {
+    drive->advanceTo(kReleaseScan);
+    ASSERT_EQ(drive->companion.releaseBase(drive->consumer, drive->handles.at("released")), ReleaseStatus::kOk);
+    drive->handles.erase("released");
+    drive->stamps.erase("released");
+    drive->advanceTo(kSecondPinScan);
+  }
+  onTime.pin("later scan", Drive::scanStampNs(kSecondPinScan));
+  onTime.advanceTo(kLatePinScan);
+  late.advanceTo(kLatePinScan);
+  ASSERT_FALSE(HasFatalFailure());
+
+  late.pin("later scan", Drive::scanStampNs(kSecondPinScan));
+  late.pin("on boundary", pinScanNs + kOnBoundaryOffsetNs);
+  late.pin("at scan", pinScanNs);
+  late.pin("inside sub-step", pinScanNs + kInsideSubstepOffsetNs, ConsumerRole::kYawTracker);
+  ASSERT_FALSE(HasFailure());
+
+  const std::vector<std::int64_t> targets = {
+    pinScanNs + kOnBoundaryOffsetNs + kSubstepNs,
+    Drive::scanStampNs(kPinScan + 1),
+    Drive::scanStampNs(kReleaseScan) + kInsideSubstepOffsetNs,
+    Drive::scanStampNs(kRetireScan),
+    Drive::scanStampNs(kLatePinScan),
+  };
+
+  for (const auto & [nameA, stampA] : onTime.stamps) {
+    for (const auto & [nameB, stampB] : onTime.stamps) {
+      if (stampA > stampB || nameA == nameB) {
+        continue;
+      }
+      const RelativeEvidenceV2 evOnTime =
+        onTime.companion.queryRelativeBetweenPins(onTime.handles.at(nameA), onTime.handles.at(nameB));
+      const RelativeEvidenceV2 evLate =
+        late.companion.queryRelativeBetweenPins(late.handles.at(nameA), late.handles.at(nameB));
+      ASSERT_EQ(validateRelativeEvidenceV2(evOnTime), ValidateStatus::kOk);
+      ASSERT_EQ(evOnTime.thetaCols, RouteADrive13D::kThetaCols);
+      ASSERT_EQ(evOnTime.thetaLayout.size(), 3U);
+      EXPECT_GT(evOnTime.jTheta.leftCols<7>().cwiseAbs().maxCoeff(), 0.0);
+      EXPECT_GT(evOnTime.jTheta.rightCols<6>().cwiseAbs().maxCoeff(), 0.0);
+      expectSameEvidence(evOnTime, evLate, nameA + " -> " + nameB);
+    }
+    for (const std::int64_t target : targets) {
+      if (target <= stampA) {
+        continue;
+      }
+      const RelativeEvidenceV2 evOnTime =
+        onTime.companion.queryRelativeToStamp(onTime.handles.at(nameA), Drive::stamp(target));
+      const RelativeEvidenceV2 evLate =
+        late.companion.queryRelativeToStamp(late.handles.at(nameA), Drive::stamp(target));
+      ASSERT_EQ(validateRelativeEvidenceV2(evOnTime), ValidateStatus::kOk);
+      ASSERT_EQ(evOnTime.thetaCols, RouteADrive13D::kThetaCols);
+      expectSameEvidence(evOnTime, evLate, nameA + " -> stamp " + std::to_string(target));
+    }
   }
 }
 

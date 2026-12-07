@@ -170,6 +170,36 @@ TEST(WheelSampleRing, OnlyTheWindowCountsAndAnEmptyWindowHasNoSpeed)
   EXPECT_FALSE(WheelSampleRing(4).fitAt(2.0, 0.5).has_value());  // no samples at all
 }
 
+// A fit names the oldest and newest sample it took. A later fit that reads only the samples stamped after the newest
+// one shares none with it; without that mark it reads the whole window as before.
+TEST(WheelSampleRing, AFitAfterAnotherFitsNewestSampleSharesNoneOfItsSamples)
+{
+  // Stamps of a few seconds, where double seconds are exact to the nanosecond: 1.5 s ... 2.0 s on v = 1 + (t - 1.5).
+  WheelSampleRing ring(16);
+  for (int k = 0; k <= 5; ++k) {
+    const std::int64_t stamp = 1500000000LL + k * 100000000LL;
+    ASSERT_TRUE(ring.pushSample(stamp, 1.0 + 0.1 * k, true));
+    ASSERT_TRUE(ring.attachSigma(stamp, 0.002, kUnobserved));
+  }
+  const auto edge = ring.fitAt(1.8, 0.35);
+  ASSERT_TRUE(edge.has_value());
+  EXPECT_EQ(edge->samples, 4);
+  EXPECT_EQ(edge->first_stamp_ns, 1500000000LL);
+  EXPECT_EQ(edge->last_stamp_ns, 1800000000LL);
+  const auto later = ring.fitAt(2.0, 0.55, nullptr, edge->last_stamp_ns);
+  ASSERT_TRUE(later.has_value());
+  EXPECT_EQ(later->samples, 2);
+  EXPECT_EQ(later->first_stamp_ns, 1900000000LL);
+  EXPECT_EQ(later->last_stamp_ns, 2000000000LL);
+  EXPECT_NEAR(later->v, 1.5, 1e-12);
+  const auto unmarked = ring.fitAt(2.0, 0.55);
+  ASSERT_TRUE(unmarked.has_value());
+  EXPECT_EQ(unmarked->samples, 6);
+  fast_lio::WheelFitStatus status;
+  EXPECT_FALSE(ring.fitAt(1.8, 0.35, &status, edge->last_stamp_ns).has_value());
+  EXPECT_EQ(status, fast_lio::WheelFitStatus::kNoSample);
+}
+
 TEST(WheelSampleRing, PairsByExactStampInEitherArrivalOrder)
 {
   // The gated speed first, or its variances first: the same entry.
@@ -572,6 +602,62 @@ TEST(AngularEndpoint, InvalidInputsAreRefusedWithTheirReason)
             WheelAngularStatus::kNonFiniteEndpoint);
 }
 
+namespace
+{
+// The fields of an IMU message the endpoint reads.
+struct ImuReading
+{
+  struct
+  {
+    struct
+    {
+      std::int32_t sec = 0;
+      std::uint32_t nanosec = 0;
+    } stamp;
+  } header;
+  struct
+  {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+  } angular_velocity;
+};
+}  // namespace
+
+// The endpoint names the samples it reads. Past a mark, the stamp of the newest sample another measurement took, an
+// endpoint that would read a sample at or before the mark is unavailable; one that reads only later samples is the
+// endpoint it is without a mark.
+TEST(AngularEndpoint, AnEndpointPastAMarkReadsNoSampleAtOrBeforeIt)
+{
+  std::vector<ImuReading> readings(20);
+  std::vector<const ImuReading *> imu;
+  for (int i = 1; i <= 20; ++i) {
+    ImuReading & reading = readings[static_cast<std::size_t>(i - 1)];
+    reading.header.stamp.nanosec = static_cast<std::uint32_t>(i * 5000000);
+    reading.angular_velocity.z = 2.0 * (i / 200.0);
+    imu.push_back(&reading);
+  }
+  const Eigen::Vector3d variance = Eigen::Vector3d::Constant(1e-4);
+  // At a sample: that sample alone.
+  const WheelAngularEndpoint at = fast_lio::angularEndpointFromImu(imu, 0.1, variance);
+  ASSERT_EQ(at.status, WheelAngularStatus::kValid);
+  EXPECT_EQ(at.first_stamp_ns, 100000000);
+  EXPECT_EQ(at.last_stamp_ns, 100000000);
+  const WheelAngularEndpoint before_mark = fast_lio::angularEndpointFromImu(imu, 0.1, variance, 99999999);
+  ASSERT_EQ(before_mark.status, WheelAngularStatus::kValid);
+  EXPECT_TRUE(before_mark.raw == at.raw);
+  EXPECT_EQ(fast_lio::angularEndpointFromImu(imu, 0.1, variance, 100000000).status,
+            WheelAngularStatus::kEndpointUnavailable);
+  // Past the last sample: the trend of the last two.
+  const WheelAngularEndpoint past = fast_lio::angularEndpointFromImu(imu, 0.1025, variance);
+  ASSERT_EQ(past.status, WheelAngularStatus::kValid);
+  EXPECT_EQ(past.first_stamp_ns, 95000000);
+  EXPECT_EQ(past.last_stamp_ns, 100000000);
+  EXPECT_EQ(fast_lio::angularEndpointFromImu(imu, 0.1025, variance, 94999999).status, WheelAngularStatus::kValid);
+  EXPECT_EQ(fast_lio::angularEndpointFromImu(imu, 0.1025, variance, 95000000).status,
+            WheelAngularStatus::kEndpointUnavailable);
+}
+
 TEST(WheelNoise, GyroCovarianceUsesParameterAndNotBiasP)
 {
   // numerical-design.txt:L41. These coefficients are A_r A_r^T for the frozen lever.
@@ -730,6 +816,30 @@ TEST(SlipPhi, WindowMeanOfTheRawForwardSpecificForceInGMinusTheIntercept)
     rotation(0.3, Eigen::Vector3d::UnitZ()) * rotation(-0.1, Eigen::Vector3d::UnitY());
   const Eigen::Vector3d a_robot(1.2, -0.4, 9.7);
   EXPECT_NEAR(wheelForward(R_robot_to_imu, R_robot_to_imu * a_robot), 1.2, 1e-14);
+}
+
+// Past a mark the regressor reads only the samples after it: another measurement used those at or before it.
+TEST(SlipPhi, PastAMarkOnlyTheLaterSamplesCount)
+{
+  // The samples of the test above: after 11.5 s the window holds i = 151 ... 200, whose mean is 0.05 + 0.001 * 175.5.
+  std::vector<std::pair<double, double>> samples;
+  fast_lio::WheelSpeedInput input;
+  for (int i = 0; i <= 200; ++i) {
+    samples.emplace_back((1000 + i) / 100.0, fast_lio::kSlipGravity * (0.05 + 0.001 * i));
+    input.recordImu(samples.back().first, samples.back().second);
+  }
+  const auto later = slipPhi(samples, 12.0, 1.0, 0.0, 11.5);
+  ASSERT_TRUE(later.has_value());
+  EXPECT_NEAR(*later, 0.05 + 0.001 * 175.5, 1e-12);
+  EXPECT_FALSE(slipPhi(samples, 12.0, 1.0, 0.0, 12.0).has_value());  // the mark is the window's newest sample
+
+  // The input's mark is an IMU stamp, read as rclcpp::Time::seconds() reads it.
+  const auto marked = input.slipFractionAt(12.0, 1.0, 0.0, std::int64_t{11500000000});
+  ASSERT_TRUE(marked.has_value());
+  EXPECT_EQ(*marked, *later);
+  const auto unmarked = input.slipFractionAt(12.0, 1.0, 0.0);
+  ASSERT_TRUE(unmarked.has_value());
+  EXPECT_NEAR(*unmarked, 0.2, 1e-12);
 }
 
 TEST(WheelMeasurementModel, LeverArmSignMatchesLegEdgeVelocity)

@@ -106,6 +106,12 @@ inline bool legEdgeValid(int samples, double vx)
 }
 
 /// What a leg edge's velocity is made of besides the speed and the rate, and the sizes of its errors.
+///
+/// The legs' velocity error at an edge, in their frame, is an error of the edge's own (independent of every other
+/// edge) and a bias common to a window. Without the bridge's variances the edge's own error is edge_vel_sigma per
+/// axis (no more than the axis's wheel_vel_sigma), along the forward speed at least the fit's own scatter; what the
+/// axis's wheel_vel_sigma holds beyond it is the common bias. A model that states no noise at all is no model,
+/// unless allow_zero_noise_model says a test means it.
 struct LegEdgeModel
 {
   Eigen::Matrix3d robot_to_imu = Eigen::Matrix3d::Identity();  ///< the legs' frame into the IMU's
@@ -113,6 +119,9 @@ struct LegEdgeModel
   double lever_sigma = 0.0;                                    ///< m, per axis of the lever
   double mount_sigma = 0.0;                                    ///< rad, per axis of robot_to_imu
   bool variances_from_topic = false;                           ///< the fit's sample variances are the bridge's own
+  double edge_vel_sigma = 0.0;                                 ///< m/s, an edge's own velocity sigma
+  Eigen::Vector3d wheel_vel_sigma = Eigen::Vector3d::Zero();   ///< m/s, the legs' velocity sigma per axis, legs' frame
+  bool allow_zero_noise_model = true;
 };
 
 /// (m/s)^2, the fitted forward speed's variance at the endpoint (gain the speed's scale and slip correction). With
@@ -132,38 +141,69 @@ inline double legEdgeForwardVariance(const WheelFit & fit, double gain, bool var
 
 /// The IMU point's velocity at a scan's end from the legs, v = R_robot_to_imu (g vx, 0, 0) + (omega - b_g) x r, with
 /// vx the speed fitted at the end (wheel_measurement.hpp), g its scale and slip correction (forward_gain) and omega
-/// the gyro's endpoint at the same instant. Its covariance takes every error to first order, each independent of
-/// the others: the fitted speed's (and the lateral one where the bridge observes it), the body's velocity
-/// oscillation within the scan (oscillation, IMU frame), the gyro endpoint's and the bias estimate's through the
-/// lever, the lever's own, and the mounting rotation's, which turns the forward velocity. Invalid without a fit,
-/// an endpoint or a gain.
+/// the gyro's endpoint at the same instant. Every error of it to first order has its own place, so that what two
+/// edges share is taken once (the fit's samples are the edge's alone: no wheel update reads them):
+///  - covariance: the legs' own velocity error at this edge, R diag(own) R^T, plus the body's velocity oscillation
+///    within the scan (oscillation, IMU frame). Per axis of the legs' frame `own` is the bridge's variance where it
+///    states one, otherwise the model's edge sigma (forward at least the fit's own scatter, gained);
+///  - gyro_end_cov: the gyro endpoint's error, which reaches the velocity through the lever;
+///  - structure(): the lever's and the mounting rotation's errors and the window-common bias of the legs' velocity
+///    (per axis the declared wheel sigma beyond the edge's own).
+/// The gyro bias estimate's error is the filter's own and stays out. Invalid without a fit, an endpoint or a gain,
+/// and without any statement of noise unless the model allows none.
 inline SpecificForceEdge legSpecificForceEdge(const std::optional<WheelFit> & fit,
                                               const WheelAngularEndpoint & angular,
                                               std::optional<double> forward_gain,
                                               const Eigen::Vector3d & gyro_bias,
-                                              const Eigen::Matrix3d & gyro_bias_cov,
                                               const Eigen::Matrix3d & oscillation,
                                               const LegEdgeModel & model)
 {
   if (!fit || !legEdgeValid(fit->samples, fit->v) || angular.status != WheelAngularStatus::kValid || !forward_gain) {
     return {};
   }
+  const bool declared = model.edge_vel_sigma > 0.0 || model.wheel_vel_sigma.maxCoeff() > 0.0;
+  if (!model.allow_zero_noise_model && !model.variances_from_topic && !declared) {
+    return {};
+  }
   const double gain = *forward_gain;
+  const double edge_sigma = std::max(model.edge_vel_sigma, 0.0);
+  const double edge_forward_var = gain * gain * edge_sigma * edge_sigma;
+  const auto edge_axis_var = [edge_sigma](double axis_sigma) {
+    const double sigma = axis_sigma > 0.0 ? std::min(edge_sigma, axis_sigma) : edge_sigma;
+    return sigma * sigma;
+  };
+  const Eigen::Vector3d & axis_sigma = model.wheel_vel_sigma;
+  const bool lateral_from_topic = model.variances_from_topic && fit->lateral_observed;
+  const Eigen::Vector3d own(model.variances_from_topic
+                              ? legEdgeForwardVariance(*fit, gain, true)
+                              : std::max(legEdgeForwardVariance(*fit, gain, false), edge_forward_var),
+                            lateral_from_topic ? fit->endpoint_bound_lat : edge_axis_var(axis_sigma.y()),
+                            edge_axis_var(axis_sigma.z()));
+  const Eigen::Vector3d common_root(
+    model.variances_from_topic
+      ? 0.0
+      : std::sqrt(std::max(gain * gain * axis_sigma.x() * axis_sigma.x() - edge_forward_var, 0.0)),
+    lateral_from_topic ? 0.0 : std::sqrt(std::max(axis_sigma.y() * axis_sigma.y() - own.y(), 0.0)),
+    std::sqrt(std::max(axis_sigma.z() * axis_sigma.z() - own.z(), 0.0)));
+
   const Eigen::Vector3d rate = angular.raw - gyro_bias;
-  const Eigen::Vector3d forward = model.robot_to_imu * Eigen::Vector3d(gain * fit->v, 0.0, 0.0);
-  const double lateral_var = model.variances_from_topic && fit->lateral_observed ? fit->endpoint_bound_lat : 0.0;
-  const Eigen::Vector3d speed_var(legEdgeForwardVariance(*fit, gain, model.variances_from_topic), lateral_var, 0.0);
-  const Eigen::Matrix3d lever = wheel_detail::skew(model.lever_arm);
-  const Eigen::Matrix3d turn = wheel_detail::skew(rate);
-  const Eigen::Matrix3d mount = wheel_detail::skew(forward);
-  Eigen::Matrix3d cov = model.robot_to_imu * speed_var.asDiagonal() * model.robot_to_imu.transpose() + oscillation;
-  cov.noalias() += lever * (angular.covariance + gyro_bias_cov) * lever.transpose();
-  cov.noalias() += (model.lever_sigma * model.lever_sigma) * turn * turn.transpose();
-  cov.noalias() += (model.mount_sigma * model.mount_sigma) * mount * mount.transpose();
+  const Eigen::Matrix3d cov = model.robot_to_imu * own.asDiagonal() * model.robot_to_imu.transpose() + oscillation;
   SpecificForceEdge edge(legEdgeVelocity(gain * fit->v, model.robot_to_imu, rate, model.lever_arm),
                          Eigen::Matrix3d(0.5 * (cov + cov.transpose())),
                          true);
-  edge.valid = edge.velocity.allFinite() && edge.covariance.allFinite();
+  edge.lever_arm = model.lever_arm;
+  edge.gyro_end_cov = angular.covariance;
+  edge.rate_body = rate;
+  edge.forward_vel_body = model.robot_to_imu * Eigen::Vector3d(gain * fit->v, 0.0, 0.0);
+  edge.coherent_bias_root_imu = model.robot_to_imu * common_root.asDiagonal();
+  edge.lever_sigma = model.lever_sigma;
+  edge.mount_sigma = model.mount_sigma;
+  edge.first_wheel_stamp_ns = fit->first_stamp_ns;
+  edge.last_wheel_stamp_ns = fit->last_stamp_ns;
+  edge.last_imu_stamp_ns = angular.last_stamp_ns;
+  edge.has_leg_kinematics = true;
+  edge.valid = edge.velocity.allFinite() && edge.covariance.allFinite() && edge.gyro_end_cov.allFinite() &&
+               edge.coherent_bias_root_imu.allFinite();
   return edge;
 }
 

@@ -539,6 +539,14 @@ struct HitKeyframePrior
   std::vector<fe_export_v2::Matrix6d> gamma;
   Eigen::MatrixXd liveAnchor;
   Eigen::MatrixXd anchor;
+  // A calibration Theta that moves the frame's rows and the keyframes' map alike, considered and not estimated
+  // (Schmidt): its covariance thetaCov (dTheta x dTheta; empty: none), the live state's sensitivity to it
+  // liveTheta (live x dTheta, in the prior's tangent), the frame's own pose-equivalent sensitivity poseTheta
+  // (6 x dTheta, on the observed pose) and the hit keyframes' anchorTheta (6 k x dTheta, in gamma's order).
+  Eigen::MatrixXd thetaCov;
+  Eigen::MatrixXd liveTheta;
+  Eigen::MatrixXd poseTheta;
+  Eigen::MatrixXd anchorTheta;
 };
 
 // A frame's rows as one statistic of unit noise. The rows observe y = H x - sum_r E_r H_pose gamma_r kappa_r + v
@@ -602,6 +610,11 @@ struct CollectiveSkfUpdate
   Eigen::Matrix<double, LiveDim, LiveDim> aTop18, qKTop18;
   Eigen::Matrix<double, LiveDim, Eigen::Dynamic> wTop18;
   CollectiveAnchorScratch<ActiveDim> anchor;
+  // The considered calibration's whitened sensitivity Delta = C (J_x + E) - sum_r T_r J_r (ActiveDim x dTheta;
+  // no columns without one), and what it adds to Cov(x_L, z) and to Cov(z).
+  Eigen::Matrix<double, ActiveDim, Eigen::Dynamic, Eigen::ColMajor, ActiveDim, fe_export_v2::kMaxThetaCols> deltaTheta;
+  ClusterLiveActiveBlock<ActiveDim, LiveDim> thetaCross;
+  Eigen::Matrix<double, ActiveDim, ActiveDim> thetaInnovation;
 };
 
 // T for the keyframes of eq, in their order. poseTransport is applied to every gamma first: the caller's
@@ -654,18 +667,25 @@ void reduceWhitenedAnchor(const CrossOf & crossOf, const PairOf & pairOf, Collec
 // Only the pose has anchors. rotConsiderKeep, when given, is what a parked frame keeps of the rotation
 // correction (the heading projector of the roll and pitch consider step). It multiplies the rotation rows of
 // K, so the update and everything closed from it describe the projected update.
+// With a considered calibration (considerCalibration()) V and S also take its share: V + J_x Sigma Delta^T and
+// S + Delta Sigma Delta^T. The live covariance the gain is closed against stays the stochastic one.
 template<int ActiveDim, int LiveDim, typename Derived>
 void solveWhitenedGain(const Eigen::MatrixBase<Derived> & pLl,
                        const WhitenedLidarStatistic<ActiveDim> & statistic,
                        const Eigen::Matrix3d * rotConsiderKeep,
-                       CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+                       CollectiveSkfUpdate<ActiveDim, LiveDim> & out,
+                       bool considersCalibration = false)
 {
   using Active = Eigen::Matrix<double, ActiveDim, ActiveDim>;
-  const ClusterLiveActiveBlock<ActiveDim, LiveDim> cross =
+  ClusterLiveActiveBlock<ActiveDim, LiveDim> cross =
     pLl.template block<LiveDim, ActiveDim>(0, 0) * statistic.modes.transpose() - out.liveEta;
   const Active projected = statistic.modes * out.liveEta.template topRows<ActiveDim>();
   Active innovation = statistic.modes * cross.template topRows<ActiveDim>() - projected.transpose() + out.etaEta;
   innovation = (0.5 * (innovation + innovation.transpose())).eval();
+  if (considersCalibration) {
+    cross += out.thetaCross;
+    innovation += out.thetaInnovation;
+  }
   innovation.diagonal().array() += 1.0;
   // S is the identity plus a covariance. A prior far enough from one can still leave it without a Cholesky
   // factor; the pivoted factorisation solves the same system.
@@ -678,6 +698,44 @@ void solveWhitenedGain(const Eigen::MatrixBase<Derived> & pLl,
     out.gain.template middleRows<3>(3) = (*rotConsiderKeep * out.gain.template middleRows<3>(3)).eval();
   out.kh.noalias() = out.gain * statistic.z;
   out.kActive.noalias() = out.gain * statistic.modes;
+}
+
+// The share of a considered calibration Theta (HitKeyframePrior::thetaCov) in the whitened statistic: the frame's
+// rows see it through the live pose's sensitivity and the frame's own, the keyframes' map through theirs, so
+// z = C e - sum_r T_r kappa_r + Delta Theta + n with Delta = C (J_x + E) - sum_r T_r J_r. A keyframe written at the
+// attitude the frame sees it from cancels the frame's own share; one the frame does not hit (a prior map's
+// point) leaves C (J_x + E) whole. transport carries liveTheta as it does liveAnchor. Returns whether there is one;
+// a Theta of more than kMaxThetaCols columns is refused. Its blocks live on the stack.
+template<int ActiveDim, int LiveDim>
+bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
+                         const HitKeyframePrior & prior,
+                         const Eigen::Matrix<double, LiveDim, LiveDim> & transport,
+                         CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+{
+  constexpr int kMaxTheta = fe_export_v2::kMaxThetaCols;
+  const Eigen::Index dTheta = prior.thetaCov.cols();
+  if (dTheta == 0) {
+    out.deltaTheta.resize(ActiveDim, 0);
+    return false;
+  }
+  if (dTheta > kMaxTheta || prior.thetaCov.rows() != dTheta || prior.liveTheta.rows() != LiveDim ||
+      prior.liveTheta.cols() != dTheta || prior.poseTheta.rows() != 6 || prior.poseTheta.cols() != dTheta ||
+      prior.anchorTheta.rows() != out.anchor.cols || (out.anchor.cols > 0 && prior.anchorTheta.cols() != dTheta))
+    throw std::invalid_argument("considered calibration dimensions");
+  const Eigen::Matrix<double, LiveDim, Eigen::Dynamic, Eigen::ColMajor, LiveDim, kMaxTheta> live =
+    transport * prior.liveTheta;
+  Eigen::Matrix<double, ActiveDim, Eigen::Dynamic, Eigen::ColMajor, ActiveDim, kMaxTheta> observed =
+    live.template topRows<ActiveDim>();
+  observed.template topRows<6>() += prior.poseTheta;
+  out.deltaTheta.noalias() = statistic.modes * observed;
+  if (out.anchor.cols > 0)
+    out.deltaTheta.noalias() -= out.anchor.transform.leftCols(out.anchor.cols) * prior.anchorTheta;
+  const Eigen::Matrix<double, Eigen::Dynamic, ActiveDim, Eigen::ColMajor, kMaxTheta, ActiveDim> spread =
+    prior.thetaCov * out.deltaTheta.transpose();
+  out.thetaCross.noalias() = live * spread;
+  out.thetaInnovation.noalias() = out.deltaTheta * spread;
+  out.thetaInnovation = (0.5 * (out.thetaInnovation + out.thetaInnovation.transpose())).eval();
+  return true;
 }
 
 // The gain from blocks the caller holds, which lie side by side. transport is that of the caller's live
@@ -703,7 +761,8 @@ void solveCollectiveGain(const Eigen::MatrixBase<Derived> & pLl,
     },
     out);
   out.liveEta = (transport * out.liveEta).eval();
-  solveWhitenedGain(pLl, statistic, rotConsiderKeep, out);
+  const bool considers = considerCalibration(statistic, prior, transport, out);
+  solveWhitenedGain(pLl, statistic, rotConsiderKeep, out, considers);
 }
 
 // The witness of that gain once the live tangent is reset, from the T of the solve: the posterior error is

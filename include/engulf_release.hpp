@@ -9,8 +9,8 @@
 // sensor) and the map was rebuilt around the wrong pose.
 //
 // This header decides the released velocity (legs, kept estimate, or the legacy zero) with the 1-σ that
-// assignment deserves. Pure C++ + Eigen, no ROS, no estimator types: the caller applies the velocity through
-// change_x / resetVelocityBlock.
+// assignment deserves. Pure C++ + Eigen, no ROS, no estimator types: the caller applies the velocity and its
+// sigma through esekf::assign_velocity_with_covariance.
 
 #pragma once
 

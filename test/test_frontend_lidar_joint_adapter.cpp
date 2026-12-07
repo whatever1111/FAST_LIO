@@ -1310,19 +1310,15 @@ lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> normalEquations(const Sh
   return equations;
 }
 
-// Sigma_scan of the frame: the M20's angular noise (config/profiles/m20/fast_lio.yaml), a scan's gyro noise, a 2 ms
-// head time offset over a rate that changes by 0.3 rad/s about the vertical across the scan, and the deskew shear.
-// The position's block is zero, so it is of rank 3.
+// Sigma_scan of the frame: the M20's angular noise (config/profiles/m20/fast_lio.yaml) about the frame's lidar, a
+// scan's gyro walk and the deskew shear. The angular noise does not move the body along the lidar's lever, so Sigma is
+// singular (rank 5).
 Eigen::Matrix<double, 6, 6> scanSharedPoseError(const Eigen::Matrix3d & shear)
 {
-  Eigen::Matrix3d scan_rot_noise = Eigen::Vector3d(2.5e-8, 3.0e-8, 2.0e-8).asDiagonal();
-  scan_rot_noise(0, 1) = scan_rot_noise(1, 0) = 0.4e-8;
-  const Eigen::Vector3d rate_change(0.05, -0.08, 0.3);
-  const Eigen::Matrix3d time_offset = 2e-3 * 2e-3 * rate_change * rate_change.transpose();
-  Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
-  shared.bottomRightCorner<3, 3>() =
-    fast_lio::computeScanCoherentRotCov(0.05003 * M_PI / 180.0, scan_rot_noise, time_offset, shear);
-  return shared;
+  Eigen::Matrix3d gyro_walk = Eigen::Vector3d(2.5e-8, 3.0e-8, 2.0e-8).asDiagonal();
+  gyro_walk(0, 1) = gyro_walk(1, 0) = 0.4e-8;
+  return fast_lio::computeScanSharedPoseCov(
+    Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.3, -0.1, 0.2), 0.05003 * M_PI / 180.0, gyro_walk, shear);
 }
 
 // The deskew shear of a level body: 0.1 s scans, 400 rows over a 2 m lever, a vertical velocity sigma of 11 mm/s and

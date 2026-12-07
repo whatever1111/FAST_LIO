@@ -9,13 +9,83 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <new>
+#include <optional>
 #include <vector>
 
+#include "export_imu_substep.hpp"
 #include "imu_exact_discretization.hpp"
+#include "imu_specific_force_window.hpp"
 #include "scan_coherent_pose_noise.hpp"
+#include "stationary_gravity_rows.hpp"
 #include "use-ikfom.hpp"
+
+// Observe allocations only around the steps, never around gtest reporting.
+namespace
+{
+thread_local bool observe_allocations = false;
+thread_local std::size_t allocations = 0;
+}  // namespace
+void * operator new(std::size_t size)
+{
+  if (observe_allocations)
+    ++allocations;
+  if (void * result = std::malloc(size ? size : 1))
+    return result;
+  throw std::bad_alloc();
+}
+void * operator new[](std::size_t size)
+{
+  return ::operator new(size);
+}
+void operator delete(void * ptr) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr) noexcept
+{
+  std::free(ptr);
+}
+void operator delete(void * ptr, std::size_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr, std::size_t) noexcept
+{
+  std::free(ptr);
+}
+void * operator new(std::size_t size, std::align_val_t alignment)
+{
+  if (observe_allocations)
+    ++allocations;
+  void * result = nullptr;
+  if (posix_memalign(&result, static_cast<std::size_t>(alignment), size ? size : 1) != 0)
+    throw std::bad_alloc();
+  return result;
+}
+void * operator new[](std::size_t size, std::align_val_t alignment)
+{
+  return ::operator new(size, alignment);
+}
+void operator delete(void * ptr, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete(void * ptr, std::size_t, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
+void operator delete[](void * ptr, std::size_t, std::align_val_t) noexcept
+{
+  std::free(ptr);
+}
 
 namespace
 {
@@ -561,6 +631,128 @@ TEST(ExactImuDiscretization, TheFilterTakesThePairItKeepsForTheExport)
 
 namespace
 {
+// The state after a gap step, in closed form, as ImuProcess::predictStep hands it to the filter.
+state_ikfom gapStep(const state_ikfom & state, const input_ikfom & input, double h)
+{
+  const fast_lio::ImuStepInput in = stepInput(state, input, h);
+  const fast_lio::ImuNominalStep nominal = fast_lio::propagateExactGapNominal(in, state.pos, state.vel);
+  state_ikfom next = state;
+  next.rot = state.rot * SO3::exp(nominal.turn);
+  next.vel = nominal.velocity;
+  next.pos = nominal.position;
+  return next;
+}
+}  // namespace
+
+// Across an IMU gap the body keeps its world velocity and turns at the gap's rate. The transition is that step's
+// derivative over the filter's error state, every column of it: nothing reaches the velocity or the position from
+// the attitude, the biases or the gravity.
+TEST(ExactGapDiscretization, TheTransitionIsTheGapStepsDerivativeOverTheFiltersTangent)
+{
+  constexpr double kH = 0.05;
+  const state_ikfom before = initialState();
+  const input_ikfom input = turningInput();
+  const state_ikfom after = gapStep(before, input, kH);
+  ASSERT_TRUE(Eigen::Vector3d(after.vel) == Eigen::Vector3d(before.vel));
+  Cov numerical;
+  for (int col = 0; col < numerical.cols(); ++col) {
+    state_ikfom plus_state = before;
+    state_ikfom minus_state = before;
+    plus_state.boxplus(Delta(kStep * Delta::Unit(col)));
+    minus_state.boxplus(Delta(-kStep * Delta::Unit(col)));
+    Delta plus;
+    Delta minus;
+    gapStep(plus_state, input, kH).boxminus(plus, after);
+    gapStep(minus_state, input, kH).boxminus(minus, after);
+    numerical.col(col) = (plus - minus) / (2.0 * kStep);
+  }
+  fast_lio::ExactImuStep23::Matrix phi;
+  fast_lio::fillExactGapTransition23(stepInput(before, input, kH), phi);
+  EXPECT_LT((phi - numerical).cwiseAbs().maxCoeff(), 1e-9);
+}
+
+// The gap step's noise is the gyro's white noise and the two biases' walks alone: no accelerometer reading exists to
+// carry white noise into the velocity or the position, whatever its density. On the attitude and the biases it is a
+// step with readings' noise, which does not depend on the readings' force there.
+TEST(ExactGapDiscretization, TheNoiseIsTheGyrosAndTheBiasesWalksAlone)
+{
+  constexpr double kH = 0.05;
+  const fast_lio::ImuStepInput in = stepInput(initialState(), turningInput(), kH);
+  fast_lio::ImuContinuousPsd psd = anisotropicDensities();
+  const fast_lio::ExactImuStep23 gap = fast_lio::computeExactGapDiscretization(in, psd);
+  const fast_lio::ExactImuStep23 read = fast_lio::computeExactImuDiscretization(in, psd);
+  EXPECT_TRUE(gap.qd.middleRows<3>(0).isZero(0.0));
+  EXPECT_TRUE(gap.qd.middleRows<6>(6).isZero(0.0));
+  EXPECT_TRUE(gap.qd.middleRows<3>(12).isZero(0.0));
+  EXPECT_TRUE(gap.qd.bottomRows<2>().isZero(0.0));
+  EXPECT_TRUE(gap.qd == gap.qd.transpose());
+  const double scale = gap.qd.cwiseAbs().maxCoeff();
+  for (const int row : {3, 15, 18}) {
+    for (const int col : {3, 15, 18}) {
+      EXPECT_LT((gap.qd.block<3, 3>(row, col) - read.qd.block<3, 3>(row, col)).cwiseAbs().maxCoeff(), 1e-14 * scale)
+        << row << "," << col;
+    }
+  }
+  psd.acc *= 100.0;
+  EXPECT_TRUE(fast_lio::computeExactGapDiscretization(in, psd).qd == gap.qd);
+}
+
+// A gap step split anywhere composes to the whole: the end state and the transition exactly, and the noise to the
+// error of its four-node quadrature over a turning integrand.
+TEST(ExactGapDiscretization, AGapStepSplitAnywhereComposesToTheWholeStep)
+{
+  constexpr double kH = 0.05;
+  constexpr double kAlpha = 0.37;
+  const state_ikfom before = initialState();
+  const input_ikfom input = turningInput();
+  const fast_lio::ImuContinuousPsd psd = anisotropicDensities();
+  const state_ikfom middle = gapStep(before, input, kAlpha * kH);
+  Delta state_error;
+  gapStep(middle, input, (1.0 - kAlpha) * kH).boxminus(state_error, gapStep(before, input, kH));
+  EXPECT_LT(state_error.cwiseAbs().maxCoeff(), 1e-14);
+
+  const fast_lio::ExactImuStep23 whole = fast_lio::computeExactGapDiscretization(stepInput(before, input, kH), psd);
+  const fast_lio::ExactImuStep23 first =
+    fast_lio::computeExactGapDiscretization(stepInput(before, input, kAlpha * kH), psd);
+  const fast_lio::ExactImuStep23 second =
+    fast_lio::computeExactGapDiscretization(stepInput(middle, input, (1.0 - kAlpha) * kH), psd);
+  EXPECT_LT((second.phi * first.phi - whole.phi).cwiseAbs().maxCoeff(), 1e-14);
+  const fast_lio::ExactImuStep23::Matrix composed = second.phi * first.qd * second.phi.transpose() + second.qd;
+  EXPECT_LT((composed - whole.qd).cwiseAbs().maxCoeff(), 1e-12 * whole.qd.cwiseAbs().maxCoeff());
+}
+
+// Between two knots of a step a point lies on the step's own curve: the segment's displacement at the step's end is
+// the closed form's position, and part way along it the closed form of the shorter step. A constant acceleration over
+// the step misses the turn of the force by more than a tenth of a millimetre. A gap's segment moves with the knot's
+// velocity alone.
+TEST(DeskewSegment, APointBetweenTwoKnotsLiesOnTheStepsCurve)
+{
+  constexpr double kH = 0.05;
+  fast_lio::ImuStepInput in;
+  in.h = kH;
+  in.rotation = turnBy(Eigen::Vector3d(0.4, -0.2, 0.9));
+  in.rate = Eigen::Vector3d(0.7, -0.5, 1.1);
+  in.specific_force = Eigen::Vector3d(1.5, -0.8, 9.81);
+  const Eigen::Vector3d gravity(0.0, 0.0, -9.81);
+  const Eigen::Vector3d velocity(0.9, -0.3, 0.1);
+  const fast_lio::DeskewSegment segment(in.rotation, in.rate, in.specific_force, gravity);
+  for (const double fraction : {1.0, 0.37}) {
+    fast_lio::ImuStepInput part = in;
+    part.h = fraction * kH;
+    const Eigen::Vector3d closed_form =
+      fast_lio::propagateExactImuNominal(part, Eigen::Vector3d::Zero(), velocity, gravity).position;
+    EXPECT_LT((segment.displacement(part.h, velocity) - closed_form).cwiseAbs().maxCoeff(), 1e-15) << fraction;
+  }
+  const Eigen::Vector3d constant_acceleration =
+    kH * velocity + 0.5 * kH * kH * (in.rotation * in.specific_force + gravity);
+  EXPECT_GT((segment.displacement(kH, velocity) - constant_acceleration).norm(), 1e-4);
+  const fast_lio::DeskewSegment gap;
+  const double s = 0.37 * kH;
+  EXPECT_TRUE(gap.displacement(s, velocity) == s * velocity);
+}
+
+namespace
+{
 constexpr double kScanStep = 0.005;
 constexpr int kScanSteps = 20;  // a 0.1 s scan
 
@@ -587,8 +779,8 @@ TEST(ScanDeskewSummary, ABodyThatOnlyTurnsInGravityHasNoVelocityOscillation)
     const Eigen::Matrix3d half = turnBy(0.5 * kScanStep * rate);
     const Eigen::Matrix3d start_from_mid = start_from_now * half;
     const Eigen::Vector3d force = start_from_mid.transpose() * gravity_force;
-    sway.addStep(Eigen::Matrix3d::Zero(), rate, kScanStep, force);
-    surge.addStep(Eigen::Matrix3d::Zero(), rate, kScanStep, (1.0 + 0.25 * std::sin(2.0 * M_PI * 20.0 * t)) * force);
+    sway.addStep(Eigen::Vector3d::Zero(), rate, kScanStep, force);
+    surge.addStep(Eigen::Vector3d::Zero(), rate, kScanStep, (1.0 + 0.25 * std::sin(2.0 * M_PI * 20.0 * t)) * force);
     start_from_now = start_from_mid * half;
   }
   ASSERT_GT(sway.vel_integral.norm(), 0.9);
@@ -605,7 +797,7 @@ TEST(ScanDeskewSummary, TheVelocityOscillationIsTheDetrendedSecondMoment)
   for (int k = 0; k < kScanSteps; ++k) {
     forces.push_back(9.81 + 2.5 * std::sin(2.0 * M_PI * 20.0 * (k + 0.5) * kScanStep));
     surge.addStep(
-      Eigen::Matrix3d::Zero(), Eigen::Vector3d::Zero(), kScanStep, Eigen::Vector3d(0.0, 0.0, forces.back()));
+      Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), kScanStep, Eigen::Vector3d(0.0, 0.0, forces.back()));
   }
   const double span = kScanSteps * kScanStep;
   double end_velocity = 0.0;
@@ -633,26 +825,68 @@ TEST(ScanDeskewSummary, TheVelocityOscillationIsTheDetrendedSecondMoment)
   EXPECT_LT(off_surge, 1e-18);
 }
 
-// The head's time offset turns each point by the rate's change from it to the scan's end: over a gait whose rate
-// swings about zero that is sigma_tau^2 (1/T) sum h (w_T - w_k)(w_T - w_k)^T, and a constant rate turns nothing.
-TEST(ScanDeskewSummary, TheTimeOffsetTurnsByTheRatesSpreadAboutTheScansEnd)
+// The gyro's walk the deskew carries into a scan's points is, on average over them, (1/T^2) int_0^T u^2 S(u) Q_g
+// S(u)^T du in the body frame at the scan's end, S(u) = R(T)^T R(u). A body that turns a quarter about x and then a
+// quarter about z carries its anisotropic noise through both turns: composite Simpson over the closed-form attitude
+// agrees to the rounding of the steps' sums, and the walk taken in a frame that does not turn, Q_g T / 3, does not.
+TEST(ScanDeskewSummary, TheGyroWalkIsCarriedToTheScansEndAlongItsTurn)
 {
-  constexpr double kSigmaTau = 0.002;
-  fast_lio::ScanDeskewSummary gait;
-  fast_lio::ScanDeskewSummary steady;
-  std::vector<Eigen::Vector3d> rates;
-  for (int k = 0; k < kScanSteps; ++k) {
-    rates.push_back(gaitRate((k + 0.5) * kScanStep));
-    gait.addStep(Eigen::Matrix3d::Zero(), rates.back(), kScanStep, Eigen::Vector3d(0.0, 0.0, 9.81));
-    steady.addStep(Eigen::Matrix3d::Zero(), Eigen::Vector3d(10.0, -20.0, 30.0), kScanStep, Eigen::Vector3d::Zero());
-  }
+  constexpr int kStepsPerQuarter = 200;
+  constexpr double kQuarterSpan = 0.05;
+  const double rate = 0.5 * M_PI / kQuarterSpan;
+  const Eigen::Vector3d psd(1e-4, 4e-4, 9e-4);
+  const double h = kQuarterSpan / kStepsPerQuarter;
+  fast_lio::ScanDeskewSummary summary;
+  for (int k = 0; k < kStepsPerQuarter; ++k)
+    summary.addStep(psd, rate * Eigen::Vector3d::UnitX(), h);
+  for (int k = 0; k < kStepsPerQuarter; ++k)
+    summary.addStep(psd, rate * Eigen::Vector3d::UnitZ(), h);
+  const double span = 2.0 * kQuarterSpan;
+
+  const Eigen::Matrix3d quarter_x = turnBy(0.5 * M_PI * Eigen::Vector3d::UnitX());
+  const Eigen::Matrix3d end = quarter_x * turnBy(0.5 * M_PI * Eigen::Vector3d::UnitZ());
+  const auto weighted = [&](double u) -> Eigen::Matrix3d {
+    const Eigen::Matrix3d attitude =
+      u <= kQuarterSpan ? turnBy(rate * u * Eigen::Vector3d::UnitX())
+                        : Eigen::Matrix3d(quarter_x * turnBy(rate * (u - kQuarterSpan) * Eigen::Vector3d::UnitZ()));
+    const Eigen::Matrix3d to_end = end.transpose() * attitude;
+    return u * u * to_end * psd.asDiagonal() * to_end.transpose();
+  };
+  // Simpson's rule on each of a quarter's pieces, where the attitude is smooth.
+  constexpr int kPieces = 2000;
+  const double piece = kQuarterSpan / kPieces;
   Eigen::Matrix3d oracle = Eigen::Matrix3d::Zero();
-  for (const Eigen::Vector3d & rate : rates)
-    oracle += kScanStep * (rates.back() - rate) * (rates.back() - rate).transpose();
-  oracle *= kSigmaTau * kSigmaTau / (kScanSteps * kScanStep);
-  ASSERT_GT(oracle.trace(), 1e-9);
-  EXPECT_LT((gait.timeOffsetRotCov(kSigmaTau) - oracle).cwiseAbs().maxCoeff(), 1e-12 * oracle.trace());
-  EXPECT_LT(steady.timeOffsetRotCov(kSigmaTau).cwiseAbs().maxCoeff(), 1e-15);
+  for (int quarter = 0; quarter < 2; ++quarter) {
+    for (int i = 0; i < kPieces; ++i) {
+      const double u = quarter * kQuarterSpan + i * piece;
+      oracle += piece / 6.0 * (weighted(u) + 4.0 * weighted(u + 0.5 * piece) + weighted(u + piece));
+    }
+  }
+  oracle /= span * span;
+
+  const double scale = oracle.cwiseAbs().maxCoeff();
+  const Eigen::Matrix3d unturned = Eigen::Matrix3d(psd.asDiagonal()) * (span / 3.0);
+  ASSERT_GT((unturned - oracle).cwiseAbs().maxCoeff(), 0.1 * scale);
+  EXPECT_LT((summary.rotWalkCov() - oracle).cwiseAbs().maxCoeff(), 1e-12 * scale);
+}
+
+// Across a gap the body keeps its world velocity, so the force the deskew integrates is gravity's reaction, the same
+// vector in the frame of the scan's start however the body turns: the velocity there grows along a straight line and
+// does not oscillate.
+TEST(ScanDeskewSummary, AGapTurnsTheBodyWithoutAVelocityOscillation)
+{
+  const Eigen::Vector3d gravity(0.0, 0.0, -9.81);
+  const Eigen::Matrix3d start = turnBy(Eigen::Vector3d(0.1, -0.2, 0.7));
+  fast_lio::ScanDeskewSummary gap;
+  Eigen::Matrix3d attitude = start;
+  for (int k = 0; k < kScanSteps; ++k) {
+    const Eigen::Vector3d rate = gaitRate((k + 0.5) * kScanStep) + Eigen::Vector3d(0.15, -0.25, 0.8);
+    gap.addGapStep(Eigen::Vector3d::Zero(), rate, kScanStep, attitude.transpose() * gravity);
+    attitude = (attitude * turnBy(kScanStep * rate)).eval();
+  }
+  const double span = kScanSteps * kScanStep;
+  EXPECT_LT((gap.vel_integral + span * start.transpose() * gravity).cwiseAbs().maxCoeff(), 1e-12);
+  EXPECT_LT(gap.oscillatoryVelCov().cwiseAbs().maxCoeff(), 1e-13);
 }
 
 // The deskew shear tilts the scan about the axes across the vertical alone, by l^2 / (l^2 + sigma_r^2)^2 (T / pi)^2
@@ -678,54 +912,119 @@ TEST(ScanCoherentPoseNoise, TheDeskewShearTiltsAcrossTheVerticalAlone)
   EXPECT_EQ(fast_lio::computeDeskewShearCov(kSpan, 0.0, kRows, up, kVerticalVar, kSigmaR).cwiseAbs().maxCoeff(), 0.0);
 }
 
-// The ledger's calibration error enters a scan where it meets ground the scans before it did not see: nothing at rest,
-// the share 1 - rho^2 under way, all of it once the scan has left its footprint behind.
-TEST(ScanCoherentPoseNoise, TheCalibrationErrorEntersAsTheScanMeetsNewGround)
+namespace
 {
-  constexpr double kSigmaT = 0.01;
-  constexpr double kSigmaTheta = 0.2 * M_PI / 180.0;
-  constexpr double kSpan = 0.1;
-  constexpr double kSigmaR = 0.015;
-  constexpr int kRows = 400;
-  constexpr double kInformation = 4.0 * kRows;  // a 2 m lever
-  const Eigen::Vector3d up = Eigen::Vector3d(0.2, -0.3, 0.93).normalized();
-  const Eigen::Vector3d turn(0.0, 0.01, 0.05);
-  const auto advection = [&](double speed, const Eigen::Vector3d & scan_turn) {
-    return fast_lio::computeCalibrationAdvectionPoseCov(
-      kSigmaT, kSigmaTheta, speed, kSpan, scan_turn, kInformation, kRows, up, kSigmaR);
+// A body attitude, its lidar's mounting rotation and the lidar's lever arm in the body frame, none of them trivial.
+const Eigen::Matrix3d kBodyAttitude = turnBy(Eigen::Vector3d(0.3, -0.5, 1.2));
+const Eigen::Vector3d kBodyPosition(4.0, -2.0, 0.7);
+const Eigen::Matrix3d kLidarRotation = turnBy(Eigen::Vector3d(0.02, -1.6, 0.05));
+const Eigen::Vector3d kLidarPosition(-0.2538, 0.0, -0.1793);
+
+// The pose part of a point-to-plane row as the front end builds it: the world normal, then the point in the body
+// frame crossed with the normal in the body frame (the attitude's right perturbation).
+Eigen::Matrix<double, 6, 1> planeRow(const Eigen::Vector3d & point, const Eigen::Vector3d & normal)
+{
+  Eigen::Matrix<double, 6, 1> row;
+  row << normal, (kLidarRotation * point + kLidarPosition).cross(kBodyAttitude.transpose() * normal);
+  return row;
+}
+}  // namespace
+
+// A calibration error moves every point of a scan as one pose error does: the lidar's translation and rotation as
+// [R, R [t_IL]x R_IL; 0, R_IL], the head's time offset as the body's motion over it, [v; omega]. Through the
+// manifold's own maps, a point seen with the calibration perturbed lands where the point seen from the pose perturbed
+// by that column does, whatever the point.
+TEST(CalibrationPoseError, EachCalibrationErrorMovesEveryPointAsOnePoseErrorDoes)
+{
+  const Eigen::Vector3d velocity(0.8, -0.3, 0.05);
+  const Eigen::Vector3d rate(0.2, -0.1, 0.9);
+  const fast_lio::CalibrationPoseMatrix equivalent =
+    fast_lio::calibrationAsPoseError(kBodyAttitude, kLidarRotation, kLidarPosition, velocity, rate);
+  using Calibration = Eigen::Matrix<double, fast_lio::kLedgerThetaCols, 1>;
+  using Pose = Eigen::Matrix<double, 6, 1>;
+  // The world point of p_L with the calibration (translation, rotation, time offset) perturbed by c.
+  const auto seen = [&](const Eigen::Vector3d & point, const Calibration & c) -> Eigen::Vector3d {
+    const double offset = c(fast_lio::kTimeOffsetThetaCol);
+    const Eigen::Vector3d body = kLidarRotation * turnBy(c.segment<3>(3)) * point + kLidarPosition + c.head<3>();
+    return kBodyPosition + offset * velocity + kBodyAttitude * turnBy(offset * rate) * body;
   };
-  EXPECT_EQ(advection(0.0, Eigen::Vector3d::Zero()).cwiseAbs().maxCoeff(), 0.0);
-
-  const Eigen::Matrix<double, 6, 6> walking = advection(1.0, turn);
-  const double footprint = std::sqrt(4.0 + kSigmaR * kSigmaR);
-  const double rho = std::exp(-kSpan / footprint - turn.norm());
-  const double fresh = 1.0 - rho * rho;
-  const double tilt = 4.0 / (footprint * footprint * footprint * footprint);
-  Eigen::Matrix<double, 6, 6> expected = Eigen::Matrix<double, 6, 6>::Zero();
-  expected.topLeftCorner<3, 3>() = fresh * kSigmaT * kSigmaT * Eigen::Matrix3d::Identity();
-  expected.bottomRightCorner<3, 3>() =
-    fresh * (kSigmaTheta * kSigmaTheta * Eigen::Matrix3d::Identity() +
-             tilt * kSigmaT * kSigmaT * (Eigen::Matrix3d::Identity() - up * up.transpose()));
-  EXPECT_LT((walking - expected).cwiseAbs().maxCoeff(), 1e-12 * expected.cwiseAbs().maxCoeff());
-  const double least = Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>>(walking).eigenvalues().minCoeff();
-  EXPECT_GT(least, 0.0);
-
-  const Eigen::Matrix<double, 6, 6> left_behind = advection(1e3, turn);
-  EXPECT_NEAR(left_behind(0, 0), kSigmaT * kSigmaT, 1e-15 * kSigmaT * kSigmaT);
+  // The world point of p_L with the calibration as it is, seen from the pose perturbed by e (position, then the
+  // body-frame attitude).
+  const auto posed = [&](const Eigen::Vector3d & point, const Pose & e) -> Eigen::Vector3d {
+    return kBodyPosition + e.head<3>() +
+           kBodyAttitude * turnBy(e.tail<3>()) * (kLidarRotation * point + kLidarPosition);
+  };
+  for (const Eigen::Vector3d & point :
+       {Eigen::Vector3d(8.0, -6.0, 1.5), Eigen::Vector3d(-0.5, 0.3, -12.0), Eigen::Vector3d(0.0, 25.0, 0.2)}) {
+    for (int col = 0; col < fast_lio::kLedgerThetaCols; ++col) {
+      const Calibration c = kStep * Calibration::Unit(col);
+      const Pose e = kStep * equivalent.col(col);
+      const Eigen::Vector3d by_calibration = (seen(point, c) - seen(point, -c)) / (2.0 * kStep);
+      const Eigen::Vector3d by_pose = (posed(point, e) - posed(point, -e)) / (2.0 * kStep);
+      ASSERT_GT(by_calibration.norm(), 0.1) << col;
+      EXPECT_LT((by_calibration - by_pose).cwiseAbs().maxCoeff(), 1e-8) << col;
+    }
+  }
 }
 
-// The scan's shared attitude error is the sum of its parts, the sensor's angular noise counted once: a row's own
-// variance leaves it out, and through the row's attitude Jacobian the shared part gives it back, the sensor's
-// per-ray variance (r alpha sin(incidence))^2.
+// The sensor's angular noise turns the whole frame about the lidar's optical centre. Through the rows it is what a
+// turn of the lidar frame does to each residual, by the manifold's own maps: a row reads the turn of its ray about
+// the lidar alone, and two rays read the one turn together. A ray along its plane's normal reads none of it whatever
+// the lever arm; the same noise taken about the IMU would read the lever's turn there.
+TEST(ScanCoherentPoseNoise, TheSensorsAngularNoiseTurnsTheFrameAboutTheLidar)
+{
+  const double alpha = lio_slam_core::PhysicalPointNoiseParams::kAngularBinRad;
+  const Eigen::Matrix<double, 6, 6> angular = fast_lio::lidarOriginAnglePoseCov(kBodyAttitude, kLidarPosition, alpha);
+  // The residual of p_L against a plane of world normal n with the lidar frame turned by theta, and its derivative
+  // over theta by central differences.
+  const auto residual =
+    [&](const Eigen::Vector3d & point, const Eigen::Vector3d & normal, const Eigen::Vector3d & theta) {
+      return normal.dot(kBodyPosition + kBodyAttitude * (kLidarRotation * turnBy(theta) * point + kLidarPosition));
+    };
+  const auto turned = [&](const Eigen::Vector3d & point, const Eigen::Vector3d & normal) {
+    Eigen::Vector3d gradient;
+    for (int axis = 0; axis < 3; ++axis) {
+      const Eigen::Vector3d step = kStep * Eigen::Vector3d::Unit(axis);
+      gradient(axis) = (residual(point, normal, step) - residual(point, normal, -step)) / (2.0 * kStep);
+    }
+    return gradient;
+  };
+  const std::array<Eigen::Vector3d, 2> points = {Eigen::Vector3d(8.0, -6.0, 1.5), Eigen::Vector3d(-3.0, 11.0, -0.4)};
+  const std::array<Eigen::Vector3d, 2> normals = {Eigen::Vector3d(0.3, 0.2, 0.9).normalized(),
+                                                  Eigen::Vector3d(-0.7, 0.1, 0.4).normalized()};
+  Eigen::Matrix<double, 2, 6> rows;
+  Eigen::Matrix<double, 2, 3> turns;
+  for (int i = 0; i < 2; ++i) {
+    rows.row(i) = planeRow(points[i], normals[i]).transpose();
+    turns.row(i) = turned(points[i], normals[i]).transpose();
+  }
+  const Eigen::Matrix2d read = rows * angular * rows.transpose();
+  const Eigen::Matrix2d expected = alpha * alpha * turns * turns.transpose();
+  ASSERT_GT(std::abs(expected(0, 1)), 0.1 * expected.diagonal().minCoeff());
+  EXPECT_LT((read - expected).cwiseAbs().maxCoeff(), 1e-8 * expected.cwiseAbs().maxCoeff());
+
+  const Eigen::Vector3d normal = normals[0];
+  const Eigen::Vector3d along = 7.0 * kLidarRotation.transpose() * kBodyAttitude.transpose() * normal;
+  const Eigen::Matrix<double, 6, 1> normal_row = planeRow(along, normal);
+  const double about_imu = alpha * alpha * normal_row.tail<3>().squaredNorm();
+  ASSERT_GT(about_imu, 1e-3 * alpha * alpha * kLidarPosition.squaredNorm());
+  EXPECT_LT(normal_row.dot(angular * normal_row), 1e-12 * about_imu);
+}
+
+// The scan's shared pose error is the sum of its parts: the sensor's angular noise about the lidar, and on the
+// attitude the gyro's walk and the deskew shear. A row's own variance leaves the angular noise out, and through the
+// row the shared part gives it back, the sensor's per-ray variance (r alpha sin(incidence))^2, lever arm and all.
 TEST(ScanCoherentPoseNoise, TheSensorsAngularNoiseIsCountedOnce)
 {
   const double alpha = lio_slam_core::PhysicalPointNoiseParams::kAngularBinRad;
   const Eigen::Matrix3d walk = Eigen::Vector3d(2.5e-8, 3.0e-8, 2.0e-8).asDiagonal();
-  const Eigen::Matrix3d offset = 1e-8 * Eigen::Vector3d(0.1, 0.2, 0.3) * Eigen::Vector3d(0.1, 0.2, 0.3).transpose();
   const Eigen::Matrix3d shear = Eigen::Vector3d(4e-9, 4e-9, 0.0).asDiagonal();
-  const Eigen::Matrix3d sum = fast_lio::computeScanCoherentRotCov(alpha, walk, offset, shear);
-  const Eigen::Matrix3d expected = alpha * alpha * Eigen::Matrix3d::Identity() + walk / 3.0 + offset + shear;
-  EXPECT_LT((sum - expected).cwiseAbs().maxCoeff(), 1e-12 * expected.cwiseAbs().maxCoeff());
+  const Eigen::Matrix<double, 6, 6> angular = fast_lio::lidarOriginAnglePoseCov(kBodyAttitude, kLidarPosition, alpha);
+  Eigen::Matrix<double, 6, 6> parts = angular;
+  parts.bottomRightCorner<3, 3>() += walk + shear;
+  const Eigen::Matrix<double, 6, 6> shared =
+    fast_lio::computeScanSharedPoseCov(kBodyAttitude, kLidarPosition, alpha, walk, shear);
+  EXPECT_LT((shared - parts).cwiseAbs().maxCoeff(), 1e-15 * parts.cwiseAbs().maxCoeff());
 
   const lio_slam_core::PhysicalPointNoiseParams noise;
   lio_slam_core::PhysicalPointNoiseParams ray_noise = noise;
@@ -734,13 +1033,181 @@ TEST(ScanCoherentPoseNoise, TheSensorsAngularNoiseIsCountedOnce)
   plane.s_rough_sq = 1e-5;
   const Eigen::Vector3d point(8.0, -6.0, 1.5);
   const Eigen::Vector3d normal = Eigen::Vector3d(0.3, 0.2, 0.9).normalized();
-  const double range = point.norm();
-  const double sin_incidence = point.cross(normal).norm() / range;
-  const Eigen::Vector3d attitude_row = point.cross(normal);
-  const Eigen::Matrix3d angular_only = fast_lio::computeScanCoherentRotCov(
-    alpha, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero());
-  const double total = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, ray_noise) +
-                       attitude_row.dot(angular_only * attitude_row);
+  const Eigen::Vector3d ray = kLidarRotation * point;
+  const double range = ray.norm();
+  const double sin_incidence = ray.cross(kBodyAttitude.transpose() * normal).norm() / range;
+  const Eigen::Matrix<double, 6, 1> row = planeRow(point, normal);
+  const double total =
+    lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, ray_noise) + row.dot(angular * row);
   const double per_ray = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, noise);
   EXPECT_NEAR(total, per_ray, 1e-12 * per_ray);
+}
+
+namespace
+{
+using Window = fast_lio::ImuSpecificForceWindow;
+
+// ImuProcess::followFilterUpdates: the window's part of the covariance follows the filter's updates since the last
+// call.
+void followFilterUpdates(Filter & filter, Window & window)
+{
+  if (!filter.updateTransitionPending())
+    return;
+  Window::StateMatrix transition;
+  if (filter.takeUpdateTransition(transition))
+    window.onFilterLinearStep(transition);
+  else
+    window.onFilterStepUnknown();
+}
+
+// ImuProcess::dependentUpdate: the split covariance intersection's update from P + G, the window bounding G after it.
+template<int MaxRows>
+bool dependentUpdate(Filter & filter,
+                     Window & window,
+                     const Eigen::Matrix<double, MaxRows, 23> & rows,
+                     const Eigen::Matrix<double, MaxRows, 1> & residual,
+                     const Eigen::Matrix<double, MaxRows, MaxRows> & own,
+                     const Eigen::Matrix<double, MaxRows, MaxRows> & shared)
+{
+  followFilterUpdates(filter, window);
+  const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + 2.0 * shared;
+  Filter::LinearUpdateStep<MaxRows> step;
+  if (!filter.update_split<MaxRows>(MaxRows, rows, residual, noise, window.dependentCovariance(), step))
+    return false;
+  Window::StateMatrix taken;
+  filter.takeUpdateTransition(taken);
+  window.onDependentUpdate(step.transition, step.gain, shared);
+  return true;
+}
+}  // namespace
+
+// The IMU's hot path allocates nothing: the prediction steps as ImuProcess::predictStep takes them, gap steps among
+// them, with the gravity window, the scan's deskew summary and knots and the export's records following each step,
+// and the window's closures with their levelling and zero-rate updates. Ten scans of twenty 5 ms steps of a body
+// turning slowly in place; the export's records and the knots keep their capacity from scan to scan.
+TEST(ImuHotPath, PredictionStepsAndTheWindowsClosuresAllocateNothing)
+{
+  constexpr int kScans = 10;
+  constexpr int kStepsPerScan = 20;
+  constexpr int kGapSteps = 5;
+  constexpr double kH = 0.005;
+  constexpr double kWindowSpan = 0.3;
+  Filter filter;
+  std::array<double, state_ikfom::DOF> epsilon;
+  epsilon.fill(0.001);
+  filter.init_dyn_share(
+    get_f, df_dx, df_dw, [](state_ikfom &, esekfom::dyn_share_datastruct<double> &) {}, 5, epsilon.data());
+  state_ikfom start = initialState();
+  start.vel.setZero();
+  filter.change_x(start);
+  Cov prior = 1e-4 * correlatedPrior();
+  filter.change_P(prior);
+  filter.restartUpdateTransition();
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr.setConstant(2.5e-7);
+  psd.acc.setConstant(2.3e-5);
+  psd.b_gyr.setConstant(2.0e-10);
+  psd.b_acc.setConstant(1.0e-7);
+  fast_lio::SpecificForceWindowParams params;
+  params.acc_psd = psd.acc.maxCoeff();
+  params.gyr_psd = psd.gyr.maxCoeff();
+  params.b_acc_psd = psd.b_acc.maxCoeff();
+  Window window;
+  fast_lio::ScanDeskewSummary deskew;
+  std::vector<fast_lio::DeskewSegment> knots;
+  knots.reserve(kStepsPerScan);
+  fast_lio::fe::ScanImuCompound records;
+  records.substeps.reserve(kStepsPerScan);
+  fast_lio::ExactImuStep23 step;
+  const Eigen::Vector3d turning(0.01, -0.02, 0.05);
+  std::int64_t cursor = 0;
+  int closures = 0;
+  int levelled = 0;
+  int zeroed = 0;
+
+  allocations = 0;
+  observe_allocations = true;
+  for (int scan = 0; scan < kScans; ++scan) {
+    window.openScan();
+    deskew = fast_lio::ScanDeskewSummary{};
+    knots.clear();
+    records.substeps.clear();
+    records.tStartNs = cursor;
+    for (int k = 0; k < kStepsPerScan; ++k) {
+      followFilterUpdates(filter, window);
+      const state_ikfom & before = filter.get_x();
+      const Eigen::Vector3d gyro = turning + Eigen::Vector3d(before.bg);
+      fast_lio::ImuStepInput in;
+      in.h = kH;
+      in.rotation = before.rot.toRotationMatrix();
+      in.rate = gyro - before.bg;
+      S2 gravity_direction = before.grav;
+      const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
+      gravity_direction.S2_Mx(in.gravity_tangent, no_step);
+      const Eigen::Vector3d gravity = gravity_direction.get_vect();
+      fast_lio::ImuNominalStep nominal;
+      if (scan == 0 && k < kGapSteps) {
+        fast_lio::fillExactGapTransition23(in, step.phi);
+        fast_lio::fillExactGapNoise23(in, psd, step.qd);
+        nominal = fast_lio::propagateExactGapNominal(in, before.pos, before.vel);
+        window.onGapStep();
+        deskew.addGapStep(psd.gyr, in.rate, kH, in.rotation.transpose() * gravity);
+        knots.push_back(fast_lio::DeskewSegment{});
+      } else {
+        const Eigen::Vector3d acc = -(in.rotation.transpose() * gravity) + Eigen::Vector3d(before.ba);
+        in.specific_force = acc - before.ba;
+        fast_lio::fillExactImuTransition23(in, step.phi);
+        fast_lio::fillExactImuNoise23(in, psd, step.qd);
+        nominal = fast_lio::propagateExactImuNominal(in, before.pos, before.vel, gravity);
+        window.accumulateSubstep(in, gyro, acc, psd, step.phi, step.qd);
+        deskew.addStep(psd.gyr, in.rate, kH, in.specific_force);
+        knots.push_back(fast_lio::DeskewSegment(in.rotation, in.rate, in.specific_force, gravity));
+      }
+      filter.predict_exact_imu_step(
+        nominal.position, before.rot * SO3::exp(nominal.turn), nominal.velocity, step.phi, step.qd);
+      const state_ikfom & after = filter.get_x();
+      const fast_lio::ExportStepEnd step_end{after.pos, after.rot, after.vel, gyro - after.bg};
+      fast_lio::stageExportSubstep(records,
+                                   cursor,
+                                   cursor + fast_lio::exportStampNs(kH),
+                                   filter.predict_transition(),
+                                   filter.predict_step_noise(),
+                                   step_end,
+                                   fast_lio::kLedgerThetaCols);
+    }
+    window.noteScan(true);
+    followFilterUpdates(filter, window);
+    const std::optional<fast_lio::SpecificForceClosure> found =
+      window.closeIfComplete(kWindowSpan,
+                             fast_lio::restingEdge(),
+                             params,
+                             filter.get_x().ba,
+                             filter.get_x().bg,
+                             filter.get_P().block<3, 3>(15, 15));
+    if (!found)
+      continue;
+    ++closures;
+    const fast_lio::SpecificForceClosure & closure = *found;
+    if (closure.valid) {
+      const fast_lio::StationaryGravityRows model = fast_lio::specificForceRows(filter.get_x(), closure.bias_map);
+      Eigen::Matrix<double, 2, 23> rows = closure.basis.transpose() * model.jacobian;
+      rows.middleCols<3>(15) += closure.gyro_bias_rows;
+      const Eigen::Vector2d residual =
+        closure.basis.transpose() * (closure.up - model.predicted) + closure.residual_offset;
+      levelled += dependentUpdate<2>(filter, window, rows, residual, closure.own_noise, closure.shared_noise) ? 1 : 0;
+    }
+    Eigen::Matrix<double, 3, 23> rate_rows = Eigen::Matrix<double, 3, 23>::Zero();
+    rate_rows.middleCols<3>(15).setIdentity();
+    const Eigen::Vector3d rate_residual = closure.mean_rate - Eigen::Vector3d(filter.get_x().bg);
+    zeroed +=
+      dependentUpdate<3>(filter, window, rate_rows, rate_residual, Eigen::Matrix3d::Zero(), closure.rate_noise) ? 1 : 0;
+    window.finishClosure();
+  }
+  observe_allocations = false;
+
+  EXPECT_EQ(allocations, 0u);
+  EXPECT_EQ(closures, 3);
+  EXPECT_EQ(levelled, 3);
+  EXPECT_EQ(zeroed, 3);
+  EXPECT_EQ(records.substeps.size(), static_cast<std::size_t>(kStepsPerScan));
 }

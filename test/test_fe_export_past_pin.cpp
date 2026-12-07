@@ -882,4 +882,105 @@ TEST(CollectiveAnchorTest, KeyframesTakenOneByOneGiveTheProductsOfTheirBlocksSid
   }
 }
 
+// A calibration the update considers (HitKeyframePrior::thetaCov) moves the frame's rows through the live pose's
+// sensitivity to it and the frame's own, and the hit keyframes' map through theirs. Written out over the joint error
+// of the live state, the keyframes and the calibration, the rows' covariance with the live state and their own give
+// the gain V S^-1 the update takes, whatever the transport since the prior was read. A keyframe the frame sees from
+// where it was written, with the frame's own sensitivity, cancels the calibration's share; a frame that hits no
+// keyframe keeps all of it.
+TEST(CollectiveAnchorTest, AConsideredCalibrationEntersTheGainAsTheJointErrorItMoves)
+{
+  using Live = Eigen::Matrix<double, kLiveUpdateDim, kLiveUpdateDim>;
+  using Update = lio_slam_core::CollectiveSkfUpdate<kPoseTangentDim, kLiveUpdateDim>;
+  constexpr int kTheta = 7;
+  constexpr int kHits = 3;
+  constexpr int kCols = kPoseTangentDim * kHits;
+  constexpr int kStochastic = kLiveUpdateDim + kCols;
+  constexpr int kJoint = kStochastic + kTheta;
+  constexpr double kInformationRoot = 30.0;  // 1/m: rows of some 3 cm each
+  constexpr double kThetaSigma = 0.01;
+  std::mt19937_64 rng(kSeed);
+  const Eigen::MatrixXd stochastic = kInitialVariance * Eigen::MatrixXd::Identity(kStochastic, kStochastic) +
+                                     randomPsd(rng, kStochastic, kInitialCorrelationScale);
+  const Live transport = Live::Identity() + randomMatrix(rng, kLiveUpdateDim, kLiveUpdateDim, kTransitionScale);
+  const Live live = transport * stochastic.topLeftCorner(kLiveUpdateDim, kLiveUpdateDim) * transport.transpose();
+  lio_slam_core::HitKeyframePrior prior;
+  prior.liveAnchor = stochastic.topRightCorner(kLiveUpdateDim, kCols);
+  prior.anchor = stochastic.bottomRightCorner(kCols, kCols);
+  prior.thetaCov = kThetaSigma * kThetaSigma * Eigen::MatrixXd::Identity(kTheta, kTheta);
+  prior.liveTheta = randomMatrix(rng, kLiveUpdateDim, kTheta, 1.0);
+  prior.poseTheta = randomMatrix(rng, kPoseTangentDim, kTheta, 1.0);
+  prior.anchorTheta = randomMatrix(rng, kCols, kTheta, 1.0);
+  lio_slam_core::SaturatedLidarNormalEquations<kPoseTangentDim> eq;
+  eq.G = randomPsd(rng, kPoseTangentDim, kInformationRoot);
+  eq.b = randomMatrix(rng, kPoseTangentDim, 1, kInformationRoot);
+  for (int r = 0; r < kHits; ++r) {
+    prior.gamma.push_back(Matrix6d::Identity() + randomMatrix(rng, kPoseTangentDim, kPoseTangentDim, kAnchorSpacingM));
+    eq.hit_slots.push_back(static_cast<std::uint16_t>(r));
+    eq.slot_G.push_back(randomMatrix(rng, kPoseTangentDim, kPoseTangentDim, kInformationRoot));
+  }
+  Update update;
+  lio_slam_core::solveCollectiveGain(live, prior, eq, transport, nullptr, update);
+
+  // The joint error y = (live state in the prior's tangent, keyframes, calibration), and what of it the update's live
+  // state, the keyframes' map, the frame's observed pose and the frame's whitened rows are.
+  Eigen::MatrixXd joint = Eigen::MatrixXd::Zero(kJoint, kJoint);
+  joint.topLeftCorner(kStochastic, kStochastic) = stochastic;
+  joint.bottomRightCorner(kTheta, kTheta) = prior.thetaCov;
+  Eigen::MatrixXd liveOf = Eigen::MatrixXd::Zero(kLiveUpdateDim, kJoint);
+  liveOf.leftCols(kLiveUpdateDim) = transport;
+  liveOf.rightCols(kTheta) = transport * prior.liveTheta;
+  Eigen::MatrixXd keyframesOf = Eigen::MatrixXd::Zero(kCols, kJoint);
+  keyframesOf.middleCols(kLiveUpdateDim, kCols).setIdentity();
+  keyframesOf.rightCols(kTheta) = prior.anchorTheta;
+  Eigen::MatrixXd poseOf = liveOf.topRows(kPoseTangentDim);
+  poseOf.rightCols(kTheta) += prior.poseTheta;
+  const auto statistic = lio_slam_core::whitenLidarStatistic(eq);
+  const Eigen::MatrixXd transform = update.anchor.transform.leftCols(kCols);
+  const Eigen::MatrixXd rowsOf = statistic.modes * poseOf - transform * keyframesOf;
+  const Eigen::MatrixXd v = liveOf * joint * rowsOf.transpose();
+  const Eigen::MatrixXd s =
+    Eigen::MatrixXd::Identity(kPoseTangentDim, kPoseTangentDim) + rowsOf * joint * rowsOf.transpose();
+  const Eigen::MatrixXd gain = s.ldlt().solve(v.transpose()).transpose();
+  lio_slam_core::HitKeyframePrior unconsidered = prior;
+  unconsidered.thetaCov.resize(0, 0);
+  Update plain;
+  lio_slam_core::solveCollectiveGain(live, unconsidered, eq, transport, nullptr, plain);
+  const double scale = gain.cwiseAbs().maxCoeff();
+  ASSERT_GT((plain.gain - gain).cwiseAbs().maxCoeff(), 0.01 * scale);
+  EXPECT_LT((update.gain - gain).cwiseAbs().maxCoeff(), 1e-10 * scale);
+
+  const Live unmoved = Live::Identity();
+  const Eigen::MatrixXd own = prior.liveTheta.topRows(kPoseTangentDim) + prior.poseTheta;
+  const double share = (statistic.modes * own).cwiseAbs().maxCoeff();
+  {
+    lio_slam_core::HitKeyframePrior seen = prior;
+    seen.gamma.assign(1, Matrix6d::Identity());
+    seen.liveAnchor = Eigen::MatrixXd::Zero(kLiveUpdateDim, kPoseTangentDim);
+    seen.anchor = kInitialVariance * Eigen::MatrixXd::Identity(kPoseTangentDim, kPoseTangentDim);
+    seen.anchorTheta = own;
+    lio_slam_core::SaturatedLidarNormalEquations<kPoseTangentDim> written = eq;
+    written.hit_slots.assign(1, 0);
+    written.slot_G.assign(1, eq.G);
+    Update cancelled;
+    lio_slam_core::solveCollectiveGain(live, seen, written, unmoved, nullptr, cancelled);
+    // T = W G reaches C to the rounding of the eigenvectors, which grows with G's condition number.
+    EXPECT_LT(cancelled.deltaTheta.cwiseAbs().maxCoeff(), 1e-10 * share);
+    EXPECT_LT(cancelled.thetaInnovation.cwiseAbs().maxCoeff(), 1e-12 * share * share * prior.thetaCov.maxCoeff());
+  }
+  {
+    lio_slam_core::HitKeyframePrior bare = prior;
+    bare.gamma.clear();
+    bare.liveAnchor = Eigen::MatrixXd::Zero(kLiveUpdateDim, 0);
+    bare.anchor = Eigen::MatrixXd::Zero(0, 0);
+    bare.anchorTheta = Eigen::MatrixXd::Zero(0, kTheta);
+    lio_slam_core::SaturatedLidarNormalEquations<kPoseTangentDim> unhit = eq;
+    unhit.hit_slots.clear();
+    unhit.slot_G.clear();
+    Update whole;
+    lio_slam_core::solveCollectiveGain(live, bare, unhit, unmoved, nullptr, whole);
+    EXPECT_LT((whole.deltaTheta - statistic.modes * own).cwiseAbs().maxCoeff(), 1e-12 * share);
+  }
+}
+
 }  // namespace

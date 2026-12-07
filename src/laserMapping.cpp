@@ -496,29 +496,13 @@ V3D position_last(Zero3d);
 MeasureGroup Measures;
 esekfom::esekf<state_ikfom, 12, input_ikfom> kf;
 
-// [v10] The covariance side of a velocity assignment (covariance_reset.hpp). Every st.vel assignment below
-// goes through change_x(), which leaves P as it was: the velocity still "known" to a few cm/s and still
-// correlated with roll/pitch through the gravity leak of the blind stretch, so the first position
-// innovations after a release are explained as a roll error (docs/PGO_LOOP_TUNING.md §7.7). With a
-// sigma > 0 the assigned velocity gets that 1-σ and no cross terms; 0 keeps the legacy behaviour bit for bit.
-// The sigma of a discarded velocity (engulfment release, hole clamp, runaway/parked) is in FrontendParams.
+// [v10] The covariance side of a velocity assignment (esekf::assign_velocity_with_covariance). A velocity written
+// with P left as it was stays "known" to a few cm/s and correlated with roll/pitch through the gravity leak of the
+// blind stretch, so the first position innovations after a release are explained as a roll error
+// (docs/PGO_LOOP_TUNING.md §7.7). With a sigma > 0 the assigned velocity gets that 1-σ and no cross terms, one
+// linear step of the covariance; 0 leaves P as it was. The sigma of a discarded velocity (engulfment release, hole
+// clamp, runaway/parked) is in FrontendParams.
 double zupt_vel_reset_sigma = 0.0;  // m/s; a velocity zeroed on static evidence (ZUPT, parked hold)
-int vel_cov_resets = 0;
-// The reset is one linear step of the covariance, P = A P Aᵀ + Q with A dropping the velocity and Q its new
-// variance: the filter composes it with the scan's other steps (esekf::applyLinearStep).
-inline void resetVelocityCovariance(double sigma_v)
-{
-  if (!std::isfinite(sigma_v) || !(sigma_v > 0.0)) {
-    return;
-  }
-  using Cov = esekfom::esekf<state_ikfom, 12, input_ikfom>::cov;
-  Cov keep = Cov::Identity();
-  Cov assigned = Cov::Zero();
-  keep.diagonal().segment<3>(fast_lio::kStateVelIndex).setZero();
-  assigned.diagonal().segment<3>(fast_lio::kStateVelIndex).setConstant(sigma_v * sigma_v);
-  kf.applyLinearStep(keep, assigned);
-  ++vel_cov_resets;
-}
 state_ikfom state_point;
 vect3 pos_lid;
 
@@ -2118,10 +2102,7 @@ void takeBackAnchorWrite()
   if (writer == AnchorWrite::Writer::kPin) {
     anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
     noteZeroOnlyScan();
-    state_ikfom st = kf.get_x();
-    st.vel.setZero();
-    kf.change_x(st);
-    resetVelocityCovariance(zupt_vel_reset_sigma);
+    kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
   } else if (anchor_scan_record_open) {
     anchor_scan_record.parked_applied = false;
   }
@@ -3804,6 +3785,8 @@ public:
     p_imu->set_gyr_bias_cov(V3D(startup.b_gyr_cov, startup.b_gyr_cov, startup.b_gyr_cov));
     p_imu->set_acc_bias_cov(V3D(startup.b_acc_cov, startup.b_acc_cov, startup.b_acc_cov));
     p_imu->set_init_ba_cov(startup.init_ba_cov);
+    p_imu->set_specific_force_window_enabled(params_.values().gravity_align_en &&
+                                             params_.values().gravity_align_window_s > 0.0);
     warnWithoutSpecificForceWindow();
 
     fill(epsi, epsi + 23, 0.001);
@@ -4121,18 +4104,19 @@ private:
 
   // Strong-weight stationary limit of the unified body-velocity observation: h(x) = R^T v, z = 0,
   // applied via kf.update_simple so the export companion tracks the exact Joseph step (kKnown).
-  // The parked body's velocity is zero, to the profile's standstill sigma zupt_vel_reset_sigma.
-  void updateZeroVelocity(const fast_lio::FrontendParams & p)
+  // The parked body's velocity is zero, to the profile's standstill sigma zupt_vel_reset_sigma. Returns whether the
+  // observation was taken.
+  bool updateZeroVelocity(const fast_lio::FrontendParams & p)
   {
     const state_ikfom st = kf.get_x();
     const auto meas = fast_lio::zeroVelocityMeasurement(st.rot.toRotationMatrix(), st.vel, zupt_vel_reset_sigma);
     if (!meas)
-      return;
+      return false;
     Eigen::Matrix<double, Eigen::Dynamic, fast_lio::kWheelStateDim> H;
     Eigen::VectorXd residual;
     Eigen::VectorXd variances;
     if (!meas->pack(H, residual, variances))
-      return;
+      return false;
     EkfUpdateDiagnostics diagnostics;
     Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
     if (p.kalman_channel_diag_en)
@@ -4142,23 +4126,27 @@ private:
     if (p.kalman_channel_diag_en) {
       writeKalmanChannel("zero_vel", st, state_point, covarianceBefore, diagnostics, meas->z, meas->h);
     }
+    return true;
   }
 
   // The body-velocity update after the lidar update, at rest and under way alike: the paired samples of the scan's
   // own span fitted at its end, the slip regressor from the raw IMU (recordWheelImu()), one non-iterated update
   // with the fit's own covariance (wheel_measurement.hpp), and one [WHEEL] line per scan. A scan without a
-  // measurement says why in that line and updates nothing; a skipped scan neither updates nor logs.
-  void updateWheelSpeed(const fast_lio::FrontendParams & p, bool skip_update)
+  // measurement says why in that line and updates nothing; a skipped scan neither updates nor logs. The update reads
+  // no leg or gyro sample a gravity window's edge took (edge_samples_), and leaves the ones it took to no later edge
+  // (wheel_update_samples_). Returns whether it updated.
+  bool updateWheelSpeed(const fast_lio::FrontendParams & p, bool skip_update)
   {
     if (skip_update)
-      return;
+      return false;
     fast_lio::WheelRingRead ring;
     {
       std::lock_guard<std::mutex> lk(mtx_twist);
-      ring = wheel_speed_.read(Measures.lidar_beg_time, lidar_end_time);
+      ring = wheel_speed_.read(Measures.lidar_beg_time, lidar_end_time, edge_samples_.wheel_ns);
     }
     // The endpoint rate is a mean of raw samples: its variance is a sample's, not the gyro's noise density.
-    const auto angular = fast_lio::angularEndpointFromImu(Measures.imu, lidar_end_time, p_imu->gyroSampleVariance());
+    const auto angular =
+      fast_lio::angularEndpointFromImu(Measures.imu, lidar_end_time, p_imu->gyroSampleVariance(), edge_samples_.imu_ns);
     fast_lio::WheelModelParams model;
     model.variances_from_topic = !p.wheel_cov_topic.empty();
     model.speed_scale = p.wheel_speed_scale;
@@ -4193,8 +4181,10 @@ private:
                            step.measurement->h,
                            &step);
       }
+      wheel_update_samples_ = {ring.fit->last_stamp_ns, angular.last_stamp_ns};
     }
     RCLCPP_INFO(this->get_logger(), "%s", fast_lio::wheelLine(lidar_end_time, step, wheel_speed_.counts()).c_str());
+    return step.measurement.has_value();
   }
 
   // The scan's raw IMU samples as the slip regressor reads them (wheelForward of a_m), for the wheel update and the
@@ -5824,72 +5814,115 @@ private:
   // The gravity alignment over a window of specific force (imu_specific_force_window.hpp). ImuProcess carries the
   // window and its error through the prediction steps and ends it at an IMU gap; each scan notes here whether the
   // body rested over it. Once the window spans gravity_align_window_s it closes at a measured edge, the IMU point's
-  // velocity at this scan's end: the legs' at rest and under way alike (zero, exactly, at a rest the legs do not
-  // report), or zero at rest without motion compensation, where a window under way ends without a measurement. With
-  // the legs the next window starts once their edge window has passed, so no leg or gyro sample is used twice.
-  // The levelling takes the window's measurement before a window the body rested through measures the gyro bias.
-  // Without a window (gravity_align_window_s not positive) the last sample of a scan at rest levels.
+  // velocity at this scan's end: with motion compensation the legs', at rest and under way alike, and without it
+  // zero at rest, where a window under way ends without a measurement. A leg edge the window starts or closes at
+  // takes the scan's leg and gyro samples for itself: the scan's wheel update stays off, and no later edge or wheel
+  // update reads them (edge_samples_); with the legs the next window starts once their edge window has passed. The
+  // levelling takes the window's measurement before a window the body rested through measures the gyro bias, both
+  // as updates whose noise the filter's prediction partly took too (ImuProcess::dependentUpdate). Without a window
+  // (gravity_align_window_s not positive) the last sample of a scan at rest levels.
   void runGravityAlign(const fast_lio::FrontendParams & p, bool body_static_now)
   {
     if (!(p.gravity_align_window_s > 0.0)) {
       levelToLastSample(p, body_static_now);
       return;
     }
+    constexpr int kGyroBias = decltype(state_ikfom::bg)::IDX;
     fast_lio::ImuSpecificForceWindow & window = p_imu->specificForceWindow();
     window.noteScan(body_static_now);
-    fast_lio::SpecificForceEdge end = fast_lio::restingEdge();
+    fast_lio::SpecificForceEdge end;
     if (p.gravity_align_lin_accel_comp) {
-      const fast_lio::SpecificForceEdge leg = legEdgeAtScanEnd(p);
-      if (leg.valid || !body_static_now)
-        end = leg;
-    } else if (!body_static_now) {
+      end = legEdgeAtScanEnd(p);
+    } else if (body_static_now) {
+      end = fast_lio::restingEdge();
+    } else {
       window.reset();
       return;
     }
     p_imu->followFilterUpdates(kf);
-    const std::optional<fast_lio::SpecificForceClosure> closure =
-      window.closeIfComplete(p.gravity_align_window_s, end, specificForceParams(p), kf.get_x().ba);
-    if (!closure)
+    const bool was_armed = window.armed();
+    const std::optional<fast_lio::SpecificForceClosure> found =
+      window.closeIfComplete(p.gravity_align_window_s,
+                             end,
+                             specificForceParams(p),
+                             kf.get_x().ba,
+                             kf.get_x().bg,
+                             kf.get_P().block<3, 3>(kGyroBias, kGyroBias));
+    if (end.has_leg_kinematics && (found || (!was_armed && window.armed()))) {
+      edge_samples_ = {end.last_wheel_stamp_ns, end.last_imu_stamp_ns};
+      edge_took_scan_samples_ = true;
+    }
+    if (!found)
       return;
-    if (closure->valid)
-      levelToSpecificForce(p, *closure);
-    if (closure->all_static)
-      measureZeroRate(p, *closure);
+    fast_lio::SpecificForceClosure closure = *found;
+    // The state the closure met, for its log alone: a copy of the state allocates.
+    std::optional<state_ikfom> before;
+    if (degeneracy_debug)
+      before = kf.get_x();
+    const bool levelled = closure.valid && levelToSpecificForce(p, closure);
+    if (before)
+      logGravityClosure(closure, *before, levelled);
+    if (closure.all_static)
+      measureZeroRate(p, closure);
+    window.finishClosure();
+  }
+
+  // [GALIGN], with degeneracy_debug: every window that closed, levelled or not, and why not.
+  void logGravityClosure(const fast_lio::SpecificForceClosure & closure, const state_ikfom & before, bool levelled)
+  {
+    if (!degeneracy_debug)
+      return;
+    const V3D predicted = fast_lio::specificForceRows(before, closure.bias_map).predicted;
+    const double tilt = std::asin(std::min(1.0, predicted.cross(closure.up).norm()));
+    const V3D deul = SO3ToEuler(state_point.rot) - SO3ToEuler(before.rot);
+    std::cerr << "[GALIGN] sig_eff=" << std::sqrt(closure.variance) << " tilt_deg=" << tilt * (180.0 / M_PI)
+              << " alin=" << closure.linear_acceleration.norm() << " dRPY_deg=[" << deul.x() << "," << deul.y() << ","
+              << deul.z() << "] posZ=" << state_point.pos[2] << "m all_static=" << int(closure.all_static)
+              << " applied=" << int(levelled) << " reason=" << fast_lio::gravityClosureRejectName(closure.reject)
+              << std::endl;
   }
 
   // The legs' velocity at this scan's end (gravity_align_kinematics.hpp): the forward speed fitted at the end over the
   // last gravity_align_leg_edge_window_s, the gyro's endpoint at the same instant, the slip correction the wheel
-  // update applies, the gyro bias's covariance and the scan's velocity oscillation. The ledger's rotation sigma
-  // stands for the mounting rotation's.
+  // update applies and the scan's velocity oscillation, from samples no earlier measurement took (edge_samples_,
+  // wheel_update_samples_; the slip regressor's past the last edge's). The edge's own velocity sigma and the legs'
+  // per axis are the profile's (gravity_align_leg_vel_sigma, wheel_vel_noise_*): a profile that states none and no
+  // variance topic gives no edge.
   fast_lio::SpecificForceEdge legEdgeAtScanEnd(const fast_lio::FrontendParams & p)
   {
-    constexpr int kGyroBias = decltype(state_ikfom::bg)::IDX;
+    const auto later = [](std::optional<std::int64_t> a, std::optional<std::int64_t> b) {
+      return a && b ? std::optional<std::int64_t>(std::max(*a, *b)) : (a ? a : b);
+    };
     fast_lio::WheelRingRead ring;
     {
       std::lock_guard<std::mutex> lk(mtx_twist);
-      ring = wheel_speed_.read(lidar_end_time - p.gravity_align_leg_edge_window_s, lidar_end_time);
+      ring = wheel_speed_.read(lidar_end_time - p.gravity_align_leg_edge_window_s,
+                               lidar_end_time,
+                               later(edge_samples_.wheel_ns, wheel_update_samples_.wheel_ns));
     }
-    const auto angular = fast_lio::angularEndpointFromImu(Measures.imu, lidar_end_time, p_imu->gyroSampleVariance());
-    const std::optional<double> gain =
-      fast_lio::slipCorrect(p.wheel_speed_scale,
-                            wheel_speed_.slipFractionAt(lidar_end_time, p.wheel_slip_fx_window_s, p.wheel_slip_phi0),
-                            p.wheel_slip_k);
+    const auto angular = fast_lio::angularEndpointFromImu(Measures.imu,
+                                                          lidar_end_time,
+                                                          p_imu->gyroSampleVariance(),
+                                                          later(edge_samples_.imu_ns, wheel_update_samples_.imu_ns));
+    const std::optional<double> gain = fast_lio::slipCorrect(
+      p.wheel_speed_scale,
+      wheel_speed_.slipFractionAt(lidar_end_time, p.wheel_slip_fx_window_s, p.wheel_slip_phi0, edge_samples_.imu_ns),
+      p.wheel_slip_k);
     fast_lio::LegEdgeModel model;
     model.robot_to_imu = p.R_robot_to_imu;
     model.lever_arm = p.gravity_align_leg_lever_arm;
     model.lever_sigma = p.wheel_lever_sigma;
-    model.mount_sigma = p.fe_calibration_ledger.present ? p.fe_calibration_ledger.rot_deg * (M_PI / 180.0) : 0.0;
     model.variances_from_topic = wheel_speed_.variancesFromTopic();
-    return fast_lio::legSpecificForceEdge(ring.fit,
-                                          angular,
-                                          gain,
-                                          kf.get_x().bg,
-                                          kf.get_P().block<3, 3>(kGyroBias, kGyroBias),
-                                          p_imu->scanDeskew().oscillatoryVelCov(),
-                                          model);
+    model.edge_vel_sigma = p.gravity_align_leg_vel_sigma;
+    model.wheel_vel_sigma = V3D(p.wheel_vel_noise_vx, p.wheel_vel_noise_vy, p.wheel_vel_noise_vz);
+    model.allow_zero_noise_model = false;
+    return fast_lio::legSpecificForceEdge(
+      ring.fit, angular, gain, kf.get_x().bg, p_imu->scanDeskew().oscillatoryVelCov(), model);
   }
 
-  // The alignment without a window: the last sample of a scan at rest, when the gyro says the body does not turn.
+  // The alignment without a window: the last sample of a scan at rest, when the gyro says the body does not turn. Its
+  // direction's variance across itself is gravity_align_noise_static squared, and nothing of it is taken as shared
+  // with the filter's prediction.
   void levelToLastSample(const fast_lio::FrontendParams & p, bool body_static_now)
   {
     const auto & last = *Measures.imu.back();
@@ -5899,15 +5932,24 @@ private:
     const fast_lio::SpecificForceWindowParams params = specificForceParams(p);
     fast_lio::SpecificForceClosure closure;
     closure.all_static = true;
+    closure.source = fast_lio::GravityClosureSource::kSingleSample;
     closure.net_force = V3D(last.linear_acceleration.x, last.linear_acceleration.y, last.linear_acceleration.z) *
                         (fast_lio::G_m_s2 / p_imu->gravity_norm());
-    closure.variance = params.noise_static * params.noise_static;
     const double magnitude = closure.net_force.norm();
-    if (!(std::abs(magnitude - params.reference) <= params.accel_tol * params.reference))
+    if (!(magnitude > 0.0) || !std::isfinite(magnitude) ||
+        !(std::abs(magnitude - params.reference) <= params.accel_tol * params.reference))
       return;
     closure.up = closure.net_force / magnitude;
+    closure.basis = fast_lio::tangentBasisOfUnit(closure.up);
+    closure.variance = params.noise_static * params.noise_static;
+    closure.own_noise = closure.variance * Eigen::Matrix2d::Identity();
     closure.valid = true;
-    levelToSpecificForce(p, closure);
+    std::optional<state_ikfom> before;
+    if (degeneracy_debug)
+      before = kf.get_x();
+    const bool levelled = levelToSpecificForce(p, closure);
+    if (before)
+      logGravityClosure(closure, *before, levelled);
   }
 
   // Without a positive gravity_align_window_s there is no specific-force window: no vertical measured over one and no
@@ -5920,6 +5962,8 @@ private:
 
   // The window's gates and noise. gravity_align_mag_ref is in the IMU's raw units (unset: the IMU-init estimate,
   // which a start in motion biases), the window's force in the filter's: G_m_s2 / gravity_norm() times the reading.
+  // The gap between two windows of leg edges is the span an edge's samples cover: its fit's, and its slip
+  // regressor's where the wheel model corrects for slip.
   fast_lio::SpecificForceWindowParams specificForceParams(const fast_lio::FrontendParams & p) const
   {
     constexpr double kUnsetMagnitude = 1e-3;
@@ -5933,76 +5977,87 @@ private:
     params.acc_psd = p_imu->cov_acc_scale.maxCoeff();
     params.gyr_psd = p_imu->cov_gyr_scale.maxCoeff();
     params.b_acc_psd = p_imu->cov_bias_acc.maxCoeff();
-    params.edge_gap_s = p.gravity_align_lin_accel_comp ? p.gravity_align_leg_edge_window_s : 0.0;
+    params.edge_gap_s = 0.0;
+    if (p.gravity_align_lin_accel_comp) {
+      params.edge_gap_s = p.gravity_align_leg_edge_window_s;
+      if (p.wheel_slip_k != 0.0)
+        params.edge_gap_s = std::max(params.edge_gap_s, p.wheel_slip_fx_window_s);
+    }
     return params;
   }
 
-  // A window the body rested through measures the gyro bias: its mean raw rate is b_g, give or take the gyro's
-  // white noise averaged over the window and the bias's walk between each sample and the window's end.
+  // A window the body rested through measures the gyro bias: its mean raw rate is b_g at the window's end, give or
+  // take the gyro's white noise averaged over the window and the bias's walk between each sample and the end. All of
+  // that noise is IMU noise the filter's prediction took too: the update is a dependent one with all of it shared.
   void measureZeroRate(const fast_lio::FrontendParams & p, const fast_lio::SpecificForceClosure & closure)
   {
     constexpr int kGyroBias = decltype(state_ikfom::bg)::IDX;
-    const state_ikfom before = kf.get_x();
-    Eigen::Matrix<double, Eigen::Dynamic, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
+    Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
     H.block<3, 3>(0, kGyroBias).setIdentity();
-    const double span = closure.duration;
-    const Eigen::Vector3d R_diag = p_imu->cov_gyr_scale / span + span / 3.0 * p_imu->cov_bias_gyr;
-    const V3D bias(before.bg);
+    const V3D bias(kf.get_x().bg);
     EkfUpdateDiagnostics diagnostics;
+    // The state and covariance before the update, for the diagnostics channel alone: a copy of the state allocates.
+    std::optional<state_ikfom> before;
     Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
-    if (p.kalman_channel_diag_en)
+    if (p.kalman_channel_diag_en) {
+      before = kf.get_x();
       covarianceBefore = kf.get_P();
-    kf.update_simple(H, closure.mean_rate - bias, R_diag, p.kalman_channel_diag_en ? &diagnostics : nullptr);
+    }
+    if (!p_imu->dependentUpdate<3>(kf,
+                                   3,
+                                   H,
+                                   closure.mean_rate - bias,
+                                   M3D::Zero(),
+                                   closure.rate_noise,
+                                   p.kalman_channel_diag_en ? &diagnostics : nullptr))
+      return;
     state_point = kf.get_x();
-    if (p.kalman_channel_diag_en)
-      writeKalmanChannel("zero_rate", before, state_point, covarianceBefore, diagnostics, closure.mean_rate, bias);
+    if (before)
+      writeKalmanChannel("zero_rate", *before, state_point, covarianceBefore, diagnostics, closure.mean_rate, bias);
   }
 
   // The levelling update of a closed window: the direction of its net force against the one the state predicts,
-  // J b_a − Rᵀg (specificForceRows), across the measured direction, at rest and under way alike. A window's
-  // measurement carries its own covariance and its covariance with the state's error, through the IMU noise both
-  // integrated (SpecificForceClosure): the update takes the correlation (update_correlated_consider). A measurement
-  // without a window's covariance (levelToLastSample) has its variance across the direction and none with the
-  // state. A vertical more than 30 degrees off the filter's is none.
-  void levelToSpecificForce(const fast_lio::FrontendParams & p, const fast_lio::SpecificForceClosure & closure)
+  // J b_a − Rᵀg (specificForceRows), in the two directions across the measured one, at rest and under way alike. The
+  // window's rows take the filter's gyro bias too, and its noise is the edges' own and a bound on the part the
+  // filter's prediction took too (SpecificForceClosure): a dependent update (ImuProcess::dependentUpdate). A
+  // measurement of one sample (levelToLastSample) has its own variance across the direction only. A vertical more
+  // than 30 degrees off the filter's is none. Returns whether it levelled; why not is the closure's reject.
+  bool levelToSpecificForce(const fast_lio::FrontendParams & p, fast_lio::SpecificForceClosure & closure)
   {
     constexpr double kMaxChord = 0.5;  // |up − h| of a 30 degree angle
-    constexpr int kStateDim = state_ikfom::DOF;
-    const state_ikfom before = kf.get_x();
-    const fast_lio::StationaryGravityRows model = fast_lio::specificForceRows(before, closure.bias_map);
-    if ((closure.up - model.predicted).norm() > kMaxChord)
-      return;
-    const M3D across = M3D::Identity() - closure.up * closure.up.transpose();
-    const Eigen::Matrix<double, Eigen::Dynamic, kStateDim> H = across * model.jacobian;
-    const Eigen::VectorXd residual = across * (closure.up - model.predicted);
-    const bool windowed = !closure.measurement_cov.isZero();
-    const Eigen::MatrixXd R = windowed ? closure.measurement_cov : M3D(closure.variance * M3D::Identity());
-    const Eigen::Matrix<double, kStateDim, Eigen::Dynamic> cross =
-      windowed ? closure.cross_cov : Eigen::Matrix<double, kStateDim, 3>::Zero().eval();
+    constexpr int kGyroBias = decltype(state_ikfom::bg)::IDX;
+    const fast_lio::StationaryGravityRows model = fast_lio::specificForceRows(kf.get_x(), closure.bias_map);
+    if ((closure.up - model.predicted).norm() > kMaxChord) {
+      closure.reject = fast_lio::GravityClosureReject::kChordGate;
+      return false;
+    }
+    Eigen::Matrix<double, 2, 23> H = closure.basis.transpose() * model.jacobian;
+    H.middleCols<3>(kGyroBias) += closure.gyro_bias_rows;
+    const Eigen::Vector2d residual =
+      closure.basis.transpose() * (closure.up - model.predicted) + closure.residual_offset;
     EkfUpdateDiagnostics diagnostics;
     EkfUpdateDiagnostics * const recorded = p.kalman_channel_diag_en ? &diagnostics : nullptr;
+    // The state and covariance before the update, for the diagnostics channel alone: a copy of the state allocates.
+    std::optional<state_ikfom> before;
     Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
-    if (p.kalman_channel_diag_en)
+    if (p.kalman_channel_diag_en) {
+      before = kf.get_x();
       covarianceBefore = kf.get_P();
-    using GainRows = esekfom::esekf<state_ikfom, 12, input_ikfom>::vectorized_state;
-    kf.update_correlated_consider(H, residual, R, cross, GainRows::Ones(), recorded);
-    state_point = kf.get_x();
-    if (degeneracy_debug) {
-      const V3D deul = SO3ToEuler(state_point.rot) - SO3ToEuler(before.rot);
-      std::cerr << "[GALIGN] sig_eff=" << std::sqrt(closure.variance)
-                << " tilt_deg=" << std::asin(std::min(1.0, model.predicted.cross(closure.up).norm())) * 57.2958
-                << " alin=" << closure.linear_acceleration.norm() << " dRPY_deg=[" << deul.x() << "," << deul.y() << ","
-                << deul.z() << "] posZ=" << state_point.pos[2] << "m all_static=" << int(closure.all_static)
-                << std::endl;
     }
-    if (p.kalman_channel_diag_en)
+    if (!p_imu->dependentUpdate<2>(kf, 2, H, residual, closure.own_noise, closure.shared_noise, recorded)) {
+      closure.reject = fast_lio::GravityClosureReject::kUnobservable;
+      return false;
+    }
+    state_point = kf.get_x();
+    if (before)
       writeKalmanChannel(closure.all_static ? "gravity" : "gravity_walk",
-                         before,
+                         *before,
                          state_point,
                          covarianceBefore,
                          diagnostics,
                          closure.up,
                          model.predicted);
+    return true;
   }
 
   void markPublishedRecord()
@@ -6029,6 +6084,7 @@ private:
       fast_lio::AdmissionCallerScope accounting{observer};
       AnchorScanScope anchor_scan_scope(Measures);
       frontend_runaway = false;
+      edge_took_scan_samples_ = false;
 #ifdef FASTLIO_TEST_HOOKS
       if (fast_lio_test::resetBeforeReference && fast_lio_test::resetBeforeReference(lidar_end_time))
         rebuildLocalMap("TEST_PRE_REFERENCE");
@@ -6113,16 +6169,13 @@ private:
       if (p.guard_hole_en && flg_EKF_inited && hole_last_scan_end > 0.0) {
         const double gap = Measures.lidar_beg_time - hole_last_scan_end;
         if (gap > p.guard_hole_min_sec) {
-          state_ikfom st = kf.get_x();
-          const double spd_imu = st.vel.norm();
-          const V3D dv = st.vel - hole_vel_pre;
+          const V3D vel_imu(kf.get_x().vel);
+          const double spd_imu = vel_imu.norm();
+          const V3D dv = vel_imu - hole_vel_pre;
           const double dv_max = p.guard_hole_max_accel * gap;
           const double dv_n = dv.norm();
-          if (dv_n > dv_max) {
-            st.vel = hole_vel_pre + dv * (dv_max / dv_n);
-            resetVelocityCovariance(p.guard_vel_reset_sigma);
-          }
-          kf.change_x(st);
+          if (dv_n > dv_max)
+            kf.assign_velocity_with_covariance(V3D(hole_vel_pre + dv * (dv_max / dv_n)), p.guard_vel_reset_sigma);
           state_point = kf.get_x();
           // With the IMU-gap prior the part of the hole without IMU samples was already crossed at the held
           // velocity, so |dv| here is what the samples that do exist integrated and the clamp rarely engages.
@@ -6667,16 +6720,14 @@ private:
           // The blind stretch's velocity: the legacy policy discards it (see block comment); the release
           // policy (engulf_release.hpp) can take the legs or keep the estimate, each with the 1-σ the
           // assignment deserves, so the next innovations are not forced through stale cross terms.
-          state_ikfom st = kf.get_x();
+          const state_ikfom & st = kf.get_x();
           const auto wheel = wheelEvidenceAt(lidar_end_time);
           const V3D leg_v(wheel.body_velocity[0], wheel.body_velocity[1], wheel.body_velocity[2]);
           release_vel_params.zero_sigma = p.guard_vel_reset_sigma;
           release_vel_params.max_speed = p.divergence_guard_max_speed;
           const auto rel = fast_lio::releaseVelocity(
             st.vel, st.rot.toRotationMatrix(), leg_v, wheel.valid ? wheel.age : -1.0, release_vel_params);
-          st.vel = rel.velocity;
-          kf.change_x(st);
-          resetVelocityCovariance(rel.sigma);
+          kf.assign_velocity_with_covariance(rel.velocity, rel.sigma);
           const double blind_s = engulf_latch_time > 0.0 ? lidar_end_time - engulf_latch_time : 0.0;
           engulf_release_time = lidar_end_time;
           state_point = kf.get_x();
@@ -6915,9 +6966,8 @@ private:
           noteAnchorWrite(AnchorWrite::Writer::kPin);
           st.pos = zupt_anchor_pos;
           st.rot = zupt_anchor_rot;
-          st.vel.setZero();
           kf.change_x(st);
-          resetVelocityCovariance(zupt_vel_reset_sigma);
+          kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
           state_point = kf.get_x();
           ++zupt_hold_scans;
           anchorTraceAction(fast_lio::AnchorTraceAction::kPin, stationary_anchor.id);
@@ -6954,9 +7004,7 @@ private:
             // the velocity so the next correspondences re-estimate it. Costs at
             // most one scan of re-convergence on a healthy scene; the clamp
             // guaranteed max_speed of position error per second.
-            st.vel.setZero();
-            kf.change_x(st);
-            resetVelocityCovariance(zupt_vel_reset_sigma);
+            kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
             state_point = kf.get_x();
             anchorTraceWriterReturned();
           }
@@ -6997,37 +7045,30 @@ private:
         // where nothing consulted the static evidence at all. Zero the velocity
         // only: the healthy scan owns the pose, so a false "parked" costs one scan
         // of re-convergence rather than a pin at the wrong place.
-        if (body_static) {
-          // With the legs the wheel update below measures the parked velocity, with its own covariance. Without
-          // them the profile states the standstill sigma (zupt_vel_reset_sigma); a profile that states none adds
-          // no observation.
-          if (!p.wheel_odom_en && zupt_vel_reset_sigma > 0.0) {
-            updateZeroVelocity(p);
+        // With the legs the wheel update below measures the parked velocity, with its own covariance, and the scan
+        // records the zero once it did. Without them the profile's standstill sigma (zupt_vel_reset_sigma) states
+        // how well the velocity is zero: an observation with it, or, with none stated, the zero written over the
+        // estimate and its covariance left as it was.
+        if (body_static && !p.wheel_odom_en) {
+          const bool observed = zupt_vel_reset_sigma > 0.0;
+          bool written = false;
+          if (observed) {
+            written = updateZeroVelocity(p);
+          } else if (zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
+            kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
+            state_point = kf.get_x();
+            written = true;
           }
-          if (zupt_verdict.report) {
+          if (written) {
+            anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
+            anchorTraceWriterReturned();
+          }
+          if (written && zupt_verdict.report) {
             RCLCPP_WARN_THROTTLE(this->get_logger(),
                                  *this->get_clock(),
                                  5000,
-                                 "[ZUPT] parked with a healthy scan: standstill body-velocity observation from "
-                                 "%.2fm/s (effct=%d far_frac=%.2f)",
-                                 zupt_in.speed,
-                                 effct_feat_num,
-                                 scan_far_frac);
-          }
-        } else if (zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
-          anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
-          state_ikfom st = kf.get_x();
-          st.vel.setZero();
-          kf.change_x(st);
-          resetVelocityCovariance(zupt_vel_reset_sigma);
-          state_point = kf.get_x();
-          anchorTraceWriterReturned();
-          if (zupt_verdict.report) {
-            RCLCPP_WARN_THROTTLE(this->get_logger(),
-                                 *this->get_clock(),
-                                 5000,
-                                 "[ZUPT] runaway velocity guard on healthy scan: zeroed %.2fm/s "
-                                 "(effct=%d far_frac=%.2f)",
+                                 "[ZUPT] parked with a healthy scan: %s from %.2fm/s (effct=%d far_frac=%.2f)",
+                                 observed ? "standstill body-velocity observation" : "velocity zeroed",
                                  zupt_in.speed,
                                  effct_feat_num,
                                  scan_far_frac);
@@ -7116,10 +7157,7 @@ private:
         // of the 90 intervals landing on hold_sec exactly. The IMU and the
         // wheels both say zero — the map is not the part that is wrong.
         if (runaway.reason == fast_lio::RunawayReason::kParked) {
-          state_ikfom st = kf.get_x();
-          st.vel.setZero();
-          kf.change_x(st);
-          resetVelocityCovariance(p.guard_vel_reset_sigma);
+          kf.assign_velocity_with_covariance(V3D::Zero(), p.guard_vel_reset_sigma);
           state_point = kf.get_x();
         }
         if (p.runaway_on_trip == "reset_map") {
@@ -7192,10 +7230,16 @@ private:
 
       // Unified body-velocity observation (wheel_measurement.hpp): runs once across rest, transition and motion
       // AFTER runaway_watchdog so the watchdog always compares the LiDAR-updated state against independent
-      // external wheel/IMU evidence. Skips only when a blind-stretch anchor pin already zeroed velocity, or when
-      // the runaway watchdog just tripped on this scan.
+      // external wheel/IMU evidence. Skips when a blind-stretch anchor pin already zeroed velocity, when the
+      // runaway watchdog just tripped on this scan, or when a gravity window's edge took the scan's leg samples.
+      // The zero velocity of a parked healthy scan is the legs' to measure, and recorded once they did.
       if (p.wheel_odom_en) {
-        updateWheelSpeed(p, /*skip_update=*/(reanchor.degraded && zupt_verdict.hold) || frontend_runaway);
+        const bool measured = updateWheelSpeed(
+          p, /*skip_update=*/(reanchor.degraded && zupt_verdict.hold) || frontend_runaway || edge_took_scan_samples_);
+        if (measured && !reanchor.degraded && zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
+          anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
+          anchorTraceWriterReturned();
+        }
       }
 
       euler_cur = SO3ToEuler(state_point.rot);
@@ -7582,6 +7626,18 @@ private:
   // The wheel update's samples and counts. The callbacks fill it through wheel_speed_input under mtx_twist; the scan
   // thread reads it under mtx_twist and keeps its slip-window IMU history and counts without a lock.
   fast_lio::WheelSpeedInput wheel_speed_;
+  // The newest leg and gyro samples a measurement took (header stamps, ns): a sample is one measurement's only. A
+  // gravity window's edge reads past what the last edge and the last wheel update took, the wheel update past what
+  // the last edge took (its own spans follow one another as before). Scan thread only.
+  struct TakenSamples
+  {
+    std::optional<std::int64_t> wheel_ns;
+    std::optional<std::int64_t> imu_ns;
+  };
+  TakenSamples edge_samples_;
+  TakenSamples wheel_update_samples_;
+  // This scan's leg samples went to a gravity window's edge, so its wheel update stays off.
+  bool edge_took_scan_samples_ = false;
   int effect_feat_num = 0, frame_num = 0;
   double deltaT, deltaR, aver_time_consu = 0, aver_time_icp = 0, aver_time_match = 0, aver_time_incre = 0,
                          aver_time_solve = 0, aver_time_const_H_time = 0;

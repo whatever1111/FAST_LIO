@@ -96,6 +96,7 @@ struct WheelAngularSample
 {
   double t = 0.0;                                 ///< seconds
   Eigen::Vector3d raw = Eigen::Vector3d::Zero();  ///< rad/s, bias included
+  std::int64_t stamp_ns = 0;                      ///< the header stamp t was read from
 };
 
 struct WheelAngularEndpoint
@@ -106,6 +107,8 @@ struct WheelAngularEndpoint
   double t0 = std::numeric_limits<double>::quiet_NaN();
   double t1 = std::numeric_limits<double>::quiet_NaN();
   Eigen::Vector2d weights = Eigen::Vector2d::Constant(std::numeric_limits<double>::quiet_NaN());
+  std::int64_t first_stamp_ns = 0;  ///< the samples at t0 and t1
+  std::int64_t last_stamp_ns = 0;
 };
 
 /// Endpoint of a locally affine raw rate, using only this scan's samples. gyro_variance is one raw sample's
@@ -148,6 +151,7 @@ angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, 
   if (samples[tail].t == t_end) {
     out.raw = samples[tail].raw;
     out.t0 = out.t1 = t_end;
+    out.first_stamp_ns = out.last_stamp_ns = samples[tail].stamp_ns;
     out.weights = Eigen::Vector2d(0.0, 1.0);
     out.covariance = gyro_variance.asDiagonal();
   } else {
@@ -165,6 +169,8 @@ angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, 
     }
     out.t0 = samples[first].t;
     out.t1 = samples[second].t;
+    out.first_stamp_ns = samples[first].stamp_ns;
+    out.last_stamp_ns = samples[second].stamp_ns;
     const double span = out.t1 - out.t0;
     if (!std::isfinite(span) || !(span > 0.0)) {
       out.status = WheelAngularStatus::kNonFiniteEndpoint;
@@ -184,10 +190,13 @@ angularRateAtEnd(const std::vector<WheelAngularSample> & samples, double t_end, 
 }
 
 /// Pure structural conversion of the current MeasureGroup's IMU messages, without a ROS dependency.
-/// The node and its timestamped-input contract test use this same conversion.
+/// The node and its timestamped-input contract test use this same conversion. With after_stamp_ns, an endpoint
+/// that would read a sample stamped at or before it is unavailable: a sample another measurement already used.
 template<typename ImuSamples>
-WheelAngularEndpoint
-angularEndpointFromImu(const ImuSamples & imu_samples, double t_end, const Eigen::Vector3d & gyro_variance)
+WheelAngularEndpoint angularEndpointFromImu(const ImuSamples & imu_samples,
+                                            double t_end,
+                                            const Eigen::Vector3d & gyro_variance,
+                                            std::optional<std::int64_t> after_stamp_ns = std::nullopt)
 {
   std::vector<WheelAngularSample> samples;
   samples.reserve(imu_samples.size());
@@ -196,9 +205,13 @@ angularEndpointFromImu(const ImuSamples & imu_samples, double t_end, const Eigen
     const auto & rate = imu->angular_velocity;
     const std::int64_t stamp_ns = static_cast<std::int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
     const double t = static_cast<double>(stamp_ns) / 1e9;  // rclcpp::Time::seconds()
-    samples.push_back({t, Eigen::Vector3d(rate.x, rate.y, rate.z)});
+    samples.push_back({t, Eigen::Vector3d(rate.x, rate.y, rate.z), stamp_ns});
   }
-  return angularRateAtEnd(samples, t_end, gyro_variance);
+  WheelAngularEndpoint out = angularRateAtEnd(samples, t_end, gyro_variance);
+  if (out.status == WheelAngularStatus::kValid && after_stamp_ns && !(out.first_stamp_ns > *after_stamp_ns)) {
+    out.status = WheelAngularStatus::kEndpointUnavailable;
+  }
+  return out;
 }
 
 /// One bridge sample as the ring holds it. Either half may still be missing.
@@ -228,6 +241,8 @@ struct WheelFit
   int fit_order = 0;                ///< 0 = identifiable constant at t_end, 1 = affine endpoint
   double c_l1 = 0.0;                ///< sum |c_i| of the forward fit, dimensionless
   double c_l2_sq = 0.0;             ///< sum c_i^2 of the forward fit, dimensionless
+  std::int64_t first_stamp_ns = 0;  ///< the oldest and newest sample the fit used
+  std::int64_t last_stamp_ns = 0;
 };
 
 enum class WheelFitStatus
@@ -368,7 +383,11 @@ public:
   /// The speed at t_end from the paired, valid samples in [t_end - window_s, t_end]:
   /// a 1/var_vx-weighted line. One distinct time identifies only that time's endpoint.
   /// status distinguishes an empty window, an unidentifiable endpoint and invalid arithmetic.
-  std::optional<WheelFit> fitAt(double t_end, double window_s, WheelFitStatus * status = nullptr) const
+  /// With after_stamp_ns only samples stamped after it count: those at or before it another measurement used.
+  std::optional<WheelFit> fitAt(double t_end,
+                                double window_s,
+                                WheelFitStatus * status = nullptr,
+                                std::optional<std::int64_t> after_stamp_ns = std::nullopt) const
   {
     const auto set_status = [status](WheelFitStatus value) {
       if (status != nullptr) {
@@ -384,7 +403,7 @@ public:
     WheelFit fit;
     fit.lateral_observed = true;
     for (const WheelSample & e : entries_) {
-      if (usable(e, t_begin, t_end)) {
+      if (usable(e, t_begin, t_end) && (!after_stamp_ns || e.stamp_ns > *after_stamp_ns)) {
         samples.push_back(&e);
         fit.sample_max_vx = std::max(fit.sample_max_vx, e.var_vx);
         fit.sample_max_lat = std::max(fit.sample_max_lat, e.var_lat);
@@ -404,6 +423,8 @@ public:
       return std::nullopt;
     }
     fit.samples = static_cast<int>(samples.size());
+    fit.first_stamp_ns = samples.front()->stamp_ns;
+    fit.last_stamp_ns = samples.back()->stamp_ns;
     fit.v = forward->value;
     fit.residual_rms = forward->residual_rms;
     fit.endpoint_bound_vx = forward->bound;
@@ -500,8 +521,10 @@ inline double wheelForward(const Eigen::Matrix3d & R_robot_to_imu, const Eigen::
 /// (bias not removed) forward specific force in the wheel frame: `samples` is a range of
 /// (t [s], a_x [m/s^2]) pairs, equally weighted. nullopt when the window holds no
 /// sample, when a sample in it is not finite, or for non-finite arguments.
+/// With after_t only samples after it count (another measurement used those at or before it).
 template<typename Samples>
-std::optional<double> slipPhi(const Samples & samples, double t_m, double window_s, double phi0)
+std::optional<double>
+slipPhi(const Samples & samples, double t_m, double window_s, double phi0, std::optional<double> after_t = std::nullopt)
 {
   if (!std::isfinite(t_m) || !std::isfinite(window_s) || window_s < 0.0 || !std::isfinite(phi0)) {
     return std::nullopt;
@@ -510,7 +533,7 @@ std::optional<double> slipPhi(const Samples & samples, double t_m, double window
   double sum = 0.0;
   int count = 0;
   for (const auto & sample : samples) {
-    if (!(sample.first >= t_begin && sample.first <= t_m)) {
+    if (!(sample.first >= t_begin && sample.first <= t_m) || (after_t && !(sample.first > *after_t))) {
       continue;
     }
     if (!std::isfinite(sample.second)) {
@@ -570,6 +593,7 @@ struct WheelNoise
   bool lateral = false;
   double fit_vx = 0.0;                             ///< (m/s)^2, Rfit_x before the lever and gyro terms
   double fit_vy = 0.0;                             ///< (m/s)^2, Rfit_y when observed
+  double fit_vz = 0.0;                             ///< (m/s)^2, Rfit_z before the lever and gyro terms
   Eigen::Matrix3d gyro = Eigen::Matrix3d::Zero();  ///< A_r C_omega A_r^T, (m/s)^2
   Eigen::Matrix3d R = Eigen::Matrix3d::Zero();     ///< native covariance in the robot frame, (m/s)^2
 };
@@ -589,6 +613,7 @@ inline WheelNoise composeR(const WheelFit & fit,
   WheelNoise noise;
   noise.fit_vx = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor) + scaled_excess_vx;
   noise.fit_vy = fit.endpoint_bound_lat;
+  noise.fit_vz = params.sigma_vz * params.sigma_vz;
   noise.var_vx = noise.fit_vx + lever * lever;
   noise.lateral = fit.lateral_observed;
   noise.var_vy = noise.lateral ? fit.endpoint_bound_lat + lever * lever : 0.0;

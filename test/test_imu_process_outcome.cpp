@@ -269,6 +269,7 @@ TEST(ImuStillStart, AWindowAtRestClosesOncePerSpan)
     EXPECT_TRUE(closure->all_static) << "scan " << scan;
     EXPECT_NEAR(closure->duration, 1.0, 1e-12) << "scan " << scan;
     EXPECT_LT((closure->mean_rate - kGyroBiasTruth).norm(), 1e-15) << "scan " << scan;
+    window.finishClosure();  // the node's updates of the closure took it
   }
   EXPECT_EQ(closed_after, (std::vector<int>{10, 20}));
 }

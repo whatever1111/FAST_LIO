@@ -172,14 +172,15 @@ public:
     ring_.attachSigma(*stamp, var_vx, var_lat);
   }
 
-  /// The speed over the scan's span [t_begin, t_end], fitted at t_end, and the ring's counters.
-  WheelRingRead read(double t_begin, double t_end) const
+  /// The speed over the scan's span [t_begin, t_end], fitted at t_end, and the ring's counters. With after_stamp_ns
+  /// the fit takes only the samples stamped after it.
+  WheelRingRead read(double t_begin, double t_end, std::optional<std::int64_t> after_stamp_ns = std::nullopt) const
   {
     // t_end - (t_end - t_begin) is t_begin exactly: two stamps of one scan are within a factor of two of each other,
     // so their difference is exact, and the subtraction back has an exact, representable result.
     const double span = t_end - t_begin;
     WheelRingRead out;
-    out.fit = ring_.fitAt(t_end, span, &out.fit_status);
+    out.fit = ring_.fitAt(t_end, span, &out.fit_status, after_stamp_ns);
     out.unpaired = ring_.unpairedIn(t_end, span);
     out.unmatched_samples = ring_.unmatchedSamples();
     out.unmatched_variances = ring_.unmatchedSigmas();
@@ -206,14 +207,23 @@ public:
       imu_forward_.pop_front();
     }
   }
-  /// The slip regressor phi at t_end over the recorded samples (slipPhi).
-  std::optional<double> slipFractionAt(double t_end, double window_s, double phi0) const
+  /// The slip regressor phi at t_end over the recorded samples (slipPhi); with after_imu_stamp_ns over those
+  /// stamped after it only (their times are the stamps as rclcpp::Time::seconds() reads them).
+  std::optional<double> slipFractionAt(double t_end,
+                                       double window_s,
+                                       double phi0,
+                                       std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt) const
   {
-    return slipPhi(imu_forward_, t_end, window_s, phi0);
+    std::optional<double> after_t;
+    if (after_imu_stamp_ns) {
+      after_t = static_cast<double>(*after_imu_stamp_ns) / 1e9;
+    }
+    return slipPhi(imu_forward_, t_end, window_s, phi0, after_t);
   }
 
   /// The wheel step after this scan's IMU samples were recorded, using its timestamped raw angular endpoint.
-  /// prior is the filter covariance immediately before the wheel update, used only for diagnostic NIS.
+  /// prior is the filter covariance immediately before the wheel update, used only for diagnostic NIS. The slip
+  /// regressor reads the IMU samples stamped after after_imu_stamp_ns, when given (slipFractionAt()).
   WheelStep step(const WheelRingRead & ring,
                  double t_end,
                  const WheelAngularEndpoint & angular,
@@ -222,12 +232,13 @@ public:
                  const Eigen::Vector3d & gyro_bias,
                  const Eigen::Matrix3d & R_robot_to_imu,
                  const WheelModelParams & params,
-                 const Eigen::Matrix<double, kWheelStateDim, kWheelStateDim> & prior)
+                 const Eigen::Matrix<double, kWheelStateDim, kWheelStateDim> & prior,
+                 std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt)
   {
     forgetImuBefore(t_end - params.slip_window_s);
     WheelStep out;
     out.ring = ring;
-    out.phi = slipFractionAt(t_end, params.slip_window_s, params.slip_phi0);
+    out.phi = slipFractionAt(t_end, params.slip_window_s, params.slip_phi0, after_imu_stamp_ns);
     if (!ring.fit) {
       if (ring.fit_status == WheelFitStatus::kNoSample) {
         ++counts_.no_sample;

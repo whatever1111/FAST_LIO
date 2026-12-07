@@ -20,6 +20,11 @@
 // computed here, and the gravity window (imu_specific_force_window.hpp) its share of the same noise
 // (computeExactWindowStep).
 //
+// Across an IMU gap there is no specific force at all: the body keeps its world velocity, p+ = p + h v, v+ = v, and
+// turns at the gap's rate (propagateExactGapNominal). Its error moves by that motion's derivative and takes the
+// gyro's and the biases' noise only (fillExactGapTransition23, fillExactGapNoise23); what the gap leaves unknown of
+// the motion is the gap prior's (imu_gap_prior.hpp).
+//
 // The inputs of a step are the mean of the two raw samples around it. When the rate changed between them, the
 // trapezoid leaves an error the white noise does not account for: of a rate that moved by `change` across the
 // step, the Brownian-bridge variance of the integral is h^2/12 change change^T. The part of the change the
@@ -37,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 
 namespace fast_lio
@@ -80,13 +86,13 @@ struct ImuNominalStep
 };
 
 /// The gravity window's error (imu_specific_force_window.hpp) over the same step: z = (phi_w, eta_w), its attitude
-/// error and its force integral's, moves as z+ = f_ww z + f_wbg delta_b_g + w. q_xw is the covariance of w with the
-/// filter's step noise, which the same IMU noise drives, and q_ww that of w itself.
+/// error and its force integral's, moves as z+ = f_ww z + f_wbg delta_b_g + w, delta_b_g a gyro bias error the step
+/// held, and q_ww is Cov(w). The window states its error against the biases at its end, so w holds the walk of both
+/// biases before the end as well as the step's white noise.
 struct ExactWindowStep
 {
   Eigen::Matrix<double, 6, 6> f_ww = Eigen::Matrix<double, 6, 6>::Identity();
   Eigen::Matrix<double, 6, 3> f_wbg = Eigen::Matrix<double, 6, 3>::Zero();
-  Eigen::Matrix<double, 23, 6> q_xw = Eigen::Matrix<double, 23, 6>::Zero();
   Eigen::Matrix<double, 6, 6> q_ww = Eigen::Matrix<double, 6, 6>::Zero();
 };
 
@@ -319,10 +325,14 @@ inline ExactImuStep23 computeExactImuDiscretization(const ImuStepInput & in, con
 ///
 /// and the noise of an instant tau into the step adds -n_g to phi_w, D(tau) n_a and -B(tau) n_ba to eta_w (the bias's
 /// walk after tau is in the filter's end bias, not in the window's readings), with B(tau) = B + tau D Exp(w tau / 2).
+/// The gyro bias's walk is read the same way, against the bias at the window's end: the window's error from a gyro
+/// bias error held since its start is S delta_b_g (gyro_bias_map S, S+ = f_ww S + f_wbg), so a walk at tau, which the
+/// readings before it did not see, adds f_wbg(rest) - S+ to z, f_wbg(rest) the stretch's over the rest of the step.
 inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
                                               const ImuContinuousPsd & psd,
                                               const Eigen::Matrix3d & window_rotation,
-                                              const Eigen::Matrix3d & window_bias_integral)
+                                              const Eigen::Matrix3d & window_bias_integral,
+                                              const Eigen::Matrix<double, 6, 3> & gyro_bias_map)
 {
   using namespace imu_step_detail;
   const Eigen::Vector3d & f = in.specific_force;
@@ -340,30 +350,141 @@ inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
     };
   ExactWindowStep out;
   stretch(in.h, window_rotation, out.f_ww, out.f_wbg);
+  const Eigen::Matrix<double, 6, 3> map_after = out.f_ww * gyro_bias_map + out.f_wbg;
   const Eigen::Matrix<double, 12, 1> density = noiseDensity(psd);
-  Eigen::Matrix<double, 15, 6> noised_xw = Eigen::Matrix<double, 15, 6>::Zero();
+  // The nodes' instants alone: the filter's gain at a node (noiseNode()) is not the window's.
   for (const auto & rule : gaussLegendre4()) {
-    const NoiseNode node = noiseNode(in, rule);
-    const Eigen::Matrix3d d_tau = window_rotation * node.turn;
+    const double tau = 0.5 * in.h * (1.0 + rule[0]);
+    const double weight = 0.5 * in.h * rule[1];
+    const Eigen::Matrix3d d_tau = window_rotation * Turn(in.rate * tau).expPos();
     Eigen::Matrix<double, 6, 6> ww;
     Eigen::Matrix<double, 6, 3> wbg;
-    stretch(node.rest, d_tau, ww, wbg);
+    stretch(in.h - tau, d_tau, ww, wbg);
     Eigen::Matrix<double, 6, 12> m = Eigen::Matrix<double, 6, 12>::Zero();
     m.leftCols<3>() = -ww.leftCols<3>();
     m.block<3, 3>(3, 3) = d_tau;
-    m.middleCols<3>(6) = wbg;
-    m.block<3, 3>(3, 9) =
-      -(window_bias_integral + node.tau * window_rotation * Turn(in.rate * (0.5 * node.tau)).expPos());
-    const Eigen::Matrix<double, 12, 6> weighted = node.weight * (density.asDiagonal() * m.transpose());
-    noised_xw.noalias() += node.gain * weighted;
-    out.q_ww.noalias() += m * weighted;
-  }
-  for (std::size_t a = 0; a < kNoisedBlocks.size(); ++a) {
-    out.q_xw.middleRows<3>(kNoisedBlocks[a]) = noised_xw.middleRows<3>(3 * a);
+    m.middleCols<3>(6) = wbg - map_after;
+    m.block<3, 3>(3, 9) = -(window_bias_integral + tau * window_rotation * Turn(in.rate * (0.5 * tau)).expPos());
+    out.q_ww.noalias() += m * (weight * (density.asDiagonal() * m.transpose()));
   }
   out.q_ww = (0.5 * (out.q_ww + out.q_ww.transpose())).eval();
   return out;
 }
+
+/// A step across an IMU gap: the world velocity held, the attitude turned at the gap's rate (in.rate; the specific
+/// force and the gravity are not read).
+inline ImuNominalStep
+propagateExactGapNominal(const ImuStepInput & in, const Eigen::Vector3d & position, const Eigen::Vector3d & velocity)
+{
+  ImuNominalStep out;
+  out.turn = in.rate * in.h;
+  out.velocity = velocity;
+  out.position = position + in.h * velocity;
+  return out;
+}
+
+/// The gap step's error transition: the attitude turns and takes the gyro bias, the position takes the velocity;
+/// nothing reaches the velocity or the position from the attitude, the biases or the gravity.
+inline void fillExactGapTransition23(const ImuStepInput & in, ExactImuStep23::Matrix & phi)
+{
+  using namespace imu_step_detail;
+  const Turn turn(in.rate * in.h);
+  phi.setIdentity();
+  phi.block<3, 3>(kRot, kRot) = turn.expNeg();
+  phi.block<3, 3>(kRot, kGyroBias) = -in.h * turn.right();
+  phi.block<3, 3>(kPos, kVel) = in.h * Eigen::Matrix3d::Identity();
+}
+
+/// The gap step's noise: the gyro's white noise and the two biases' walks, by the same quadrature as a step with
+/// readings. No accelerometer reading exists to carry white noise into the velocity or the position.
+inline void fillExactGapNoise23(const ImuStepInput & in, const ImuContinuousPsd & psd, ExactImuStep23::Matrix & qd)
+{
+  using namespace imu_step_detail;
+  Eigen::Matrix3d att = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d att_bg = Eigen::Matrix3d::Zero();
+  for (const auto & rule : gaussLegendre4()) {
+    const double tau = 0.5 * in.h * (1.0 + rule[0]);
+    const double rest = in.h - tau;
+    const double weight = 0.5 * in.h * rule[1];
+    const Turn turn(in.rate * rest);
+    const Eigen::Matrix3d gyro = turn.expNeg();
+    const Eigen::Matrix3d walk = rest * turn.right();
+    att.noalias() += weight * (gyro * psd.gyr.asDiagonal() * gyro.transpose());
+    att.noalias() += weight * (walk * psd.b_gyr.asDiagonal() * walk.transpose());
+    att_bg.noalias() -= weight * (walk * psd.b_gyr.asDiagonal());
+  }
+  qd.setZero();
+  qd.block<3, 3>(kRot, kRot) = 0.5 * (att + att.transpose());
+  qd.block<3, 3>(kRot, kGyroBias) = att_bg;
+  qd.block<3, 3>(kGyroBias, kRot) = att_bg.transpose();
+  qd.block<3, 3>(kGyroBias, kGyroBias) = in.h * psd.b_gyr.asDiagonal();
+  qd.block<3, 3>(kAccelBias, kAccelBias) = in.h * psd.b_acc.asDiagonal();
+}
+
+/// The gap step's transition and noise. h must be positive.
+inline ExactImuStep23 computeExactGapDiscretization(const ImuStepInput & in, const ImuContinuousPsd & psd)
+{
+  ExactImuStep23 step;
+  fillExactGapTransition23(in, step.phi);
+  fillExactGapNoise23(in, psd, step.qd);
+  return step;
+}
+
+/// The coefficients c2 and c3 of N_2 = I / 2 + c2 K + c3 K^2 (Turn::second()) at an angle, as turnSeries() sums
+/// them: a point between two knots of a step lies on the same curve the knots are on.
+inline std::array<double, 2> turnSecondCoefficients(double angle_sq)
+{
+  if (angle_sq < 1.0) {
+    std::array<double, 2> c{};
+    double factorial = 2.0;
+    for (int j = 2; j < 4; ++j) {
+      factorial *= j + 1;
+      double term = 1.0 / factorial;
+      double sum = term;
+      for (int k = 1; std::abs(term) > std::numeric_limits<double>::epsilon() * std::abs(sum); ++k) {
+        term *= -angle_sq / static_cast<double>((2 * k + j) * (2 * k + j + 1));
+        sum += term;
+      }
+      c[static_cast<std::size_t>(j - 2)] = sum;
+    }
+    return c;
+  }
+  const std::array<double, 6> c = imu_step_detail::turnSeries(angle_sq);
+  return {c[2], c[3]};
+}
+
+/// The position along one constant-rate step, s seconds after its start knot: of the step's closed form,
+/// p(s) = p + s v + s^2 (R N_2(w s) f + g / 2) = p + s v + s^2 c0 + s^3 c2(|w| s) c1 + s^4 c3(|w| s) c2v, with the
+/// step's world vectors c0 = (R f + g) / 2, c1 = R (w x f) and c2v = R (w x (w x f)). At s = h it is the end knot.
+/// A gap step has no force and no gravity: its vectors are zero and the point moves with the knot's velocity.
+struct DeskewSegment
+{
+  DeskewSegment() = default;
+  DeskewSegment(const Eigen::Matrix3d & rotation,
+                const Eigen::Vector3d & rate,
+                const Eigen::Vector3d & force,
+                const Eigen::Vector3d & gravity)
+      : rate_sq(rate.squaredNorm())
+  {
+    const Eigen::Vector3d rate_force = rate.cross(force);
+    half_acceleration = 0.5 * (rotation * force + gravity);
+    jerk = rotation * rate_force;
+    snap = rotation * rate.cross(rate_force);
+  }
+
+  /// The displacement from the start knot's position at s, its velocity v0.
+  Eigen::Vector3d displacement(double s, const Eigen::Vector3d & v0) const
+  {
+    const std::array<double, 2> c = turnSecondCoefficients(rate_sq * s * s);
+    const double s_sq = s * s;
+    return s * v0 + s_sq * (half_acceleration + s * (c[0] * jerk + s * c[1] * snap));
+  }
+
+  double rate_sq = 0.0;
+  Eigen::Vector3d half_acceleration = Eigen::Vector3d::Zero();
+  Eigen::Vector3d jerk = Eigen::Vector3d::Zero();
+  Eigen::Vector3d snap = Eigen::Vector3d::Zero();
+};
 
 /// What the trapezoid leaves of an input that changed by `change` across a step of length h, the samples' white
 /// noise of density `psd` taken off: h^2/12 max(0, 1 - 2 psd_along / (h |change|^2)) change change^T.

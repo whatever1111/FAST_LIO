@@ -62,6 +62,33 @@ inline fe::Row6xLiveMatrix exportPoseJacobian(const Eigen::Quaterniond & rotatio
   return jacobian;
 }
 
+/// The parameter layout with a fixed calibration: the lidar extrinsic's six columns (translation, then rotation),
+/// then the head's time offset.
+inline constexpr int kTimeOffsetThetaCol = 6;
+inline constexpr int kLedgerThetaCols = kTimeOffsetThetaCol + 1;
+using CalibrationPoseMatrix = Eigen::Matrix<double, fe::kPoseTangentDim, kLedgerThetaCols>;
+
+/// The pose error, in the filter's coordinates (position, then the body-frame attitude), that an error of the fixed
+/// calibration brings into every lidar point of a scan seen from `rotation`. An extrinsic error moves each point as
+/// the pose error [R, R [t_IL]x R_IL; 0, R_IL] does; a time offset, per second of it, sees the scan from where the
+/// body is that much later, [v_odom; omega_body].
+inline CalibrationPoseMatrix calibrationAsPoseError(const Eigen::Matrix3d & rotation,
+                                                    const Eigen::Matrix3d & lidarRotationImu,
+                                                    const Eigen::Vector3d & lidarPositionImu,
+                                                    const Eigen::Vector3d & velocityOdom,
+                                                    const Eigen::Vector3d & angularVelocityBody)
+{
+  Eigen::Matrix3d lever;
+  lever << 0.0, -lidarPositionImu.z(), lidarPositionImu.y(), lidarPositionImu.z(), 0.0, -lidarPositionImu.x(),
+    -lidarPositionImu.y(), lidarPositionImu.x(), 0.0;
+  CalibrationPoseMatrix equivalent = CalibrationPoseMatrix::Zero();
+  equivalent.block<3, 3>(0, 0) = rotation;
+  equivalent.block<3, 3>(0, 3) = rotation * lever * lidarRotationImu;
+  equivalent.block<3, 3>(3, 3) = lidarRotationImu;
+  equivalent.col(kTimeOffsetThetaCol) << velocityOdom, angularVelocityBody;
+  return equivalent;
+}
+
 /// The filter's state after a prediction step.
 struct ExportStepEnd
 {

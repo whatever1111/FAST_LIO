@@ -1,7 +1,9 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/LU>
+#include <Eigen/SVD>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
@@ -575,13 +577,16 @@ TEST(GravityAlignKinematics, ALegEdgesForwardVarianceIsTheBridgesBoundOrTheFitsO
   EXPECT_NEAR(legEdgeForwardVariance(fit, kGain, false), line * 10.0 / 9.0, 1e-18);
 }
 
-// The edge's velocity is the legs' speed and the rate about the lever at the scan's end; its covariance takes every
-// error of those to first order, each on its own: the speeds', the body's oscillation within the scan, the gyro
-// endpoint's and the bias estimate's through the lever, the lever's and the mounting rotation's. Central differences
-// of the velocity over each input give the same covariance. Without a fit, a gyro endpoint or a gain there is no edge.
-TEST(GravityAlignKinematics, ALegEdgeCarriesEveryErrorOfItsVelocityToFirstOrder)
+// The edge's velocity is the legs' speed and the rate about the lever at the scan's end. Every error of it to first
+// order has one place: the legs' own error at this edge and the body's oscillation within the scan in `covariance`,
+// the gyro endpoint's error (through the lever) in `gyro_end_cov`, and the lever's, the mounting rotation's and the
+// part of the legs' declared sigma beyond the edge's own (a bias common to a window) in structure(). Together they
+// are the covariance central differences of the velocity give over each input, with each axis of the legs' velocity
+// at its declared sigma; the gyro bias estimate's error is the filter's and stays out.
+TEST(GravityAlignKinematics, ALegEdgeCarriesEveryErrorOfItsVelocityToFirstOrderEachInOnePlace)
 {
-  using Inputs = Eigen::Matrix<double, 11, 1>;  // forward speed, lateral speed, rate, lever, mounting turn
+  // the legs' velocity error (forward, lateral, vertical), the rate's, the lever's, the mounting turn
+  using Inputs = Eigen::Matrix<double, 12, 1>;
   fast_lio::WheelFit fit;
   fit.v = 0.9;
   fit.samples = 10;
@@ -596,7 +601,6 @@ TEST(GravityAlignKinematics, ALegEdgeCarriesEveryErrorOfItsVelocityToFirstOrder)
   angular.raw = Eigen::Vector3d(0.05, 0.3, -0.4);
   angular.covariance = Eigen::Vector3d(2e-5, 3e-5, 1e-5).asDiagonal();
   const Eigen::Vector3d gyro_bias(0.002, -0.001, 0.003);
-  const Eigen::Matrix3d bias_cov = Eigen::Vector3d(1e-6, 2e-6, 4e-6).asDiagonal();
   Eigen::Matrix3d oscillation;
   oscillation << 4e-4, 1e-5, 0.0, 1e-5, 1e-4, 2e-5, 0.0, 2e-5, 9e-4;
   LegEdgeModel model;
@@ -604,6 +608,9 @@ TEST(GravityAlignKinematics, ALegEdgeCarriesEveryErrorOfItsVelocityToFirstOrder)
   model.lever_arm = Eigen::Vector3d(0.2538, 0.01, 0.2793);
   model.lever_sigma = 0.01;
   model.mount_sigma = 0.5 * M_PI / 180.0;
+  model.edge_vel_sigma = 0.15;
+  model.wheel_vel_sigma = Eigen::Vector3d(0.2, 0.1, 0.25);
+  model.allow_zero_noise_model = false;
   constexpr double kGain = 1.04;
   const Eigen::Vector3d rate = angular.raw - gyro_bias;
 
@@ -612,40 +619,101 @@ TEST(GravityAlignKinematics, ALegEdgeCarriesEveryErrorOfItsVelocityToFirstOrder)
     const Eigen::Matrix3d mount = turn.norm() > 0.0
                                     ? Eigen::AngleAxisd(turn.norm(), turn.normalized()).toRotationMatrix()
                                     : Eigen::Matrix3d::Identity();
-    return mount * model.robot_to_imu * Eigen::Vector3d(kGain * fit.v + error(0), error(1), 0.0) +
-           (rate + error.segment<3>(2)).cross(model.lever_arm + error.segment<3>(5));
+    return mount * model.robot_to_imu * (Eigen::Vector3d(kGain * fit.v, 0.0, 0.0) + error.head<3>()) +
+           (rate + error.segment<3>(3)).cross(model.lever_arm + error.segment<3>(6));
   };
   constexpr double kStep = 1e-6;
-  Eigen::Matrix<double, 3, 11> jacobian;
-  for (int input = 0; input < 11; ++input) {
+  Eigen::Matrix<double, 3, 12> jacobian;
+  for (int input = 0; input < 12; ++input) {
     const Inputs step = kStep * Inputs::Unit(input);
     jacobian.col(input) = (velocity(step) - velocity(-step)) / (2.0 * kStep);
   }
+  const Eigen::Matrix3d lever = fast_lio::imu_step_detail::skew(model.lever_arm);
+  // The differences' rounding, about 1e-10 of each derivative, bounds the agreement.
+  constexpr double kDifferenceTolerance = 1e-8;
+  EXPECT_LT((jacobian.middleCols<3>(3) + lever).cwiseAbs().maxCoeff(), kDifferenceTolerance);
+
+  const double g_sq = kGain * kGain;
   for (const bool from_topic : {true, false}) {
     model.variances_from_topic = from_topic;
-    Eigen::Matrix<double, 11, 11> errors = Eigen::Matrix<double, 11, 11>::Zero();
-    errors(0, 0) = legEdgeForwardVariance(fit, kGain, from_topic);
-    errors(1, 1) = from_topic ? fit.endpoint_bound_lat : 0.0;  // the bridge's lateral speed, where it measures one
-    errors.block<3, 3>(2, 2) = angular.covariance + bias_cov;
-    errors.block<3, 3>(5, 5) = model.lever_sigma * model.lever_sigma * Eigen::Matrix3d::Identity();
-    errors.block<3, 3>(8, 8) = model.mount_sigma * model.mount_sigma * Eigen::Matrix3d::Identity();
+    // The edge's own error per axis of the legs' frame: the bridge's variance where it states one, else the edge's
+    // sigma (no more than the axis's); the rest of the axis's declared sigma is common to a window.
+    const Eigen::Vector3d own = from_topic
+                                  ? Eigen::Vector3d(g_sq * fit.endpoint_bound_vx, fit.endpoint_bound_lat, 0.0225)
+                                  : Eigen::Vector3d(g_sq * 0.0225, 0.01, 0.0225);
+    const Eigen::Vector3d common =
+      from_topic ? Eigen::Vector3d(0.0, 0.0, 0.2) : Eigen::Vector3d(kGain * std::sqrt(0.04 - 0.0225), 0.0, 0.2);
+    Eigen::Matrix<double, 12, 12> errors = Eigen::Matrix<double, 12, 12>::Zero();
+    errors.topLeftCorner<3, 3>() = (own + common.cwiseAbs2()).asDiagonal();
+    errors.block<3, 3>(3, 3) = angular.covariance;
+    errors.block<3, 3>(6, 6) = model.lever_sigma * model.lever_sigma * Eigen::Matrix3d::Identity();
+    errors.block<3, 3>(9, 9) = model.mount_sigma * model.mount_sigma * Eigen::Matrix3d::Identity();
     const Eigen::Matrix3d expected = jacobian * errors * jacobian.transpose() + oscillation;
-    const fast_lio::SpecificForceEdge edge =
-      legSpecificForceEdge(fit, angular, kGain, gyro_bias, bias_cov, oscillation, model);
+
+    const fast_lio::SpecificForceEdge edge = legSpecificForceEdge(fit, angular, kGain, gyro_bias, oscillation, model);
     ASSERT_TRUE(edge.valid) << from_topic;
     EXPECT_LT((edge.velocity - velocity(Inputs::Zero())).norm(), 1e-15) << from_topic;
-    // The differences' rounding, about 1e-10 of each derivative, bounds the agreement.
-    EXPECT_LT((edge.covariance - expected).cwiseAbs().maxCoeff(), 1e-8 * expected.cwiseAbs().maxCoeff()) << from_topic;
+    const Eigen::Matrix3d own_imu = model.robot_to_imu * own.asDiagonal() * model.robot_to_imu.transpose();
+    EXPECT_LT((edge.covariance - own_imu - oscillation).cwiseAbs().maxCoeff(), 1e-15) << from_topic;
+    EXPECT_TRUE(edge.gyro_end_cov == angular.covariance) << from_topic;
+    const Eigen::Matrix<double, 3, 9> structure = edge.structure();
+    EXPECT_LT((structure.leftCols<3>() - model.lever_sigma * jacobian.middleCols<3>(6)).cwiseAbs().maxCoeff(),
+              kDifferenceTolerance)
+      << from_topic;
+    EXPECT_LT((structure.middleCols<3>(3) - model.mount_sigma * jacobian.middleCols<3>(9)).cwiseAbs().maxCoeff(),
+              kDifferenceTolerance)
+      << from_topic;
+    EXPECT_LT((structure.rightCols<3>() - model.robot_to_imu * common.asDiagonal()).cwiseAbs().maxCoeff(), 1e-15)
+      << from_topic;
+    const Eigen::Matrix3d total =
+      edge.covariance + lever * edge.gyro_end_cov * lever.transpose() + structure * structure.transpose();
+    EXPECT_LT((total - expected).cwiseAbs().maxCoeff(), kDifferenceTolerance * expected.cwiseAbs().maxCoeff())
+      << from_topic;
   }
 
-  EXPECT_FALSE(legSpecificForceEdge(std::nullopt, angular, kGain, gyro_bias, bias_cov, oscillation, model).valid);
+  EXPECT_FALSE(legSpecificForceEdge(std::nullopt, angular, kGain, gyro_bias, oscillation, model).valid);
   fast_lio::WheelFit sparse = fit;
   sparse.samples = kLegEdgeMinSamples - 1;
-  EXPECT_FALSE(legSpecificForceEdge(sparse, angular, kGain, gyro_bias, bias_cov, oscillation, model).valid);
+  EXPECT_FALSE(legSpecificForceEdge(sparse, angular, kGain, gyro_bias, oscillation, model).valid);
   fast_lio::WheelAngularEndpoint no_rate = angular;
   no_rate.status = fast_lio::WheelAngularStatus::kNoImu;
-  EXPECT_FALSE(legSpecificForceEdge(fit, no_rate, kGain, gyro_bias, bias_cov, oscillation, model).valid);
-  EXPECT_FALSE(legSpecificForceEdge(fit, angular, std::nullopt, gyro_bias, bias_cov, oscillation, model).valid);
+  EXPECT_FALSE(legSpecificForceEdge(fit, no_rate, kGain, gyro_bias, oscillation, model).valid);
+  EXPECT_FALSE(legSpecificForceEdge(fit, angular, std::nullopt, gyro_bias, oscillation, model).valid);
+}
+
+// A run of identical speeds has no scatter, a body standing on its legs as much as one walking at a constant biased
+// speed: without the bridge's variances the edge keeps its own sigma on every axis, and a model that declares no
+// noise at all gives no edge.
+TEST(GravityAlignKinematics, AFlatRunOfSpeedsKeepsTheEdgesSigmaAndNoDeclaredNoiseIsNoEdge)
+{
+  fast_lio::WheelAngularEndpoint angular;
+  angular.status = fast_lio::WheelAngularStatus::kValid;
+  angular.raw = Eigen::Vector3d::Zero();
+  angular.covariance = Eigen::Matrix3d::Zero();
+  LegEdgeModel model;
+  model.edge_vel_sigma = 0.15;
+  model.wheel_vel_sigma = Eigen::Vector3d(0.2, 0.2, 0.2);
+  model.allow_zero_noise_model = false;
+  for (const double speed : {0.8, 0.0}) {
+    fast_lio::WheelFit fit;
+    fit.v = speed;
+    fit.samples = 10;
+    fit.fit_order = 1;
+    fit.c_l1 = 1.6;
+    const fast_lio::SpecificForceEdge edge =
+      legSpecificForceEdge(fit, angular, 1.0, kZero, Eigen::Matrix3d::Zero(), model);
+    ASSERT_TRUE(edge.valid) << speed;
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(edge.covariance, Eigen::EigenvaluesOnly);
+    EXPECT_GE(eigen.eigenvalues().minCoeff(), 0.15 * 0.15 * (1.0 - 1e-15)) << speed;
+  }
+  fast_lio::WheelFit fit;
+  fit.v = 0.8;
+  fit.samples = 10;
+  model.edge_vel_sigma = 0.0;
+  model.wheel_vel_sigma.setZero();
+  EXPECT_FALSE(legSpecificForceEdge(fit, angular, 1.0, kZero, Eigen::Matrix3d::Zero(), model).valid);
+  model.allow_zero_noise_model = true;
+  EXPECT_TRUE(legSpecificForceEdge(fit, angular, 1.0, kZero, Eigen::Matrix3d::Zero(), model).valid);
 }
 
 TEST(ImuTiltReference, UnevenSampleIntervalsPreserveZeroNetAccelerationVertical)
@@ -779,6 +847,7 @@ struct WindowWalk
 {
   std::vector<Eigen::Vector3d> forces;                       // m/s^2, body frame, without bias
   Eigen::Vector3d rate = Eigen::Vector3d::Zero();            // rad/s, body frame
+  Eigen::Matrix3d start_attitude;                            // body to world at the window's start
   Eigen::Matrix3d end_attitude;                              // body to world at the window's end
   Eigen::Vector3d start_velocity = Eigen::Vector3d::Zero();  // the IMU point's, body frame
   Eigen::Vector3d end_velocity = Eigen::Vector3d::Zero();
@@ -796,6 +865,7 @@ WindowWalk walk(const Eigen::Matrix3d & start, const Eigen::Vector3d & rate, con
   };
   WindowWalk w;
   w.rate = rate;
+  w.start_attitude = start;
   for (int k = 0; k < kWindowSteps; ++k) {
     const double t0 = k * kDt;
     const double t1 = (k + 1) * kDt;
@@ -884,8 +954,8 @@ fast_lio::ImuContinuousPsd windowPsd()
   return psd;
 }
 
-// A level body at rest over `scans` scans of `steps` filter steps each, the filter's covariance and the window's error
-// stepped together as ImuProcess steps them: the window first, over the covariance before the step.
+// A level body at rest over `scans` scans of `steps` filter steps each, the filter's covariance and the window
+// stepped together as ImuProcess steps them.
 struct RestingWindow
 {
   ImuSpecificForceWindow window;
@@ -905,7 +975,7 @@ RestingWindow restingWindow(const StateCov & prior, const SpecificForceEdge & st
     out.window.openScan();
     for (int k = 0; k < steps; ++k) {
       const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
-      out.window.accumulateSubstep(in, kZero, kLevelForce, psd, out.covariance, step.phi);
+      out.window.accumulateSubstep(in, kZero, kLevelForce, psd, step.phi, step.qd);
       out.covariance = (step.phi * out.covariance * step.phi.transpose() + step.qd).eval();
     }
     out.window.noteScan(true);
@@ -919,6 +989,21 @@ void levelScan(ImuSpecificForceWindow & window, bool body_static, int steps = 20
   window.openScan();
   for (int k = 0; k < steps; ++k)
     window.accumulateSubstep(kZero, kZero, kLevelForce, h);
+  window.noteScan(body_static);
+}
+
+// The same scan as the filter steps it: the window's error and its part of the filter's covariance step with it.
+void levelScanWithNoise(ImuSpecificForceWindow & window, bool body_static, int steps = 20)
+{
+  const fast_lio::ImuContinuousPsd psd = windowPsd();
+  fast_lio::ImuStepInput in;
+  in.h = kDt;
+  in.specific_force = kLevelForce;
+  in.gravity_tangent = gravityTangent();
+  const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
+  window.openScan();
+  for (int k = 0; k < steps; ++k)
+    window.accumulateSubstep(in, kZero, kLevelForce, psd, step.phi, step.qd);
   window.noteScan(body_static);
 }
 
@@ -951,6 +1036,130 @@ StateDelta gravityConsidered()
   StateDelta rows = StateDelta::Ones();
   rows.segment<2>(kGravity).setZero();
   return rows;
+}
+
+// A leg edge of the walks below: the M20's lever arm from the legs' point to the IMU, a gyro endpoint's error, the
+// lever's and the mounting rotation's sigmas.
+SpecificForceEdge walkingLegEdge(const Eigen::Vector3d & velocity, const Eigen::Vector3d & rate)
+{
+  SpecificForceEdge edge(velocity, kEdgeVariance, true);
+  edge.has_leg_kinematics = true;
+  edge.lever_arm = Eigen::Vector3d(0.2538, 0.0, 0.2793);
+  edge.gyro_end_cov = 2e-5 * Eigen::Matrix3d::Identity();
+  edge.rate_body = Eigen::Vector3d(rate);
+  edge.forward_vel_body = velocity;
+  edge.lever_sigma = 0.01;
+  edge.mount_sigma = 0.5 * M_PI / 180.0;
+  return edge;
+}
+
+// The walk's window and the filter's covariance from `prior` stepped along it as ImuProcess steps them, and the
+// window's closure at the walk's end, leg edges at both ends.
+struct WalkingWindow
+{
+  ImuSpecificForceWindow window;
+  StateCov covariance;
+  SpecificForceClosure closure;
+};
+
+WalkingWindow walkingWindow(const WindowWalk & w, const StateCov & prior)
+{
+  const fast_lio::ImuContinuousPsd psd = windowPsd();
+  WalkingWindow out{ImuSpecificForceWindow{}, prior, SpecificForceClosure{}};
+  out.window.restart(walkingLegEdge(w.start_velocity, w.rate));
+  out.window.openScan();
+  const double turn_rate = w.rate.norm();
+  const Eigen::Vector3d axis = turn_rate > 0.0 ? Eigen::Vector3d(w.rate / turn_rate) : Eigen::Vector3d::UnitZ();
+  fast_lio::ImuStepInput in;
+  in.h = kDt;
+  in.rate = w.rate;
+  in.gravity_tangent = gravityTangent();
+  for (int k = 0; k < kWindowSteps; ++k) {
+    in.rotation = w.start_attitude * Eigen::AngleAxisd(turn_rate * k * kDt, axis).toRotationMatrix();
+    in.specific_force = w.forces[static_cast<std::size_t>(k)];
+    const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(in, psd);
+    out.window.accumulateSubstep(in, w.rate, in.specific_force, psd, step.phi, step.qd);
+    out.covariance = (step.phi * out.covariance * step.phi.transpose() + step.qd).eval();
+  }
+  out.window.noteScan(false);
+  SpecificForceWindowParams params;
+  params.lin_accel_comp = true;
+  params.noise_static = 0.0008;
+  out.closure = out.window.evaluateClosure(walkingLegEdge(w.end_velocity, w.rate), params);
+  return out;
+}
+
+// The closure's rows over the filter's error at `at`, and its residual there: the direction across `up`, and the gyro
+// bias through the window.
+Eigen::Matrix<double, 2, kStateDim> closureRows(const SpecificForceClosure & closure, const state_ikfom & at)
+{
+  Eigen::Matrix<double, 2, kStateDim> rows =
+    closure.basis.transpose() * fast_lio::specificForceRows(at, closure.bias_map).jacobian;
+  rows.middleCols<3>(kGyroBias) += closure.gyro_bias_rows;
+  return rows;
+}
+
+Eigen::Vector2d closureResidual(const SpecificForceClosure & closure, const state_ikfom & at)
+{
+  const Eigen::Vector3d predicted = fast_lio::specificForceRows(at, closure.bias_map).predicted;
+  return closure.basis.transpose() * (closure.up - predicted) + closure.residual_offset;
+}
+
+// The augmented truths below draw the error's part G and the shared noises from kTruthNoises unit noises w: G's part
+// on the first kStateDim of them, the rest free of the filter's error.
+constexpr int kTruthNoises = kStateDim + 5;
+
+// L with L L^T = m, over kTruthNoises columns: m's eigenvectors scaled first, the rest zero.
+Eigen::MatrixXd squareRoot(const Eigen::MatrixXd & m)
+{
+  const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eigen(0.5 * (m + m.transpose()));
+  Eigen::MatrixXd root = Eigen::MatrixXd::Zero(m.rows(), kTruthNoises);
+  root.leftCols(m.rows()) = eigen.eigenvectors() * eigen.eigenvalues().cwiseMax(0.0).cwiseSqrt().asDiagonal();
+  return root;
+}
+
+// How a shared noise is correlated with the error `met` it meets in the residual (H L_d w): not at all, as much as
+// it can be, as much against it, or obliquely.
+enum class Correlation
+{
+  kNone,
+  kAlong,
+  kAgainst,
+  kOblique,
+};
+
+// Orthonormal rows over w: the shared noise is sqrt(R_shared) U w.
+Eigen::MatrixXd sharedDirections(const Eigen::MatrixXd & met, Correlation correlation)
+{
+  const Eigen::Index rows = met.rows();
+  Eigen::MatrixXd directions = Eigen::MatrixXd::Zero(rows, kTruthNoises);
+  const auto polar = [](const Eigen::MatrixXd & m) -> Eigen::MatrixXd {
+    const Eigen::JacobiSVD<Eigen::MatrixXd> svd(m, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    return svd.matrixU() * svd.matrixV().transpose();
+  };
+  switch (correlation) {
+    case Correlation::kNone:
+      directions.rightCols(rows).setIdentity();
+      return directions;
+    case Correlation::kAlong:
+      return polar(met);
+    case Correlation::kAgainst:
+      return -polar(met);
+    case Correlation::kOblique:
+      for (Eigen::Index row = 0; row < rows; ++row) {
+        for (int col = 0; col < kTruthNoises; ++col)
+          directions(row, col) = std::sin(0.3 + 1.7 * static_cast<double>(row) + 0.9 * col);
+      }
+      return polar(directions);
+  }
+  return directions;
+}
+
+double leastEigenvalue(const StateCov & m)
+{
+  return Eigen::SelfAdjointEigenSolver<StateCov>(0.5 * (m + m.transpose()), Eigen::EigenvaluesOnly)
+    .eigenvalues()
+    .minCoeff();
 }
 }  // namespace
 
@@ -1086,13 +1295,15 @@ TEST(ImuSpecificForceWindow, AWalkingWindowConsidersTheBiasAndTheGravity)
 
 // At rest the window's direction errs, per axis across the vertical, by
 //
-//   noise_static^2 + 2 sigma_v^2 / (g T)^2 + q_g T / 3 + 2 q_bg T^3 / 15 + q_a / (g^2 T) + q_ba T / (3 g^2)
+//   noise_static^2 + 2 sigma_v^2 / (g T)^2   +   q_g T / 3 + q_bg T^3 / 20 + q_a / (g^2 T) + q_ba T / (3 g^2)
 //
-// with T its span and g the net force: the static floor, the edges' velocities over the span, the gyro's noise and
-// its bias's walk through the turn of the end frame against the window's mean frame, and the accelerometer's noise
-// and its bias's walk through the mean force. The filter's errors share that noise: its attitude error with the
-// window's turn, q_g T + q_bg T^3 / 3, its gyro bias with the turn, -q_bg T^2 / 2, and its accelerometer bias with
-// the force integral, -q_ba T^2 / 2. At rest a step's noise is a polynomial the quadrature integrates exactly.
+// with T its span and g the net force. The first two are the edges' own (the static floor, the edges' velocities over
+// the span). The rest is the IMU's noise, which the filter's prediction took too: the gyro's noise and, against the
+// bias at the window's end, its bias's walk before it, both through the turn of the end frame against the window's
+// mean frame; the accelerometer's noise and its bias's walk through the mean force. The window itself turns by
+// q_g T + q_bg T^3 / 3, and the mean of the gyro measures the bias at its end to q_g / T + q_bg T / 3. From no prior
+// at all, the filter's covariance is the IMU noise since the window started, all of it the window's part G. At rest a
+// step's noise is a polynomial the quadrature integrates exactly.
 TEST(ImuSpecificForceWindow, AtRestTheWindowErrsByTheImuNoiseOverItsSpan)
 {
   constexpr double kEdgeSigma = 0.002;
@@ -1109,25 +1320,18 @@ TEST(ImuSpecificForceWindow, AtRestTheWindowErrsByTheImuNoiseOverItsSpan)
   const double q_g = psd.gyr.x();
   const double q_bg = psd.b_gyr.x();
   const double q_ba = psd.b_acc.x();
-  const double across = params.noise_static * params.noise_static + 2.0 * kEdgeSigma * kEdgeSigma / (g_sq * t * t) +
-                        q_g * t / 3.0 + 2.0 * q_bg * t * t * t / 15.0 + psd.acc.x() / (g_sq * t) +
-                        q_ba * t / (3.0 * g_sq);
-  const Eigen::Matrix3d tangent = across * (Eigen::Matrix3d::Identity() - closure.up * closure.up.transpose());
-  EXPECT_NEAR(closure.variance, across, 1e-12 * across);
-  EXPECT_LT((closure.measurement_cov.topLeftCorner<2, 2>() - tangent.topLeftCorner<2, 2>()).cwiseAbs().maxCoeff(),
-            1e-12 * across);
+  const double own = params.noise_static * params.noise_static + 2.0 * kEdgeSigma * kEdgeSigma / (g_sq * t * t);
+  const double shared = q_g * t / 3.0 + q_bg * t * t * t / 20.0 + psd.acc.x() / (g_sq * t) + q_ba * t / (3.0 * g_sq);
+  EXPECT_LT((closure.own_noise - own * Eigen::Matrix2d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * own);
+  EXPECT_LT((closure.shared_noise - shared * Eigen::Matrix2d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * shared);
+  EXPECT_NEAR(closure.variance, own + shared, 1e-12 * (own + shared));
 
-  const Eigen::Matrix<double, kStateDim, 6> & cross = rest.window.stateCovariance();
-  const Eigen::Matrix3d turn_turn = (q_g * t + q_bg * t * t * t / 3.0) * Eigen::Matrix3d::Identity();
-  EXPECT_LT((cross.block<3, 3>(kRotation, 0) - turn_turn).cwiseAbs().maxCoeff(), 1e-12 * turn_turn(0, 0));
-  EXPECT_LT((rest.window.errorCovariance().topLeftCorner<3, 3>() - turn_turn).cwiseAbs().maxCoeff(),
-            1e-12 * turn_turn(0, 0));
-  const double bias_turn = -0.5 * q_bg * t * t;
-  EXPECT_LT((cross.block<3, 3>(kGyroBias, 0) - bias_turn * Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(),
-            1e-12 * std::abs(bias_turn));
-  const double bias_force = -0.5 * q_ba * t * t;
-  EXPECT_LT((cross.block<3, 3>(kAccelBias, 3) - bias_force * Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(),
-            1e-12 * std::abs(bias_force));
+  const Eigen::Matrix3d turn = (q_g * t + q_bg * t * t * t / 3.0) * Eigen::Matrix3d::Identity();
+  EXPECT_LT((rest.window.errorCovariance().topLeftCorner<3, 3>() - turn).cwiseAbs().maxCoeff(), 1e-12 * turn(0, 0));
+  const double rate = q_g / t + q_bg * t / 3.0;
+  EXPECT_LT((closure.rate_noise - rate * Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff(), 1e-12 * rate);
+  const double scale = rest.covariance.cwiseAbs().maxCoeff();
+  EXPECT_LT((rest.window.dependentCovariance() - rest.covariance).cwiseAbs().maxCoeff(), 1e-12 * scale);
 }
 
 // The net force must be gravity's magnitude to accel_tol, widened by three sigmas of what the edges' velocities and
@@ -1214,6 +1418,8 @@ TEST(ImuSpecificForceWindow, TheNextWindowStartsPastTheLastEdgesSamples)
   }
   ASSERT_TRUE(closed.has_value());
   EXPECT_TRUE(closed->valid);
+  EXPECT_TRUE(window.armed());  // until the updates that take the closure are done
+  window.finishClosure();
   EXPECT_FALSE(window.armed());
 
   levelScan(window, false);  // 0.1 s of the gap
@@ -1307,23 +1513,25 @@ TEST(ImuSpecificForceWindow, NoNetForceGivesNoDirection)
   EXPECT_TRUE(closure.up.allFinite());
   EXPECT_TRUE(std::isfinite(closure.variance));
   EXPECT_TRUE(closure.net_force.allFinite());
-  EXPECT_TRUE(closure.measurement_cov.allFinite());
-  EXPECT_TRUE(closure.cross_cov.allFinite());
+  EXPECT_TRUE(closure.own_noise.allFinite());
+  EXPECT_TRUE(closure.shared_noise.allFinite());
+  EXPECT_TRUE(closure.rate_noise.allFinite());
 }
 
-// A filter update between two of the window's steps moves the state's error, e+ = A e - K v, with a noise v the window
-// never saw: the window's covariance with the state moves by A, as the joint covariance of the state and the window
-// does under an update of the state alone (the window's rows of the gain are zero). The filter composes the updates
-// since its record was last taken; a covariance set from outside, or a prediction between two updates, leaves no
-// transition to follow.
-TEST(ImuSpecificForceWindow, TheWindowsCorrelationFollowsTheFiltersUpdates)
+// The window keeps the part G of the filter's covariance that the IMU noise since its start drives: from any prior,
+// the covariance the same steps give from none. An update whose noise the window never saw moves the error,
+// e+ = A e - K v, and G with it to A G A^T, A the filter's record of its updates since the window last followed them.
+// A covariance set from outside, a state written over or a prediction between two updates leaves no transition to
+// follow, and a window that meets that ends, G with it. G stays symmetric to the bit.
+TEST(ImuSpecificForceWindow, TheWindowsPartOfTheCovarianceFollowsTheFiltersUpdates)
 {
-  constexpr int kJointDim = kStateDim + 6;
   RestingWindow rest = restingWindow(correlatedCovariance(1e-4), fast_lio::restingEdge(), 2, 20);
-  Eigen::MatrixXd joint(kJointDim, kJointDim);
-  joint << rest.covariance, rest.window.stateCovariance(), rest.window.stateCovariance().transpose(),
-    rest.window.errorCovariance();
-  ASSERT_GT(rest.window.stateCovariance().cwiseAbs().maxCoeff(), 1e-6);
+  const RestingWindow noise_only = restingWindow(StateCov::Zero(), fast_lio::restingEdge(), 2, 20);
+  const StateCov dependent = rest.window.dependentCovariance();
+  const double scale = noise_only.covariance.cwiseAbs().maxCoeff();
+  ASSERT_GT(scale, 0.0);
+  EXPECT_LT((dependent - noise_only.covariance).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  EXPECT_TRUE(dependent == dependent.transpose());
 
   state_ikfom state = restState(Eigen::Matrix3d::Identity(), kWorldGravity, kZero);
   Filter filter;
@@ -1334,29 +1542,26 @@ TEST(ImuSpecificForceWindow, TheWindowsCorrelationFollowsTheFiltersUpdates)
 
   const StateDelta gain_rows = gravityConsidered();
   const Eigen::Vector3d noise(4e-6, 9e-6, 2.5e-5);
+  StateCov composed = StateCov::Identity();
   for (const double phase : {0.0, 2.0}) {
     const Eigen::Matrix<double, 3, kStateDim> H = denseRows(phase);
     const Eigen::Vector3d residual = Eigen::Vector3d(1e-3, -2e-3, 5e-4) * (1.0 + phase);
-    // The joint update: the state's gain on the state's rows, the Joseph form, the reset of the state's rotations.
-    const StateCov prior = joint.topLeftCorner(kStateDim, kStateDim);
+    // The update's transition: I - K H with the state's gain, then the reset of its rotations.
+    const StateCov prior = filter.get_P();
     const Eigen::Matrix3d innovation = H * prior * H.transpose() + Eigen::Matrix3d(noise.asDiagonal());
-    Eigen::MatrixXd gain = Eigen::MatrixXd::Zero(kJointDim, 3);
-    gain.topRows(kStateDim) = gain_rows.asDiagonal() * (prior * H.transpose() * innovation.inverse());
-    Eigen::MatrixXd rows = Eigen::MatrixXd::Zero(3, kJointDim);
-    rows.leftCols(kStateDim) = H;
-    const Eigen::MatrixXd keep = Eigen::MatrixXd::Identity(kJointDim, kJointDim) - gain * rows;
-    const Eigen::MatrixXd reset = rotationReset(StateDelta(gain.topRows(kStateDim) * residual), kJointDim);
-    joint =
-      (reset * (keep * joint * keep.transpose() + gain * noise.asDiagonal() * gain.transpose()) * reset.transpose())
-        .eval();
+    const Eigen::Matrix<double, kStateDim, 3> gain =
+      gain_rows.asDiagonal() * (prior * H.transpose() * innovation.inverse());
+    const StateCov reset = rotationReset(StateDelta(gain * residual), kStateDim);
+    composed = (reset * (StateCov::Identity() - gain * H) * composed).eval();
     filter.update_simple_consider(H, residual, noise, gain_rows);
   }
   ASSERT_TRUE(filter.takeUpdateTransition(transition));
+  EXPECT_LT((transition - composed).cwiseAbs().maxCoeff(), 1e-12);
   rest.window.onFilterLinearStep(transition);
-  const double scale = joint.cwiseAbs().maxCoeff();
-  EXPECT_LT((filter.get_P() - joint.topLeftCorner<kStateDim, kStateDim>()).cwiseAbs().maxCoeff(), 1e-12 * scale);
-  EXPECT_LT((rest.window.stateCovariance() - joint.topRightCorner<kStateDim, 6>()).cwiseAbs().maxCoeff(),
-            1e-12 * scale);
+  const StateCov followed = rest.window.dependentCovariance();
+  EXPECT_LT((followed - composed * dependent * composed.transpose()).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  EXPECT_TRUE(followed == followed.transpose());
+  EXPECT_TRUE(rest.window.armed());
 
   const Eigen::Matrix<double, 3, kStateDim> H = denseRows(4.0);
   const Eigen::Vector3d residual(1e-3, 1e-3, -1e-3);
@@ -1367,75 +1572,419 @@ TEST(ImuSpecificForceWindow, TheWindowsCorrelationFollowsTheFiltersUpdates)
   EXPECT_FALSE(filter.takeUpdateTransition(transition));  // a prediction came between the two
   filter.update_simple_consider(H, residual, noise, gain_rows);
   EXPECT_TRUE(filter.takeUpdateTransition(transition));  // the record restarted at the take
+
+  state_ikfom overwritten = filter.get_x();
+  filter.change_x(overwritten);
+  EXPECT_FALSE(filter.takeUpdateTransition(transition));  // a state written over
+  rest.window.onFilterStepUnknown();
+  EXPECT_FALSE(rest.window.armed());
+  EXPECT_EQ(rest.window.dependentCovariance().cwiseAbs().maxCoeff(), 0.0);
 }
 
-// A measurement whose noise is correlated with the state's error, as a window's direction is with the filter's
-// prediction: the update is the joint Gaussian's posterior, with the innovation H P H^T + H C + C^T H^T + R, the gain
-// (P H^T + C) S^-1 on the rows it corrects and the Joseph form with the correlation, each rotation reset into the
-// tangent at the corrected state. Its record for the window is the decorrelated transition
-// reset (I - K (H + C^T P^-1)). A correlation larger than the noise can carry is shrunk until the noise keeps its
-// rounding floor, as if the correlation were that much smaller.
-TEST(ImuSpecificForceWindow, ACorrelatedUpdateIsTheJointGaussiansPosterior)
+// G is the IMU noise since the window's start. A window that ends without a measurement (reset(), a step across an IMU
+// gap) or that a closure ended (finishClosure()) starts G again from zero, and the steps after it add to G even before
+// the next window starts: the samples of its first edge come in that gap.
+TEST(ImuSpecificForceWindow, TheWindowsPartStartsAgainWhereItsWindowEnds)
 {
-  using CrossCov = Eigen::Matrix<double, kStateDim, 3>;
-  const StateDelta gain_rows = gravityConsidered();
-  const Eigen::Matrix<double, 3, kStateDim> H = denseRows(1.0);
-  const Eigen::Vector3d residual(1.5e-3, -2e-3, 5e-4);
-  const auto posterior = [&](const StateCov & P, const CrossCov & C, const Eigen::Matrix3d & R) {
-    const Eigen::Matrix3d innovation = H * P * H.transpose() + H * C + C.transpose() * H.transpose() + R;
-    const CrossCov gain = gain_rows.asDiagonal() * ((P * H.transpose() + C) * innovation.inverse());
-    const StateCov keep = StateCov::Identity() - gain * H;
-    const StateCov reset = rotationReset(gain * residual, kStateDim);
-    const StateCov joseph = keep * P * keep.transpose() + gain * R * gain.transpose() - keep * C * gain.transpose() -
-                            gain * C.transpose() * keep.transpose();
-    return std::make_pair(StateCov(reset * joseph * reset.transpose()),
-                          StateCov(reset * (StateCov::Identity() - gain * (H + C.transpose() * P.inverse()))));
+  const auto scan = [](ImuSpecificForceWindow & window, bool body_static) {
+    levelScanWithNoise(window, body_static);
   };
-  const state_ikfom before = restState(leaningAttitude(), leaningGravity(), Eigen::Vector3d(0.03, -0.02, 0.05));
+  const auto empty = [](const ImuSpecificForceWindow & window) {
+    return window.dependentCovariance().cwiseAbs().maxCoeff() == 0.0;
+  };
 
-  // The state's error and the noise drawn jointly: P, C and R from one positive definite covariance.
-  Eigen::MatrixXd lower = Eigen::MatrixXd::Zero(kStateDim + 3, kStateDim + 3);
-  for (int row = 0; row < kStateDim + 3; ++row) {
-    lower(row, row) = 0.3 + 0.01 * row;
-    for (int col = 0; col < row; ++col)
-      lower(row, col) = 0.035 * std::sin(1.0 + row + 2.0 * col);
+  ImuSpecificForceWindow window;
+  window.restart(fast_lio::restingEdge());
+  scan(window, true);
+  ASSERT_FALSE(empty(window));
+  window.reset();
+  EXPECT_TRUE(empty(window));
+  EXPECT_FALSE(window.armed());
+
+  SpecificForceWindowParams walking;
+  walking.lin_accel_comp = true;
+  walking.edge_gap_s = 0.2;
+  const SpecificForceEdge edge{Eigen::Vector3d(0.8, 0.0, 0.0), 1e-6, true};
+  window.restart(edge);
+  scan(window, false);
+  window.onGapStep();
+  EXPECT_TRUE(empty(window));
+  EXPECT_FALSE(window.armed());
+  scan(window, false);
+  scan(window, false);  // the gap since has passed
+  const StateCov gap = window.dependentCovariance();
+  EXPECT_FALSE(empty(window));
+  EXPECT_FALSE(window.closeIfComplete(1.0, edge, walking).has_value());
+  EXPECT_TRUE(window.armed());
+  EXPECT_TRUE(window.dependentCovariance() == gap);
+
+  // Under way a closure ends the window, which waits for the gap; at rest it starts again at the closing edge.
+  for (int k = 0; k < 10; ++k)
+    scan(window, false);
+  ASSERT_TRUE(window.closeIfComplete(1.0, edge, walking).has_value());
+  EXPECT_FALSE(empty(window));  // until the updates that take the closure are done
+  window.finishClosure();
+  EXPECT_TRUE(empty(window));
+  EXPECT_FALSE(window.armed());
+
+  ImuSpecificForceWindow resting;
+  resting.restart(fast_lio::restingEdge());
+  for (int k = 0; k < 10; ++k)
+    scan(resting, true);
+  ASSERT_TRUE(resting.closeIfComplete(1.0, fast_lio::restingEdge(), SpecificForceWindowParams{}).has_value());
+  resting.finishClosure();
+  EXPECT_TRUE(empty(resting));
+  EXPECT_TRUE(resting.armed());
+  EXPECT_EQ(resting.duration(), 0.0);
+}
+
+// A disabled window never starts: its steps leave it unarmed and empty and keep no part of the filter's covariance,
+// and no edge arms it. Enabled again, the next edge does.
+TEST(ImuSpecificForceWindow, ADisabledWindowNeverStarts)
+{
+  ImuSpecificForceWindow window;
+  window.setEnabled(false);
+  window.restart(fast_lio::restingEdge());
+  levelScanWithNoise(window, true, kWindowSteps);
+  EXPECT_FALSE(window.armed());
+  EXPECT_EQ(window.duration(), 0.0);
+  EXPECT_EQ(window.dependentCovariance().cwiseAbs().maxCoeff(), 0.0);
+  const SpecificForceWindowParams params{};
+  EXPECT_FALSE(window.closeIfComplete(1.0, fast_lio::restingEdge(), params).has_value());
+  EXPECT_FALSE(window.armed());
+  window.setEnabled(true);
+  EXPECT_FALSE(window.closeIfComplete(1.0, fast_lio::restingEdge(), params).has_value());
+  EXPECT_TRUE(window.armed());
+}
+
+// A window that waits for an edge keeps running while its start is still worth more than a fresh window's: with the
+// direction's variance over a window of span T, sigma^2(T) = F0 + A / T + B / T^2 + D T / 3 (the accelerometer's
+// white noise, the edges' velocities over the span, the walks of the gyro and of the accelerometer bias), it ends
+// once sigma^2(T) is above that of a fresh window of window_s. It ends at once when its rotation's error, here the
+// gyro bias's held over it, leaves the small angles.
+TEST(ImuSpecificForceWindow, AWindowWaitingForAnEdgeEndsWhereAFreshOneMeasuresBetter)
+{
+  SpecificForceWindowParams params;
+  params.lin_accel_comp = true;
+  params.acc_psd = 2.3e-5;
+  params.b_acc_psd = 1e-3;
+  constexpr double kEdgeSigma = 0.02;
+  constexpr double kWindow = 1.0;
+  const SpecificForceEdge edge{Eigen::Vector3d(0.8, 0.0, 0.0), kEdgeSigma * kEdgeSigma, true};
+  const double g_sq = fast_lio::G_m_s2 * fast_lio::G_m_s2;
+  const auto variance = [&](double t) {
+    return params.acc_psd / g_sq / t + 2.0 * kEdgeSigma * kEdgeSigma / g_sq / (t * t) +
+           params.b_acc_psd / g_sq * t / 3.0;
+  };
+  ImuSpecificForceWindow window;
+  window.restart(edge);
+  double ended_at = 0.0;
+  for (int scan = 0; scan < 1000 && window.armed(); ++scan) {
+    levelScan(window, false);
+    const double span = window.duration();
+    EXPECT_FALSE(window.closeIfComplete(kWindow, SpecificForceEdge{}, params).has_value());
+    if (!window.armed())
+      ended_at = span;
   }
-  const Eigen::MatrixXd joint = 1e-4 * lower * lower.transpose();
-  StateCov P = joint.topLeftCorner<kStateDim, kStateDim>();
-  const CrossCov C = joint.topRightCorner<kStateDim, 3>();
-  const Eigen::Matrix3d R = joint.bottomRightCorner<3, 3>();
-  state_ikfom state = before;
+  ASSERT_GT(ended_at, kWindow);
+  EXPECT_GT(variance(ended_at), variance(kWindow));
+  EXPECT_LE(variance(ended_at - 20 * kDt), variance(kWindow));
+
+  // At rest the window turns by -T delta_b_g: sqrt(tr(P_phi) / 2) = sqrt(3 / 2) T sigma_bg, its own turn's error
+  // under a thousandth of that here.
+  for (const double over : {0.99, 1.01}) {
+    ImuSpecificForceWindow turned;
+    turned.restart(edge);
+    for (int scan = 0; scan < 10; ++scan)
+      levelScanWithNoise(turned, false);
+    const double bias_sigma = over * params.accel_tol / (std::sqrt(1.5) * turned.duration());
+    const Eigen::Matrix3d bias_cov = bias_sigma * bias_sigma * Eigen::Matrix3d::Identity();
+    turned.closeIfComplete(kWindow, SpecificForceEdge{}, params, kZero, kZero, bias_cov);
+    EXPECT_EQ(turned.armed(), over < 1.0) << over;
+  }
+}
+
+// A velocity set with its sigma is known to that sigma, independently of every other error: a linear step that forgets
+// the velocity's error and puts sigma^2 I in its place, which the window follows like any update. Without a sigma the
+// covariance stays as it was and the velocity is written over: nothing to follow.
+TEST(ImuSpecificForceWindow, AVelocitySetWithItsSigmaIsAStepTheWindowFollows)
+{
+  constexpr int kVelocity = decltype(state_ikfom::vel)::IDX;
+  StateCov prior = correlatedCovariance(1e-4);
+  state_ikfom state = restState(leaningAttitude(), leaningGravity(), kZero);
+  state.vel = Eigen::Vector3d(0.4, -0.1, 0.05);
   Filter filter;
   filter.change_x(state);
-  filter.change_P(P);
+  filter.change_P(prior);
   filter.restartUpdateTransition();
-  filter.update_correlated_consider(H, residual, R, C, gain_rows);
-  const auto [expected, expected_transition] = posterior(P, C, R);
-  const double scale = expected.cwiseAbs().maxCoeff();
-  EXPECT_LT((filter.get_P() - expected).cwiseAbs().maxCoeff(), 1e-12 * scale);
+
+  const Eigen::Vector3d assigned(0.8, 0.2, -0.1);
+  constexpr double kSigma = 0.05;
+  filter.assign_velocity_with_covariance(assigned, kSigma);
+  StateCov keep = StateCov::Identity();
+  keep.block<3, 3>(kVelocity, kVelocity).setZero();
+  StateCov expected = keep * prior * keep.transpose();
+  expected.block<3, 3>(kVelocity, kVelocity) = kSigma * kSigma * Eigen::Matrix3d::Identity();
+  EXPECT_TRUE(Eigen::Vector3d(filter.get_x().vel) == assigned);
+  EXPECT_LT((filter.get_P() - expected).cwiseAbs().maxCoeff(), 1e-18);
   StateCov transition;
   ASSERT_TRUE(filter.takeUpdateTransition(transition));
-  EXPECT_LT((transition - expected_transition).cwiseAbs().maxCoeff(), 1e-10);
-  const CrossCov gain =
-    gain_rows.asDiagonal() *
-    ((P * H.transpose() + C) * (H * P * H.transpose() + H * C + C.transpose() * H.transpose() + R).inverse());
+  EXPECT_TRUE(transition == keep);
+
+  for (const double no_sigma : {0.0, -1.0, kNaN}) {
+    const StateCov before = filter.get_P();
+    filter.assign_velocity_with_covariance(Eigen::Vector3d::Zero(), no_sigma);
+    EXPECT_TRUE(Eigen::Vector3d(filter.get_x().vel).isZero(0.0)) << no_sigma;
+    EXPECT_TRUE(filter.get_P() == before) << no_sigma;
+    EXPECT_FALSE(filter.takeUpdateTransition(transition)) << no_sigma;
+  }
+}
+
+// The split update from the prior P + D with the noise N: the gain K = (P + D) H^T S^-1, S = H (P + D) H^T + N, the
+// state corrected by K r, and the covariance one Joseph step A (P + D) A^T + K N K^T, A = I - K H, each rotation reset
+// into the tangent at the corrected state; its record is (reset A, reset K). Without D it is the plain update. A row
+// that measures nothing gets no gain and leaves the others' update as it is, and S is solved in its own directions
+// however small they are: a variance of 1e-18 across a tilted vertical is corrected in full, and none along a
+// direction without one. Inputs it cannot take change nothing.
+TEST(ImuSpecificForceWindow, ASplitUpdateIsTheJosephStepFromThePriorWithTheDependentPart)
+{
+  using Rows = Eigen::Matrix<double, 2, kStateDim>;
+  // The gravity apart from the rest and not measured, so that its correction and its reset are zero.
+  const auto apart = [](StateCov m) {
+    const Eigen::Matrix2d own = m.block<2, 2>(kGravity, kGravity);
+    m.middleRows<2>(kGravity).setZero();
+    m.middleCols<2>(kGravity).setZero();
+    m.block<2, 2>(kGravity, kGravity) = own;
+    return m;
+  };
+  Rows H = denseRows(1.0).topRows<2>();
+  H.middleCols<2>(kGravity).setZero();
+  const Eigen::Vector2d residual(1.5e-3, -2e-3);
+  const Eigen::Matrix2d noise = Eigen::Vector2d(4e-6, 9e-6).asDiagonal();
+  const StateCov P = apart(correlatedCovariance(1e-4));
+  const Eigen::Matrix<double, 3, kStateDim> spread = denseRows(2.5);
+  const StateCov D = apart(1e-5 * spread.transpose() * spread);
+  const state_ikfom before = restState(leaningAttitude(), leaningGravity(), Eigen::Vector3d(0.03, -0.02, 0.05));
+  const auto start = [&before](Filter & filter, StateCov covariance) {
+    state_ikfom state = before;
+    filter.change_x(state);
+    filter.change_P(covariance);
+    filter.restartUpdateTransition();
+  };
+
+  Filter filter;
+  start(filter, P);
+  Filter::LinearUpdateStep<2> step;
+  ASSERT_TRUE(filter.update_split<2>(2, H, residual, noise, D, step));
+  const StateCov prior = P + D;
+  const Eigen::Matrix2d innovation = H * prior * H.transpose() + noise;
+  const Eigen::Matrix<double, kStateDim, 2> gain = prior * H.transpose() * innovation.inverse();
   const StateDelta correction = gain * residual;
+  const StateCov reset = rotationReset(correction, kStateDim);
+  const StateCov keep = StateCov::Identity() - gain * H;
+  const StateCov expected =
+    reset * (keep * prior * keep.transpose() + gain * noise * gain.transpose()) * reset.transpose();
+  const double scale = expected.cwiseAbs().maxCoeff();
+  EXPECT_LT((filter.get_P() - expected).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  EXPECT_LT((step.transition - reset * keep).cwiseAbs().maxCoeff(), 1e-12);
+  EXPECT_LT((step.gain - reset * gain).cwiseAbs().maxCoeff(), 1e-12 * gain.cwiseAbs().maxCoeff());
   const state_ikfom after = filter.get_x();
   EXPECT_LT((Eigen::Vector3d(after.pos) - Eigen::Vector3d(before.pos) - correction.segment<3>(0)).norm(), 1e-15);
   EXPECT_LT((Eigen::Vector3d(after.bg) - Eigen::Vector3d(before.bg) - correction.segment<3>(kGyroBias)).norm(), 1e-15);
+  StateCov transition;
+  ASSERT_TRUE(filter.takeUpdateTransition(transition));
+  EXPECT_TRUE(transition == step.transition);
 
-  // Twice the correlation the noise can carry along every direction: C^T P^-1 C = 4 R. The update keeps a quarter of
-  // C^T P^-1 C, a correlation of half, and the noise its floor.
-  constexpr double kPriorVariance = 1e-4;
-  constexpr double kNoiseVariance = 4e-6;
-  P = kPriorVariance * StateCov::Identity();
-  CrossCov over = CrossCov::Zero();
-  over.block<3, 3>(kRotation, 0) = 2.0 * std::sqrt(kPriorVariance * kNoiseVariance) * Eigen::Matrix3d::Identity();
-  const Eigen::Matrix3d noise = kNoiseVariance * Eigen::Matrix3d::Identity();
-  filter.change_x(state);
-  filter.change_P(P);
-  filter.update_correlated_consider(H, residual, noise, over, gain_rows);
-  const StateCov shrunk = posterior(P, 0.5 * over, noise).first;
-  EXPECT_LT((filter.get_P() - shrunk).cwiseAbs().maxCoeff(), 1e-9 * kPriorVariance);
-  EXPECT_GE(Eigen::SelfAdjointEigenSolver<StateCov>(filter.get_P()).eigenvalues().minCoeff(), -1e-15 * kPriorVariance);
+  Filter plain;
+  start(plain, P);
+  plain.update_simple(H, residual, noise.diagonal());
+  Filter split;
+  start(split, P);
+  ASSERT_TRUE(split.update_split<2>(2, H, residual, noise, StateCov::Zero(), step));
+  EXPECT_LT((split.get_P() - plain.get_P()).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  EXPECT_LT((Eigen::Vector3d(split.get_x().pos) - Eigen::Vector3d(plain.get_x().pos)).norm(), 1e-15);
+
+  // A second row that measures nothing.
+  Rows blind = H;
+  blind.row(1).setZero();
+  Eigen::Matrix2d blind_noise = noise;
+  blind_noise(1, 1) = 0.0;
+  Filter one_row;
+  start(one_row, P);
+  Filter::LinearUpdateStep<1> single;
+  ASSERT_TRUE(one_row.update_split<1>(1, H.topRows<1>(), residual.head<1>(), noise.topLeftCorner<1, 1>(), D, single));
+  Filter two_rows;
+  start(two_rows, P);
+  ASSERT_TRUE(two_rows.update_split<2>(2, blind, residual, blind_noise, D, step));
+  EXPECT_LT((two_rows.get_P() - one_row.get_P()).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  EXPECT_LT(step.gain.col(1).cwiseAbs().maxCoeff(), 1e-12);
+
+  // A variance of 1e-18 along one direction across a tilted vertical, none along the other, no noise.
+  const Eigen::Matrix<double, 3, 2> basis = fast_lio::tangentBasisOfUnit(Eigen::Vector3d(1.0, 1.0, 0.0).normalized());
+  StateCov tiny = StateCov::Zero();
+  tiny.block<3, 3>(kRotation, kRotation) = 1e-18 * basis.col(0) * basis.col(0).transpose();
+  Rows across = Rows::Zero();
+  across.middleCols<3>(kRotation) = basis.transpose();
+  Filter faint;
+  start(faint, tiny);
+  ASSERT_TRUE(
+    faint.update_split<2>(2, across, Eigen::Vector2d::Zero(), Eigen::Matrix2d::Zero(), StateCov::Zero(), step));
+  EXPECT_LT((step.gain.col(0).segment<3>(kRotation) - basis.col(0)).norm(), 1e-12);
+  EXPECT_LT(step.gain.col(1).norm(), 1e-12);
+  EXPECT_LT(faint.get_P().cwiseAbs().maxCoeff(), 1e-30);
+
+  // Nothing it cannot take changes anything.
+  Filter refused;
+  start(refused, P);
+  const StateCov unchanged = refused.get_P();
+  Eigen::Vector2d not_finite = residual;
+  not_finite(1) = kNaN;
+  EXPECT_FALSE(refused.update_split<2>(0, H, residual, noise, D, step));
+  EXPECT_FALSE(refused.update_split<2>(3, H, residual, noise, D, step));
+  EXPECT_FALSE(refused.update_split<2>(2, H, not_finite, noise, D, step));
+  EXPECT_FALSE(refused.update_split<2>(2, H, residual, Eigen::Matrix2d(-1e3 * Eigen::Matrix2d::Identity()), D, step));
+  EXPECT_TRUE(refused.get_P() == unchanged);
+  EXPECT_TRUE(Eigen::Vector3d(refused.get_x().pos) == Eigen::Vector3d(before.pos));
+  ASSERT_TRUE(refused.takeUpdateTransition(transition));
+  EXPECT_TRUE(transition == StateCov::Identity());
+}
+
+// The closure's noise holds IMU noise the filter's prediction took too, correlated with the filter's error in a way
+// the filter does not hold: what is known is G, the part of the filter's covariance that noise drives, and a bound on
+// the shared noise's covariance. Drawn as the truth may have it, the error from an independent part of covariance
+// P - G and a unit noise w that drives both G's part (L_d w, L_d L_d^T = G) and the shared noise (L_s w,
+// L_s L_s^T = R_shared), and the edges' own noise, the error after the update is T e - K v. Whatever the correlation,
+// the split covariance intersection's update claims no less than that error's covariance, and the part it keeps
+// apart from G stays the independent part exactly.
+TEST(ImuSpecificForceWindow, AWalkingClosureClaimsNoLessThanItsErrorWhateverTheCorrelation)
+{
+  const WindowWalk w = turnOnASlope();
+  const WalkingWindow walking = walkingWindow(w, correlatedCovariance(1e-6));
+  const SpecificForceClosure & closure = walking.closure;
+  ASSERT_TRUE(closure.valid);
+  ASSERT_GT(closure.shared_noise.trace(), 0.0);
+  const StateCov G = walking.window.dependentCovariance();
+  const StateCov P = walking.covariance;
+  const state_ikfom at = restState(w.end_attitude, kWorldGravity, kZero);
+  const Eigen::Matrix<double, 2, kStateDim> H = closureRows(closure, at);
+  const Eigen::Vector2d residual = closureResidual(closure, at);
+  const Eigen::MatrixXd dependent_root = squareRoot(G);
+  const Eigen::MatrixXd shared_root = squareRoot(closure.shared_noise).leftCols<2>();
+  const Eigen::Matrix2d noise = closure.own_noise + 2.0 * closure.shared_noise;
+
+  for (const Correlation correlation :
+       {Correlation::kNone, Correlation::kAlong, Correlation::kAgainst, Correlation::kOblique}) {
+    const Eigen::MatrixXd shared = shared_root * sharedDirections(H * dependent_root, correlation);
+    Filter filter;
+    state_ikfom state = at;
+    filter.change_x(state);
+    StateCov prior = P;
+    filter.change_P(prior);
+    ImuSpecificForceWindow window = walking.window;
+    Filter::LinearUpdateStep<2> step;
+    ASSERT_TRUE(filter.update_split<2>(2, H, residual, noise, G, step));
+    window.onDependentUpdate(step.transition, step.gain, closure.shared_noise);
+
+    const StateCov independent =
+      step.transition * (P - G) * step.transition.transpose() + step.gain * closure.own_noise * step.gain.transpose();
+    const Eigen::MatrixXd driven = step.transition * dependent_root - step.gain * shared;
+    const StateCov truth = independent + driven * driven.transpose();
+    const double scale = truth.cwiseAbs().maxCoeff();
+    EXPECT_GE(leastEigenvalue(filter.get_P() - truth), -1e-12 * scale) << static_cast<int>(correlation);
+    EXPECT_GE(leastEigenvalue(window.dependentCovariance() - driven * driven.transpose()), -1e-12 * scale)
+      << static_cast<int>(correlation);
+    EXPECT_LT((filter.get_P() - window.dependentCovariance() - independent).cwiseAbs().maxCoeff(), 1e-12 * scale)
+      << static_cast<int>(correlation);
+  }
+}
+
+// At rest one window gives two updates whose noises the IMU noise the filter took drives: the vertical, and the gyro
+// bias through the gyro's mean. The second starts from the bound G+ the first left. Whatever the two shared noises'
+// correlations with the filter's error and with each other, the claim after both is no less than the error's
+// covariance. Inflating the noise alone, without G, claims less: against shared noises that cancel what G's part puts
+// into the residuals, the update believes it learnt what the residuals never showed it.
+TEST(ImuSpecificForceWindow, AGravityAndAZeroRateUpdateOfOneWindowClaimNoLessThanTheirError)
+{
+  const RestingWindow rest = restingWindow(correlatedCovariance(1e-6), fast_lio::restingEdge(), 10, 20);
+  SpecificForceWindowParams params;
+  params.noise_static = 0.0008;
+  const SpecificForceClosure closure = rest.window.evaluateClosure(fast_lio::restingEdge(), params);
+  ASSERT_TRUE(closure.valid);
+  ASSERT_TRUE(closure.all_static);
+  const StateCov G = rest.window.dependentCovariance();
+  const StateCov P = rest.covariance;
+  const state_ikfom at = restState(Eigen::Matrix3d::Identity(), kWorldGravity, kZero);
+  const Eigen::Matrix<double, 2, kStateDim> gravity_rows = closureRows(closure, at);
+  const Eigen::Vector2d gravity_residual = closureResidual(closure, at);
+  Eigen::Matrix<double, 3, kStateDim> rate_rows = Eigen::Matrix<double, 3, kStateDim>::Zero();
+  rate_rows.middleCols<3>(kGyroBias).setIdentity();
+  const Eigen::Vector3d rate_residual = closure.mean_rate;
+  const Eigen::MatrixXd dependent_root = squareRoot(G);
+  const Eigen::MatrixXd gravity_root = squareRoot(closure.shared_noise).leftCols<2>();
+  const Eigen::MatrixXd rate_root = squareRoot(closure.rate_noise).leftCols<3>();
+
+  // The two updates from G (split) or from none (the noise inflated alone): the truth after both, the claim, and the
+  // bound the window keeps.
+  struct Outcome
+  {
+    StateCov claimed;
+    StateCov truth;
+    StateCov independent;
+    StateCov dependent;
+    StateCov driven;
+  };
+  const auto both = [&](Correlation gravity_correlation, Correlation rate_correlation, bool split) {
+    Filter filter;
+    state_ikfom state = at;
+    filter.change_x(state);
+    StateCov prior = P;
+    filter.change_P(prior);
+    ImuSpecificForceWindow window = rest.window;
+    const StateCov none = StateCov::Zero();
+    Filter::LinearUpdateStep<2> first;
+    EXPECT_TRUE(filter.update_split<2>(2,
+                                       gravity_rows,
+                                       gravity_residual,
+                                       closure.own_noise + 2.0 * closure.shared_noise,
+                                       split ? window.dependentCovariance() : none,
+                                       first));
+    window.onDependentUpdate(first.transition, first.gain, closure.shared_noise);
+    Filter::LinearUpdateStep<3> second;
+    EXPECT_TRUE(filter.update_split<3>(
+      3, rate_rows, rate_residual, 2.0 * closure.rate_noise, split ? window.dependentCovariance() : none, second));
+    window.onDependentUpdate(second.transition, second.gain, closure.rate_noise);
+
+    const Eigen::MatrixXd gravity_shared =
+      gravity_root * sharedDirections(gravity_rows * dependent_root, gravity_correlation);
+    const Eigen::MatrixXd met = rate_rows * (first.transition * dependent_root - first.gain * gravity_shared);
+    const Eigen::MatrixXd rate_shared = rate_root * sharedDirections(met, rate_correlation);
+    const StateCov through = second.transition * first.transition;
+    const Eigen::Matrix<double, kStateDim, 2> first_gain = second.transition * first.gain;
+    Outcome out;
+    out.independent = through * (P - G) * through.transpose() + first_gain * closure.own_noise * first_gain.transpose();
+    const Eigen::MatrixXd driven = through * dependent_root - first_gain * gravity_shared - second.gain * rate_shared;
+    out.driven = driven * driven.transpose();
+    out.truth = out.independent + out.driven;
+    out.claimed = filter.get_P();
+    out.dependent = window.dependentCovariance();
+    return out;
+  };
+
+  const std::array<Correlation, 4> correlations{
+    Correlation::kNone, Correlation::kAlong, Correlation::kAgainst, Correlation::kOblique};
+  for (const Correlation gravity_correlation : correlations) {
+    for (const Correlation rate_correlation : correlations) {
+      const Outcome split = both(gravity_correlation, rate_correlation, true);
+      const double scale = split.truth.cwiseAbs().maxCoeff();
+      const int label = 10 * static_cast<int>(gravity_correlation) + static_cast<int>(rate_correlation);
+      EXPECT_GE(leastEigenvalue(split.claimed - split.truth), -1e-12 * scale) << label;
+      EXPECT_GE(leastEigenvalue(split.dependent - split.driven), -1e-12 * scale) << label;
+      EXPECT_LT((split.claimed - split.dependent - split.independent).cwiseAbs().maxCoeff(), 1e-12 * scale) << label;
+    }
+  }
+  // Along some direction the error's variance is past the claim by more than a twentieth.
+  const Outcome inflated = both(Correlation::kAgainst, Correlation::kAgainst, false);
+  const Eigen::GeneralizedSelfAdjointEigenSolver<StateCov> past(
+    inflated.truth, inflated.claimed, Eigen::EigenvaluesOnly | Eigen::Ax_lBx);
+  EXPECT_GT(past.eigenvalues().maxCoeff(), 1.05);
 }

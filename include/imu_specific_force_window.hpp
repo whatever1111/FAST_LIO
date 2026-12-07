@@ -13,23 +13,38 @@
 // mean linear acceleration, and only the body velocity at the two edges enters it: the legs measure it there
 // (gravity_align_kinematics.hpp), and a constant scale error of their speed cancels in the difference of a
 // straight stretch. What is left, J b_a - R_1^T g, is the reading the filter's state predicts; its direction is
-// the measurement (specificForceDirectionModel).
+// the measurement (specificForceDirectionModel), across itself: two rows in the plane the direction does not span
+// (tangentBasisOfUnit).
 //
-// The window keeps the bias in the reading, so that the model can say how much of a tilt is bias; it removes the
-// gyro bias the filter held at each step from the rotation only.
+// The window's error is z = (phi, eta), the turn of its rotation (D_true = D Exp(phi)) and the error of its force
+// integral (measured less true), stated against the filter's biases at the window's end: a gyro bias error held over
+// the window moves z by S delta_b_g, S the window's gyro bias map, which the closure's rows take on the filter's gyro
+// bias, and the walk of both biases before the end is noise of z (computeExactWindowStep). The window integrates
+// with the gyro bias the filter held at each step; the closure takes the difference to the end bias off its residual.
 //
-// The window's error is the filter's IMU noise over the window, the same noise the filter's prediction took: the
-// window carries its own error z = (phi, eta), the turn of its rotation and the error of its force integral
-// (computeExactWindowStep), its covariance and its covariance with the filter's state. The bias's walk inside the
-// window, which the model's end-of-window b_a does not hold, is part of eta. A filter update between two steps moves
-// the state's error and the correlation with it (onFilterLinearStep). At the close, the measurement's noise R and
-// its covariance C with the state follow from z, so the update can take the correlation (esekf
-// update_correlated_consider).
+// z is driven by the IMU noise the filter's prediction took too, so the closure's noise is correlated with the
+// filter's error in a way the filter does not hold. The window keeps instead the part G of the filter's covariance
+// that comes from the IMU noise since the last window ended (dependentCovariance()): the steps add their noise to it,
+// updates move it as they move the error. The closure's update is then the split covariance intersection's (Julier
+// and Uhlmann, esekf update_split): with half weights it takes the prior P + G and the noise R_own + 2 R_shared, R_own
+// the edges' own noise, independent of everything the filter took, and R_shared a bound on the noise of the part
+// shared with the filter. Whatever the correlation, the covariance it claims is no smaller than the error's
+// (Cov(a - b) <= 2 Cov(a) + 2 Cov(b)); a second update of the same window takes the bound G+ = 2 T G T^T +
+// 2 K R_shared K^T (onDependentUpdate()). The edges' own wheel samples are the window's alone: the caller keeps the
+// wheel update off a scan whose fit is an edge. The leg edge's errors that stay the same over a window, the lever
+// arm's, the mounting rotation's and a common bias of the legs' velocity, enter the closing measurement as the
+// difference of the two edges, which vanishes on a straight stretch.
+//
+// G follows the filter's updates by their transitions alone, so it holds the IMU noise as it stays in the live
+// state. A lidar update over the map's keyframes also moves the live error by the keyframes' own pose errors
+// (cluster_woodbury_solver.hpp); a keyframe written while the window ran carries part of the window's IMU noise in
+// its pose, and what of it the update brings back into the live state is outside G and outside the closure's bound.
 //
 // Two windows in a row share no edge: with an edge window, the next one starts once the samples of the last edge
-// are behind it (edge_gap_s), and an edge that cannot be measured leaves the window running to the next one.
+// are behind it (edge_gap_s), and an edge that cannot be measured leaves the window running to the next one, up to
+// the span past which its start is worth less than a fresh window (staleStartDominated()).
 //
-// Pure C++ + Eigen. No ROS, no estimator types. Not synchronized: the scan thread owns it.
+// Pure C++ + Eigen. No ROS, no estimator types. No heap memory. Not synchronized: the scan thread owns it.
 
 #pragma once
 
@@ -39,6 +54,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
 
@@ -48,7 +64,45 @@
 namespace fast_lio
 {
 
-/// The IMU point's velocity in the body frame at a window edge, and its covariance.
+/// An orthonormal basis of the plane across a unit vector u, continuous everywhere but at the sign change of u.z
+/// (Duff et al., Building an Orthonormal Basis, Revisited, JCGT 2017): basis^T u = 0, basis^T basis = I.
+inline Eigen::Matrix<double, 3, 2> tangentBasisOfUnit(const Eigen::Vector3d & u)
+{
+  const double s = std::copysign(1.0, u.z());
+  const double a = -1.0 / (s + u.z());
+  const double b = u.x() * u.y() * a;
+  Eigen::Matrix<double, 3, 2> basis;
+  basis.col(0) = Eigen::Vector3d(1.0 + s * u.x() * u.x() * a, s * b, -s * u.x());
+  basis.col(1) = Eigen::Vector3d(b, s + u.y() * u.y() * a, -u.y());
+  return basis;
+}
+
+/// A bound on the covariance of a sum of two noises whose correlation is not known: Cov(a + b) <= (1 + k) Cov(a) +
+/// (1 + 1 / k) Cov(b) for every k > 0, here k = sqrt(tr Cov(b) / tr Cov(a)), the one whose bound has the least trace.
+/// Either one zero: the other, exactly.
+template<int Rows>
+Eigen::Matrix<double, Rows, Rows> correlatedSumBound(const Eigen::Matrix<double, Rows, Rows> & a,
+                                                     const Eigen::Matrix<double, Rows, Rows> & b)
+{
+  const double trace_a = a.trace();
+  const double trace_b = b.trace();
+  if (!(trace_a > 0.0)) {
+    return b;
+  }
+  if (!(trace_b > 0.0)) {
+    return a;
+  }
+  const double k = std::sqrt(trace_b / trace_a);
+  return (1.0 + k) * a + (1.0 + 1.0 / k) * b;
+}
+
+/// The IMU point's velocity in the body frame at a window edge, and its error.
+///
+/// The error of a leg edge (has_leg_kinematics) is e = n - [r]x (eps + db_g) + s: n its own, independent of every
+/// update the filter took (the edge's wheel samples are the window's alone), eps the gyro endpoint's error (whose
+/// samples the filter's prediction took too), db_g the filter's gyro bias error and s = structure() (dr, dth, xi) the
+/// part that stays over a window. covariance is Cov(n). Any other edge's error is its own, of covariance
+/// `covariance`.
 struct SpecificForceEdge
 {
   SpecificForceEdge() = default;
@@ -59,28 +113,58 @@ struct SpecificForceEdge
       : velocity(v), covariance(cov), valid(ok)
   {}
 
-  /// (m/s)^2, the variance along the direction the edge knows least.
+  /// (m/s)^2, the variance of the edge's own error along the direction it knows least.
   double maxVariance() const
   {
-    return Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(covariance, Eigen::EigenvaluesOnly).eigenvalues().maxCoeff();
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(covariance, Eigen::EigenvaluesOnly);
+    return eigen.eigenvalues().maxCoeff();
   }
 
-  Eigen::Vector3d velocity = Eigen::Vector3d::Zero();    ///< m/s
-  Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();  ///< (m/s)^2
-  bool valid = false;                                    ///< measured there; a body at rest is zero, exactly
+  /// s = structure() w for the unit-covariance w = (dr / lever_sigma, dth / mount_sigma, xi): the lever arm's error
+  /// turns with the rate, the mounting rotation's turns the legs' forward velocity, and B xi is a bias of the legs'
+  /// velocity common to the window. Zero for an edge without the legs.
+  Eigen::Matrix<double, 3, 9> structure() const
+  {
+    Eigen::Matrix<double, 3, 9> s = Eigen::Matrix<double, 3, 9>::Zero();
+    if (!has_leg_kinematics) {
+      return s;
+    }
+    s.leftCols<3>() = lever_sigma * imu_step_detail::skew(rate_body);
+    s.middleCols<3>(3) = -mount_sigma * imu_step_detail::skew(forward_vel_body);
+    s.rightCols<3>() = coherent_bias_root_imu;
+    return s;
+  }
+
+  Eigen::Vector3d velocity = Eigen::Vector3d::Zero();                ///< m/s
+  Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();              ///< (m/s)^2, Cov(n)
+  Eigen::Vector3d lever_arm = Eigen::Vector3d::Zero();               ///< m, r: the IMU point minus the legs' point
+  Eigen::Matrix3d gyro_end_cov = Eigen::Matrix3d::Zero();            ///< (rad/s)^2, Cov(eps)
+  Eigen::Vector3d rate_body = Eigen::Vector3d::Zero();               ///< rad/s, bias removed
+  Eigen::Vector3d forward_vel_body = Eigen::Vector3d::Zero();        ///< m/s, the legs' velocity in the IMU frame
+  Eigen::Matrix3d coherent_bias_root_imu = Eigen::Matrix3d::Zero();  ///< m/s, B
+  double lever_sigma = 0.0;                                          ///< m, per axis of the lever arm
+  double mount_sigma = 0.0;                                          ///< rad, per axis of the mounting rotation
+  std::int64_t first_wheel_stamp_ns = 0;                             ///< the legs' samples the edge read
+  std::int64_t last_wheel_stamp_ns = 0;
+  std::int64_t last_imu_stamp_ns = 0;  ///< the later IMU sample of the gyro endpoint
+  bool valid = false;                  ///< measured there
+  bool rest_only = false;              ///< zero because the IMU said the body rested, not measured
+  bool has_leg_kinematics = false;
 };
 
-/// The edge of a body the IMU says is at rest.
+/// The edge of a body the IMU says is at rest: zero, exactly, and only as good as that statement.
 inline SpecificForceEdge restingEdge()
 {
-  return {Eigen::Vector3d::Zero(), 0.0, true};
+  SpecificForceEdge edge(Eigen::Vector3d::Zero(), 0.0, true);
+  edge.rest_only = true;
+  return edge;
 }
 
 struct SpecificForceWindowParams
 {
   double accel_tol = 0.05;       ///< fraction of `reference` the net force may differ from it by, at rest
   double noise_static = 0.0008;  ///< rad, the direction's own sigma over a window at rest
-  double vel_sigma_scale = 1.0;  ///< multiplies the edges' velocity sigma; values under 1 count as 1
+  double vel_sigma_scale = 1.0;  ///< multiplies the edges' own velocity sigma; values under 1 count as 1
   bool lin_accel_comp = false;   ///< windows under way are measured, with the legs' edges
   double reference = G_m_s2;     ///< m/s^2, the magnitude of the net force of a body that does not accelerate
   double acc_psd = 0.0;          ///< m^2/s^3, the accelerometer's white noise, largest axis
@@ -89,11 +173,53 @@ struct SpecificForceWindowParams
   double edge_gap_s = 0.0;       ///< s, the span an edge's samples cover: the gap between two windows
 };
 
+/// Where a closure's measurement comes from.
+enum class GravityClosureSource : std::uint8_t
+{
+  kNone = 0,
+  kWindowed,      ///< a window's: rows and noise below
+  kSingleSample,  ///< one reading at rest: `variance` across `up`, no correlation
+};
+
+/// Why a closure attempt did not update.
+enum class GravityClosureReject : std::uint8_t
+{
+  kNone = 0,
+  kMissingEdge,
+  kMagnitudeGate,
+  kChordGate,
+  kUnobservable,
+};
+
+inline const char * gravityClosureRejectName(GravityClosureReject reject)
+{
+  switch (reject) {
+    case GravityClosureReject::kNone:
+      return "ok";
+    case GravityClosureReject::kMissingEdge:
+      return "missing_edge";
+    case GravityClosureReject::kMagnitudeGate:
+      return "mag_gate";
+    case GravityClosureReject::kChordGate:
+      return "chord_gate";
+    case GravityClosureReject::kUnobservable:
+      return "unobservable";
+  }
+  return "unknown";
+}
+
 /// What a window measured when it closed.
+///
+/// The direction's update takes two rows across `up`: residual basis^T (up - h(x)) + residual_offset, rows
+/// basis^T dh/dx plus gyro_bias_rows on the gyro bias, the edges' own noise `own_noise` and the bound
+/// `shared_noise` on the noise of the part the filter's prediction took too. A window the body rested through also
+/// measures the gyro bias: residual mean_rate - b_g, rows I on the gyro bias, all of its noise (`rate_noise`) shared.
 struct SpecificForceClosure
 {
-  bool valid = false;                                             ///< the window gives a vertical
-  bool all_static = false;                                        ///< every scan of it rested
+  bool valid = false;       ///< the window gives a vertical
+  bool all_static = false;  ///< every scan of it rested
+  GravityClosureSource source = GravityClosureSource::kNone;
+  GravityClosureReject reject = GravityClosureReject::kNone;
   double duration = 0.0;                                          ///< s
   Eigen::Vector3d up = Eigen::Vector3d::UnitZ();                  ///< the measured direction, body frame at the end
   double variance = 0.0;                                          ///< rad^2, mean over the axes across `up`
@@ -101,11 +227,12 @@ struct SpecificForceClosure
   Eigen::Vector3d linear_acceleration = Eigen::Vector3d::Zero();  ///< m/s^2, the term taken off; zero at rest
   Eigen::Matrix3d bias_map = Eigen::Matrix3d::Identity();         ///< J above
   Eigen::Vector3d mean_rate = Eigen::Vector3d::Zero();            ///< rad/s, time-weighted mean of the raw gyro
-  /// rad^2, the noise of `up`: across it the window's own, along it a variance no update can use (the update
-  /// takes `up` across itself only).
-  Eigen::Matrix3d measurement_cov = Eigen::Matrix3d::Zero();
-  /// Cov(the filter's error state, the noise of `up`) at the close.
-  Eigen::Matrix<double, 23, 3> cross_cov = Eigen::Matrix<double, 23, 3>::Zero();
+  Eigen::Matrix<double, 3, 2> basis = Eigen::Matrix<double, 3, 2>::Zero();
+  Eigen::Matrix<double, 2, 3> gyro_bias_rows = Eigen::Matrix<double, 2, 3>::Zero();
+  Eigen::Vector2d residual_offset = Eigen::Vector2d::Zero();
+  Eigen::Matrix2d own_noise = Eigen::Matrix2d::Zero();
+  Eigen::Matrix2d shared_noise = Eigen::Matrix2d::Zero();
+  Eigen::Matrix3d rate_noise = Eigen::Matrix3d::Zero();  ///< (rad/s)^2, of mean_rate - b_g(end)
 };
 
 class ImuSpecificForceWindow
@@ -116,37 +243,67 @@ public:
   /// the gate widens continuously with edge_var rather than jumping discontinuously across rest/motion transitions.
   static constexpr double kEdgeMagnitudeGateSigma = 3.0;
 
-  /// Starts a window at an edge, with nothing accumulated.
+  /// A disabled window never starts and keeps no part of the filter's covariance.
+  void setEnabled(bool enabled)
+  {
+    enabled_ = enabled;
+    if (!enabled_) {
+      reset();
+    }
+  }
+  bool enabled() const { return enabled_; }
+
+  /// Starts a window at an edge, with nothing accumulated. G stays: the edge's own samples came before.
   void restart(const SpecificForceEdge & start)
   {
-    *this = ImuSpecificForceWindow{};
+    clearWindow();
+    if (!enabled_) {
+      return;
+    }
+    armed_ = true;
     start_ = start;
   }
   /// Ends the window without a measurement. The steps from here on count toward the gap before the next one
-  /// (closeIfComplete()).
+  /// (closeIfComplete()), and the IMU noise so far is no later window's: G starts again.
   void reset()
   {
-    *this = ImuSpecificForceWindow{};
-    armed_ = false;
+    clearWindow();
+    dependent_.setZero();
   }
 
-  /// One prediction step of the filter, the window's error with it: `in` the step as the filter takes it, psd the
-  /// IMU's noise, prior and phi the filter's covariance before the step and its transition.
+  /// One prediction step of the filter, the window's error with it: `in` the step as the filter takes it, raw_rate the
+  /// gyro as measured, force the accelerometer reading with its bias still in it, psd the IMU's noise, phi and qd the
+  /// filter's transition and noise over the step.
   void accumulateSubstep(const ImuStepInput & in,
                          const Eigen::Vector3d & raw_rate,
                          const Eigen::Vector3d & force,
                          const ImuContinuousPsd & psd,
-                         const StateMatrix & prior,
-                         const StateMatrix & phi)
+                         const StateMatrix & phi,
+                         const StateMatrix & qd)
   {
+    if (!enabled_) {
+      return;
+    }
+    const StateMatrix carried = phi * dependent_ * phi.transpose();
+    dependent_ = 0.5 * (carried + carried.transpose()) + qd;
     if (armed_) {
-      propagateError(computeExactWindowStep(in, psd, start_from_now_, bias_integral_), prior, phi);
+      const ExactWindowStep step = computeExactWindowStep(in, psd, start_from_now_, bias_integral_, gyro_bias_map_);
+      const Eigen::Matrix<double, 6, 6> carried_z = step.f_ww * cov_ww_ * step.f_ww.transpose();
+      cov_ww_ = 0.5 * (carried_z + carried_z.transpose()) + step.q_ww;
+      gyro_bias_map_ = (step.f_ww * gyro_bias_map_).eval() + step.f_wbg;
+      bias_used_ = (step.f_ww * bias_used_).eval() + step.f_wbg * (raw_rate - in.rate);
+      psd_gyr_ = psd.gyr;
+      psd_b_gyr_ = psd.b_gyr;
     }
     accumulateSubstep(in.rate, raw_rate, force, in.h);
   }
 
-  /// One prediction step of the filter: `rate` the gyro with the filter's bias removed, `raw_rate` as measured,
-  /// `force` the accelerometer reading in the filter's gravity units with its bias still in it.
+  /// A step of the filter's error across an IMU gap: no window spans a gap, and the IMU noise before it is no later
+  /// window's.
+  void onGapStep() { reset(); }
+
+  /// One prediction step of the filter, the nominal only: `rate` the gyro with the filter's bias removed, `raw_rate`
+  /// as measured, `force` the accelerometer reading in the filter's gravity units with its bias still in it.
   void accumulateSubstep(const Eigen::Vector3d & rate,
                          const Eigen::Vector3d & raw_rate,
                          const Eigen::Vector3d & force,
@@ -171,9 +328,30 @@ public:
     unnoted_steps_ = true;
   }
 
-  /// A filter update moved the state's error by `transition` (esekf takeUpdateTransition()): its correlation with
-  /// the window's error moves along. The update's own noise is independent of the window.
-  void onFilterLinearStep(const StateMatrix & transition) { cov_xw_ = (transition * cov_xw_).eval(); }
+  /// A filter update moved the state's error by `transition` (esekf takeUpdateTransition()), its own noise
+  /// independent of the IMU's: the part G moves along.
+  void onFilterLinearStep(const StateMatrix & transition)
+  {
+    const StateMatrix carried = transition * dependent_ * transition.transpose();
+    dependent_ = 0.5 * (carried + carried.transpose());
+  }
+
+  /// The filter's covariance moved in a way no transition states (esekf takeUpdateTransition() false): its part G is
+  /// not known any more, and the window ends.
+  void onFilterStepUnknown() { reset(); }
+
+  /// A split covariance intersection update (esekf update_split) took the prior P + G and the shared noise bound
+  /// `shared` twice: e+ = transition e - gain v. The part of the error the IMU noise since the window's start and the
+  /// shared noise drive is bounded by G+ = 2 transition G transition^T + 2 gain shared gain^T.
+  template<typename Gain, typename Shared>
+  void onDependentUpdate(const StateMatrix & transition,
+                         const Eigen::MatrixBase<Gain> & gain,
+                         const Eigen::MatrixBase<Shared> & shared)
+  {
+    StateMatrix bound = transition * dependent_ * transition.transpose();
+    bound.noalias() += gain * shared * gain.transpose();
+    dependent_ = bound + bound.transpose();
+  }
 
   /// A scan starts. Steps of an earlier scan that ended without noteScan() are of a body nobody said rested.
   void openScan()
@@ -196,31 +374,41 @@ public:
   bool armed() const { return armed_; }
   double duration() const { return duration_; }
   bool allStatic() const { return all_static_; }
-  /// Cov(z), z = (phi, eta), and Cov(the filter's error state, z).
+  /// Cov(z), z = (phi, eta) against the end biases.
   const Eigen::Matrix<double, 6, 6> & errorCovariance() const { return cov_ww_; }
-  const Eigen::Matrix<double, 23, 6> & stateCovariance() const { return cov_xw_; }
+  /// S: z per gyro bias error held over the window.
+  const Eigen::Matrix<double, 6, 3> & gyroBiasMap() const { return gyro_bias_map_; }
+  /// G: the part of the filter's covariance the IMU noise since the last window ended drives.
+  const StateMatrix & dependentCovariance() const { return dependent_; }
 
-  /// The window's measurement, with the edge at its end and the filter's accelerometer bias now. Invalid when the
-  /// window is empty, when it moved and an edge has no velocity (or motion is not compensated), or when the net
-  /// force is not gravity's magnitude.
+  /// The window's measurement, with the edge at its end and the filter's biases now. Invalid when the window is
+  /// empty, when it moved and an edge has no velocity (or motion is not compensated), or when the net force is not
+  /// gravity's magnitude.
   SpecificForceClosure evaluateClosure(const SpecificForceEdge & end,
                                        const SpecificForceWindowParams & params,
-                                       const Eigen::Vector3d & accel_bias = Eigen::Vector3d::Zero()) const
+                                       const Eigen::Vector3d & accel_bias = Eigen::Vector3d::Zero(),
+                                       const Eigen::Vector3d & gyro_bias = Eigen::Vector3d::Zero()) const
   {
+    using imu_step_detail::skew;
     SpecificForceClosure out;
     out.all_static = all_static_;
     out.duration = duration_;
     if (!(duration_ > 0.0)) {
+      out.reject = GravityClosureReject::kMissingEdge;
       return out;
     }
     const Eigen::Matrix3d now_from_start = start_from_now_.transpose();
     const Eigen::Vector3d mean_force = now_from_start * force_integral_ / duration_;
     out.bias_map = now_from_start * bias_integral_ / duration_;
     out.mean_rate = rate_integral_ / duration_;
+    // The mean of the gyro's white noise, and of the bias's walk before the end: b(t) = b(T) - int_t^T n_bg.
+    out.rate_noise = (psd_gyr_ / duration_ + psd_b_gyr_ * (duration_ / 3.0)).asDiagonal();
     const SpecificForceEdge start = startEdge();
     if ((!all_static_ && !params.lin_accel_comp) || !start.valid || !end.valid) {
+      out.reject = GravityClosureReject::kMissingEdge;
       return out;
     }
+    out.source = GravityClosureSource::kWindowed;
     out.linear_acceleration = (end.velocity - now_from_start * start.velocity) / duration_;
     out.net_force = mean_force - out.linear_acceleration;
     const double scale = std::max(1.0, params.vel_sigma_scale);
@@ -231,61 +419,142 @@ public:
     const double magnitude = out.net_force.norm();
     if (!(magnitude > 0.0) || !std::isfinite(magnitude) ||
         !(std::abs(magnitude - params.reference) <= tolerance * params.reference)) {
+      out.reject = GravityClosureReject::kMagnitudeGate;
       return out;
     }
     out.up = out.net_force / magnitude;
-    // The error of the measured net force is E z + (R_{b1<-b0} e_v0 - e_v1) / T, E = [-[q]x, R_{b1<-b0}] / T with q
-    // the window's velocity change and start velocity in the end frame; its direction takes the part across `up`,
-    // over the magnitude.
+    out.basis = tangentBasisOfUnit(out.up);
+    // The error of the measured net force is (-[q]x phi + D^T eta + D^T e_start - e_end + D^T s0 - s1) / T,
+    // D^T = now_from_start, q the window's velocity change and start velocity in the end frame; its direction takes
+    // the part across `up`, over the magnitude.
     const Eigen::Vector3d q = duration_ * (mean_force - out.bias_map * accel_bias) + now_from_start * start.velocity;
-    Eigen::Matrix<double, 3, 6> error_map;
-    error_map.leftCols<3>() = -imu_step_detail::skew(q) / duration_;
-    error_map.rightCols<3>() = now_from_start / duration_;
-    const Eigen::Matrix3d across = Eigen::Matrix3d::Identity() - out.up * out.up.transpose();
-    const Eigen::Matrix<double, 3, 6> direction_map = across * error_map / magnitude;
-    const Eigen::Matrix3d edges = now_from_start * start.covariance * now_from_start.transpose() + end.covariance;
-    const double edge_scale = scale / (duration_ * magnitude);
-    Eigen::Matrix3d tangent = direction_map * cov_ww_ * direction_map.transpose();
-    tangent.noalias() += (edge_scale * edge_scale) * across * edges * across;
-    tangent += params.noise_static * params.noise_static * across;
-    tangent = (0.5 * (tangent + tangent.transpose())).eval();
-    out.variance = 0.5 * tangent.trace();
-    // Along `up` the update has no row (H and C have none there): any positive variance leaves it unchanged. The
-    // window's own white noise along it, or the mean across, keeps R on the scale of the rest.
-    double radial = std::max(out.variance, params.acc_psd / (G_m_s2 * G_m_s2 * duration_));
-    if (!(radial > 0.0)) {
-      radial = 1.0;
+    const Eigen::Matrix<double, 2, 3> across = out.basis.transpose() / (duration_ * magnitude);
+    Eigen::Matrix<double, 2, 6> rows_z;
+    rows_z.leftCols<3>() = -across * skew(q);
+    rows_z.rightCols<3>() = across * now_from_start;
+    out.gyro_bias_rows = rows_z * gyro_bias_map_;
+    // The window integrated the gyro bias the filter held at each step; against the bias now z holds
+    // S b_g - beta more, which the measurement knows.
+    out.residual_offset = -rows_z * (gyro_bias_map_ * gyro_bias - bias_used_);
+    // A leg edge's lever arm reads the gyro: its bias error, the same at both ends but for its walk in between, and
+    // the endpoint's own error, both shared with the filter's prediction.
+    Eigen::Matrix3d shared_edges = Eigen::Matrix3d::Zero();
+    if (end.has_leg_kinematics) {
+      const Eigen::Matrix3d lever = skew(end.lever_arm);
+      out.gyro_bias_rows += across * lever;
+      shared_edges.noalias() += lever * end.gyro_end_cov * lever.transpose();
     }
-    out.measurement_cov = tangent + radial * out.up * out.up.transpose();
-    out.cross_cov = cov_xw_ * direction_map.transpose();
+    if (start.has_leg_kinematics) {
+      const Eigen::Matrix3d lever = now_from_start * skew(start.lever_arm);
+      out.gyro_bias_rows -= across * lever;
+      const Eigen::Matrix3d walk = duration_ * psd_b_gyr_.asDiagonal();
+      shared_edges.noalias() += lever * (start.gyro_end_cov + walk) * lever.transpose();
+    }
+    Eigen::Matrix3d own = now_from_start * start.covariance * now_from_start.transpose() + end.covariance;
+    own *= scale * scale;
+    const Eigen::Matrix<double, 3, 9> structure = now_from_start * start.structure() - end.structure();
+    own.noalias() += structure * structure.transpose();
+    out.own_noise = across * own * across.transpose();
+    out.own_noise.diagonal().array() += params.noise_static * params.noise_static;
+    out.own_noise = (0.5 * (out.own_noise + out.own_noise.transpose())).eval();
+    const Eigen::Matrix2d window_part = rows_z * cov_ww_ * rows_z.transpose();
+    const Eigen::Matrix2d edge_part = across * shared_edges * across.transpose();
+    const Eigen::Matrix2d shared = correlatedSumBound<2>(window_part, edge_part);
+    out.shared_noise = 0.5 * (shared + shared.transpose());
+    out.variance = 0.5 * (out.own_noise + out.shared_noise).trace();
     out.valid = true;
     return out;
   }
 
   /// Arms a window at the first measured edge once the gap since the last one has passed. An armed window closes
   /// at a measured edge once it spans window_s and a longer one would no longer measure more per second
-  /// (deferred()), and returns its measurement; a window that cannot close yet keeps running.
+  /// (deferred()), and returns its measurement; a window that cannot close yet keeps running until its start is
+  /// worth less than a fresh window's (staleStartDominated(), gyro_bias_cov the filter's gyro bias covariance now).
   std::optional<SpecificForceClosure> closeIfComplete(double window_s,
                                                       const SpecificForceEdge & end,
                                                       const SpecificForceWindowParams & params,
-                                                      const Eigen::Vector3d & accel_bias = Eigen::Vector3d::Zero())
+                                                      const Eigen::Vector3d & accel_bias = Eigen::Vector3d::Zero(),
+                                                      const Eigen::Vector3d & gyro_bias = Eigen::Vector3d::Zero(),
+                                                      const Eigen::Matrix3d & gyro_bias_cov = Eigen::Matrix3d::Zero())
   {
+    if (!enabled_) {
+      return std::nullopt;
+    }
     if (!armed_) {
       if (end.valid && reaches(gap_elapsed_s_, params.edge_gap_s)) {
         restart(end);
       }
       return std::nullopt;
     }
-    if (!end.valid || !complete(window_s) || deferred(end, params)) {
+    if (!end.valid) {
+      if (complete(window_s) && staleStartDominated(params, window_s, gyro_bias_cov)) {
+        reset();
+      }
       return std::nullopt;
     }
-    const SpecificForceClosure closure = evaluateClosure(end, params, accel_bias);
-    if (params.edge_gap_s > 0.0) {
-      reset();
-    } else {
-      restart(end);
+    if (!complete(window_s) || deferred(end, params)) {
+      return std::nullopt;
     }
+    const SpecificForceClosure closure = evaluateClosure(end, params, accel_bias, gyro_bias);
+    pending_close_ = true;
+    pending_restart_ = !(params.edge_gap_s > 0.0 || !end.rest_only);
+    pending_end_ = end;
     return closure;
+  }
+
+  /// Ends the window the last closure measured, after the updates that took it or without one: until then the
+  /// window stays as the closure read it, G with it. A window at rest whose edges need no gap starts again at the
+  /// closing edge.
+  void finishClosure()
+  {
+    if (!pending_close_) {
+      return;
+    }
+    pending_close_ = false;
+    if (pending_restart_) {
+      dependent_.setZero();
+      restart(pending_end_);
+    } else {
+      reset();
+    }
+  }
+
+  /// Whether a window that is still waiting for an edge has run past the span where its start helps: with the
+  /// direction's variance over one window sigma^2(T) = F0 + A / T + B / T^2 + D T / 3 (deferred()), a window of
+  /// T > T_max measures worse than a fresh one of window_s, T_max the positive root of
+  /// D T0^2 T^2 / 3 - (A T0 + B) T - B T0, T0 = window_s; or its rotation's error, its own and that of the gyro bias
+  /// held over it (gyro_bias_cov), has left the small angles the measurement is linear in,
+  /// sqrt(tr(P_phi) / 2) > accel_tol.
+  bool staleStartDominated(const SpecificForceWindowParams & params,
+                           double window_s,
+                           const Eigen::Matrix3d & gyro_bias_cov = Eigen::Matrix3d::Zero()) const
+  {
+    if (!armed_) {
+      return false;
+    }
+    const Eigen::Matrix3d turn_map = gyro_bias_map_.topRows<3>();
+    const double rotation_sq =
+      0.5 * (cov_ww_.topLeftCorner<3, 3>() + turn_map * gyro_bias_cov * turn_map.transpose()).trace();
+    if (rotation_sq > params.accel_tol * params.accel_tol) {
+      return true;
+    }
+    const double t0 = window_s;
+    if (!(t0 > 0.0)) {
+      return false;
+    }
+    const double scale = std::max(1.0, params.vel_sigma_scale);
+    const double g_sq = G_m_s2 * G_m_s2;
+    const SpecificForceEdge start = startEdge();
+    const double a = std::max(0.0, params.acc_psd) / g_sq;
+    const double b = start.valid ? 2.0 * scale * scale * start.maxVariance() / g_sq : 0.0;
+    const double d = std::max(0.0, params.gyr_psd) + std::max(0.0, params.b_acc_psd) / g_sq;
+    if (!(d > 0.0)) {
+      return false;
+    }
+    const double linear = a * t0 + b;
+    const double t_max =
+      (linear + std::sqrt(linear * linear + 4.0 / 3.0 * d * b * t0 * t0 * t0)) / (2.0 / 3.0 * d * t0 * t0);
+    return duration_ > t_max;
   }
 
 private:
@@ -298,13 +567,23 @@ private:
     return elapsed + tolerance >= target;
   }
 
-  // An all-static window without a measured start started at rest.
-  SpecificForceEdge startEdge() const { return (!start_.valid && all_static_) ? restingEdge() : start_; }
+  // The window's start: a measured edge, a resting one while the body rests, or the rest of a window the body
+  // rested through from its start.
+  SpecificForceEdge startEdge() const
+  {
+    if (start_.valid && (!start_.rest_only || all_static_)) {
+      return start_;
+    }
+    if (!start_.valid && all_static_) {
+      return restingEdge();
+    }
+    return {};
+  }
 
-  // A window without a start edge stands on its rest alone: once the body moved it can give nothing.
+  // A window that stands on rest alone can give nothing once the body moved.
   void dropWithoutStart()
   {
-    if (armed_ && !start_.valid && !all_static_) {
+    if (armed_ && !all_static_ && (!start_.valid || start_.rest_only)) {
       reset();
     }
   }
@@ -332,18 +611,23 @@ private:
     return rising > 0.0 && falling > rising;
   }
 
-  // One step of z = (phi, eta): z+ = F_ww z + F_wbg db_g + w, with db_g the filter's gyro bias error before the
-  // step and w the step's share of the noise the filter's step takes too (q_xw).
-  void propagateError(const ExactWindowStep & step, const StateMatrix & prior, const StateMatrix & phi)
+  // The window's accumulation and its error back to none.
+  void clearWindow()
   {
-    constexpr int kGyroBias = imu_step_detail::kGyroBias;
-    const Eigen::Matrix<double, 6, 6> mixed = step.f_wbg * cov_xw_.middleRows<3>(kGyroBias) * step.f_ww.transpose();
-    Eigen::Matrix<double, 6, 6> ww = step.f_ww * cov_ww_ * step.f_ww.transpose() + mixed + mixed.transpose();
-    ww.noalias() += step.f_wbg * prior.block<3, 3>(kGyroBias, kGyroBias) * step.f_wbg.transpose();
-    cov_ww_ = 0.5 * (ww + ww.transpose()) + step.q_ww;
-    Eigen::Matrix<double, 23, 6> xw = cov_xw_ * step.f_ww.transpose();
-    xw.noalias() += prior.middleCols<3>(kGyroBias) * step.f_wbg.transpose();
-    cov_xw_ = phi * xw + step.q_xw;
+    start_from_now_.setIdentity();
+    force_integral_.setZero();
+    bias_integral_.setZero();
+    rate_integral_.setZero();
+    cov_ww_.setZero();
+    gyro_bias_map_.setZero();
+    bias_used_.setZero();
+    duration_ = 0.0;
+    gap_elapsed_s_ = 0.0;
+    armed_ = false;
+    all_static_ = true;
+    unnoted_steps_ = false;
+    pending_close_ = false;
+    start_ = SpecificForceEdge{};
   }
 
   Eigen::Matrix3d start_from_now_ = Eigen::Matrix3d::Identity();  // body now -> body at the window's start
@@ -351,13 +635,21 @@ private:
   Eigen::Matrix3d bias_integral_ = Eigen::Matrix3d::Zero();       // s, the rotation the bias rode through
   Eigen::Vector3d rate_integral_ = Eigen::Vector3d::Zero();       // rad, raw
   Eigen::Matrix<double, 6, 6> cov_ww_ = Eigen::Matrix<double, 6, 6>::Zero();
-  Eigen::Matrix<double, 23, 6> cov_xw_ = Eigen::Matrix<double, 23, 6>::Zero();
+  Eigen::Matrix<double, 6, 3> gyro_bias_map_ = Eigen::Matrix<double, 6, 3>::Zero();  // S
+  Eigen::Matrix<double, 6, 1> bias_used_ = Eigen::Matrix<double, 6, 1>::Zero();      // beta = sum of S's steps b_g(t)
+  StateMatrix dependent_ = StateMatrix::Zero();                                      // G
+  Eigen::Vector3d psd_gyr_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d psd_b_gyr_ = Eigen::Vector3d::Zero();
   double duration_ = 0.0;
   double gap_elapsed_s_ = 0.0;  // s, steps since the window ended without a successor
+  bool enabled_ = true;
   bool armed_ = true;
   bool all_static_ = true;
-  bool unnoted_steps_ = false;  // steps since the last noteScan()
+  bool unnoted_steps_ = false;    // steps since the last noteScan()
+  bool pending_close_ = false;    // a closure was read and its window not yet ended (finishClosure())
+  bool pending_restart_ = false;  // that window starts again at its closing edge
   SpecificForceEdge start_;
+  SpecificForceEdge pending_end_;
 };
 
 /// The window's net force as a state predicts it, f = J b_a - R^T g, its direction h = f / |f| and the

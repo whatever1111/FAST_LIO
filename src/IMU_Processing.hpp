@@ -170,7 +170,7 @@ public:
   /// closes it.
   fast_lio::ImuSpecificForceWindow & specificForceWindow() { return specific_force_window_; }
   const fast_lio::ImuSpecificForceWindow & specificForceWindow() const { return specific_force_window_; }
-  /// The filter's updates since the last call move the window's correlation with the state along. One the filter
+  /// The filter's updates since the last call move the window's part G of the covariance along. One the filter
   /// cannot express as a transition (esekf::takeUpdateTransition()) ends the window without a measurement.
   void followFilterUpdates(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state)
   {
@@ -179,8 +179,35 @@ public:
     fast_lio::ImuSpecificForceWindow::StateMatrix transition;
     if (kf_state.takeUpdateTransition(transition))
       specific_force_window_.onFilterLinearStep(transition);
-    else if (specific_force_window_.armed())
-      specific_force_window_.reset();
+    else
+      specific_force_window_.onFilterStepUnknown();
+  }
+  /// The window runs only where a closure can come of it (laserMapping: gravity_align_en with a window span).
+  void set_specific_force_window_enabled(bool enabled) { specific_force_window_.setEnabled(enabled); }
+
+  /// An update whose noise holds IMU noise the filter's prediction took too (the window's closure, the rate at
+  /// rest): the split covariance intersection's with half weights (esekf::update_split()), from the prior P + G and
+  /// the noise own + 2 shared (imu_specific_force_window.hpp). The window follows the filter's earlier updates
+  /// first and bounds G after this one itself, so the filter's update transition is not the window's to follow.
+  template<int MaxRows>
+  bool dependentUpdate(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
+                       int rows,
+                       const Eigen::Matrix<double, MaxRows, 23> & H_x,
+                       const Eigen::Matrix<double, MaxRows, 1> & residual,
+                       const Eigen::Matrix<double, MaxRows, MaxRows> & own,
+                       const Eigen::Matrix<double, MaxRows, MaxRows> & shared,
+                       esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics * diagnostics = nullptr)
+  {
+    followFilterUpdates(kf_state);
+    const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + 2.0 * shared;
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::LinearUpdateStep<MaxRows> step;
+    if (!kf_state.template update_split<MaxRows>(
+          rows, H_x, residual, noise, specific_force_window_.dependentCovariance(), step, diagnostics))
+      return false;
+    fast_lio::ImuSpecificForceWindow::StateMatrix taken;
+    kf_state.takeUpdateTransition(taken);
+    specific_force_window_.onDependentUpdate(step.transition, step.gain, shared);
+    return true;
   }
   /// What the last Process() propagated, for the scan's shared pose error (scan_coherent_pose_noise.hpp).
   const fast_lio::ScanDeskewSummary & scanDeskew() const { return scan_deskew_; }
@@ -219,6 +246,7 @@ private:
     cov_acc = cov_acc_scale;
     cov_gyr = cov_gyr_scale;
     kf_state.restartUpdateTransition();
+    specific_force_window_.reset();
     specific_force_window_.restart(degraded ? fast_lio::SpecificForceEdge{} : fast_lio::restingEdge());
   }
   // The raw samples' change per second across the pair the next steps integrate, for their quadrature remainder
@@ -283,10 +311,17 @@ private:
                           double prop_time,
                           esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                           input_ikfom & in,
+                          bool held_gap,
                           const GapInput & gap_input,
                           const CloseGap & close_gap,
                           double & gap_run,
                           double & gap_interval);
+  // Appends a deskew knot at the filter's state, ended by the last step's motion.
+  void pushKnot(double offset, const V3D & acc, const V3D & gyr, const state_ikfom & state)
+  {
+    IMUpose.push_back(set_pose6d(offset, acc, gyr, state.vel, state.pos, state.rot.toRotationMatrix()));
+    knot_segments_.push_back(last_step_segment_);
+  }
   // What Process() reports of one scan starts empty, whichever way the scan ends.
   void beginScanReport()
   {
@@ -298,37 +333,49 @@ private:
   }
   // One prediction step of the filter, from `begin` to `end`, in closed form (imu_exact_discretization.hpp). Every
   // propagation of a scan goes through here, so the filter, the export companion's records, the specific-force
-  // window and the scan's deskew summary all take the one step.
+  // window and the scan's deskew summary all take the one step. A gap step (imu_gap_prior.hpp) holds the world
+  // velocity and turns the attitude at the input's rate; it reads no specific force. The state is read in place
+  // and written in place: the step allocates nothing.
   void predictStep(esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                    double begin,
                    double end,
                    double dt,
-                   const input_ikfom & in)
+                   const input_ikfom & in,
+                   bool gap = false)
   {
     integration_ledger_.observe(begin, end);
     followFilterUpdates(kf_state);
-    const state_ikfom before = kf_state.get_x();
+    const state_ikfom & before = kf_state.get_x();
     fast_lio::ImuStepInput step_in;
     step_in.h = dt;
     step_in.rotation = before.rot.toRotationMatrix();
     step_in.rate = V3D(in.gyro) - before.bg;
-    step_in.specific_force = V3D(in.acc) - before.ba;
-    S2 gravity = before.grav;
+    S2 gravity_direction = before.grav;
     const Eigen::Vector2d no_step = Eigen::Vector2d::Zero();
-    gravity.S2_Mx(step_in.gravity_tangent, no_step);
-    step_in.rate_change = step_rate_slope_ * dt;
-    step_in.force_change = step_force_slope_ * dt;
+    gravity_direction.S2_Mx(step_in.gravity_tangent, no_step);
+    const V3D gravity = gravity_direction.get_vect();
     const fast_lio::ImuContinuousPsd psd{cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc};
-    const fast_lio::ExactImuStep23 step = fast_lio::computeExactImuDiscretization(step_in, psd);
-    const fast_lio::ImuNominalStep nominal =
-      fast_lio::propagateExactImuNominal(step_in, before.pos, before.vel, gravity.get_vect());
-    state_ikfom next = before;
-    next.rot = before.rot * SO3::exp(nominal.turn);
-    next.vel = nominal.velocity;
-    next.pos = nominal.position;
-    specific_force_window_.accumulateSubstep(step_in, V3D(in.gyro), V3D(in.acc), psd, kf_state.get_P(), step.phi);
-    scan_deskew_.addStep(step.qd.block<3, 3>(3, 3), step_in.rate, dt, step_in.specific_force);
-    kf_state.predict_exact_step(next, step.phi, step.qd);
+    fast_lio::ImuNominalStep nominal;
+    if (gap) {
+      fast_lio::fillExactGapTransition23(step_in, step_.phi);
+      fast_lio::fillExactGapNoise23(step_in, psd, step_.qd);
+      nominal = fast_lio::propagateExactGapNominal(step_in, before.pos, before.vel);
+      specific_force_window_.onGapStep();
+      scan_deskew_.addGapStep(psd.gyr, step_in.rate, dt, step_in.rotation.transpose() * gravity);
+      last_step_segment_ = fast_lio::DeskewSegment{};
+    } else {
+      step_in.specific_force = V3D(in.acc) - before.ba;
+      step_in.rate_change = step_rate_slope_ * dt;
+      step_in.force_change = step_force_slope_ * dt;
+      fast_lio::fillExactImuTransition23(step_in, step_.phi);
+      fast_lio::fillExactImuNoise23(step_in, psd, step_.qd);
+      nominal = fast_lio::propagateExactImuNominal(step_in, before.pos, before.vel, gravity);
+      specific_force_window_.accumulateSubstep(step_in, V3D(in.gyro), V3D(in.acc), psd, step_.phi, step_.qd);
+      scan_deskew_.addStep(psd.gyr, step_in.rate, dt, step_in.specific_force);
+      last_step_segment_ = fast_lio::DeskewSegment(step_in.rotation, step_in.rate, step_in.specific_force, gravity);
+    }
+    kf_state.predict_exact_imu_step(
+      nominal.position, before.rot * SO3::exp(nominal.turn), nominal.velocity, step_.phi, step_.qd);
     const state_ikfom & state = kf_state.get_x();
     const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};
     fast_lio::stageExportSubstep(export_substeps_,
@@ -339,6 +386,11 @@ private:
                                  step_end,
                                  export_theta_cols);
   }
+  // The step being taken, kept as a member so the step allocates nothing on the stack's behalf either.
+  fast_lio::ExactImuStep23 step_;
+  // The motion the last step ended a deskew knot with.
+  fast_lio::DeskewSegment last_step_segment_;
+  std::vector<fast_lio::DeskewSegment> knot_segments_;
   fast_lio::fe::ScanImuCompound export_substeps_;
   std::int64_t export_cursor_ns_ = 0;  // the stamp export_substeps_ reaches
 
@@ -554,6 +606,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
                                     double prop_time,
                                     esekfom::esekf<state_ikfom, 12, input_ikfom> & kf_state,
                                     input_ikfom & in,
+                                    bool held_gap,
                                     const GapInput & gap_input,
                                     const CloseGap & close_gap,
                                     double & gap_run,
@@ -591,7 +644,7 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
     noteSamplePair(*head, *after_end, frame_tail.gap ? 0.0 : frame_tail.interval);
     if (frame_tail.gap) {
       in = gap_input(angvel_avr);
-      predictStep(kf_state, frame_tail.begin, pcl_end_time, dt, in);
+      predictStep(kf_state, frame_tail.begin, pcl_end_time, dt, in, true);
       gap_run += dt;
       gap_interval = std::max(gap_interval, frame_tail.interval);
       close_gap();
@@ -608,49 +661,40 @@ void ImuProcess::integrateFrameTail(const MeasureGroup & meas,
     angvel_last = angvel_avr - imu_state.bg;
     // A knot at the scan end: the points after the last sample are deskewed with this pair's motion, and a point
     // stamped at the scan end lands on the frame-end pose.
-    IMUpose.push_back(set_pose6d(pcl_end_time - pcl_beg_time,
-                                 acc_s_last,
-                                 angvel_last,
-                                 imu_state.vel,
-                                 imu_state.pos,
-                                 imu_state.rot.toRotationMatrix()));
+    pushKnot(pcl_end_time - pcl_beg_time, acc_s_last, angvel_last, imu_state);
   } else if (frame_tail.gap) {
     // No usable sample after the scan end: the last pair's input is held to it (imuFrameTail).
     // The IMU stops before the scan ends: hold the velocity to the end as well, carry on only the rotation about
     // gravity (imu_gap_prior.hpp: rotationAboutGravityInput), and give the points past the last sample a deskew pose
-    // that moves the way the state did.
-    const state_ikfom s_end = kf_state.get_x();
+    // that moves the way the state did. The input is no average of samples.
+    const state_ikfom & s_end = kf_state.get_x();
     const V3D gyro_last =
       fast_lio::rotationAboutGravityInput(V3D(in.gyro), s_end.bg, s_end.rot.toRotationMatrix(), s_end.grav.get_vect());
     in = gap_input(gyro_last);
-    predictStep(kf_state, prop_time, pcl_end_time, dt, in);
+    predictStep(kf_state, prop_time, pcl_end_time, dt, in, true);
     gap_run += dt;
     gap_interval = std::max(gap_interval, pcl_end_time - imu_end_time);
     close_gap();
     imu_state = kf_state.get_x();
     angvel_last = gyro_last - imu_state.bg;
     acc_s_last = Zero3d;
-    IMUpose.push_back(set_pose6d(pcl_end_time - pcl_beg_time,
-                                 acc_s_last,
-                                 angvel_last,
-                                 imu_state.vel,
-                                 imu_state.pos,
-                                 imu_state.rot.toRotationMatrix()));
+    pushKnot(pcl_end_time - pcl_beg_time, acc_s_last, angvel_last, imu_state);
   } else {
-    // No usable sample after the scan end (or a sample on it, leaving no tail): the last pair's input is held to it.
-    close_gap();
-    predictStep(kf_state, prop_time, pcl_end_time, dt, in);
+    // No usable sample after the scan end (or a sample on it, leaving no tail): the last pair's input is held to it,
+    // a gap's as a gap.
+    if (!held_gap)
+      close_gap();
+    predictStep(kf_state, prop_time, pcl_end_time, dt, in, held_gap);
+    if (held_gap) {
+      gap_run += dt;
+      close_gap();
+    }
     if (IMUpose.size() == 1) {
       // No new IMU knot: the actual tail prediction still defines one deskew segment.
-      const state_ikfom tail_state = kf_state.get_x();
+      const state_ikfom & tail_state = kf_state.get_x();
       angvel_last = in.gyro - tail_state.bg;
-      acc_s_last = tail_state.rot * (in.acc - tail_state.ba) + tail_state.grav.get_vect();
-      IMUpose.push_back(set_pose6d(pcl_end_time - pcl_beg_time,
-                                   acc_s_last,
-                                   angvel_last,
-                                   tail_state.vel,
-                                   tail_state.pos,
-                                   tail_state.rot.toRotationMatrix()));
+      acc_s_last = held_gap ? V3D(Zero3d) : V3D(tail_state.rot * (in.acc - tail_state.ba) + tail_state.grav.get_vect());
+      pushKnot(pcl_end_time - pcl_beg_time, acc_s_last, angvel_last, tail_state);
     }
   }
 }
@@ -677,6 +721,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   /*** Initialize IMU pose ***/
   state_ikfom imu_state = kf_state.get_x();
   IMUpose.clear();
+  knot_segments_.clear();
 
   /*** forward propagation at each imu point ***/
   V3D angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -694,11 +739,13 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   double prop_time = last_lidar_end_time_;  // the state is propagated up to here
   double gap_run = 0.0;                     // length of the gap being bridged; inflated when it ends
   double gap_interval = 0.0;                // the IMU interval that gap belongs to (it may start in an earlier scan)
-  const auto gap_input = [&kf_state](const V3D & gyro) {
-    const state_ikfom s = kf_state.get_x();
+  // A gap step reads the gyro only (predictStep()); whether the input held last came from one says how a held
+  // input is taken.
+  bool held_gap = false;
+  const auto gap_input = [](const V3D & gyro) {
     input_ikfom gin;
     gin.gyro = gyro;
-    gin.acc = fast_lio::zeroAccelerationInput(s.rot.toRotationMatrix(), s.ba, s.grav.get_vect());
+    gin.acc = V3D::Zero();
     return gin;
   };
   const auto close_gap = [&]() {
@@ -729,10 +776,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
         const auto & w0 = v_imu[i - 1]->angular_velocity;
         const auto & w1 = v_imu[i]->angular_velocity;
         const V3D gyro_avr(0.5 * (w0.x + w1.x), 0.5 * (w0.y + w1.y), 0.5 * (w0.z + w1.z));
-        holdSampleInput();
+        noteSamplePair(*v_imu[i - 1], *v_imu[i], 0.0);
         in = gap_input(gyro_avr);
         double dt_start = pcl_beg_time - prop_time;
-        predictStep(kf_state, prop_time, pcl_beg_time, dt_start, in);
+        predictStep(kf_state, prop_time, pcl_beg_time, dt_start, in, true);
+        held_gap = true;
         gap_run += dt_start;
         gap_interval = std::max(gap_interval, first_stamp - before_stamp);
         prop_time = pcl_beg_time;
@@ -743,8 +791,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
       break;
     }
   }
-  IMUpose.push_back(set_pose6d(
-    prop_time - pcl_beg_time, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
+  pushKnot(prop_time - pcl_beg_time, acc_s_last, angvel_last, imu_state);
   for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
     auto && head = *(it_imu);
     auto && tail = *(it_imu + 1);
@@ -781,7 +828,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     if (gap) {
       // Gyro average as upstream; the bracketing accelerometer mean is NOT integrated over the gap.
       in = gap_input(angvel_avr);
-      predictStep(kf_state, std::max(prop_time, head_stamp), tail_stamp, dt, in);
+      predictStep(kf_state, std::max(prop_time, head_stamp), tail_stamp, dt, in, true);
       gap_run += std::max(dt, 0.0);
       gap_interval = std::max(gap_interval, tail_stamp - head_stamp);
     } else {
@@ -790,6 +837,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
       in.gyro = angvel_avr;
       predictStep(kf_state, std::max(prop_time, head_stamp), tail_stamp, dt, in);
     }
+    held_gap = gap;
 
     prop_time = tail_stamp;
     /* save the poses at each IMU measurements */
@@ -803,13 +851,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
         acc_s_last[i] += imu_state.grav[i];
       }
     }
-    double && offs_t = tail_stamp - pcl_beg_time;
-    IMUpose.push_back(
-      set_pose6d(offs_t, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
+    pushKnot(tail_stamp - pcl_beg_time, acc_s_last, angvel_last, imu_state);
   }
 
   integrateFrameTail(
-    meas, v_imu.back(), imu_end_time, prop_time, kf_state, in, gap_input, close_gap, gap_run, gap_interval);
+    meas, v_imu.back(), imu_end_time, prop_time, kf_state, in, held_gap, gap_input, close_gap, gap_run, gap_interval);
 
   imu_state = kf_state.get_x();
   if (!meas.imu.empty())
@@ -829,14 +875,13 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   for (size_t j = 0; j < IMUpose.size(); j++)
     seg_head_t[j] = IMUpose[j].offset_time;
   std::vector<M3D, Eigen::aligned_allocator<M3D>> seg_R(n_seg);
-  std::vector<V3D, Eigen::aligned_allocator<V3D>> seg_vel(n_seg), seg_pos(n_seg), seg_acc(n_seg), seg_gyr(n_seg);
+  std::vector<V3D, Eigen::aligned_allocator<V3D>> seg_vel(n_seg), seg_pos(n_seg), seg_gyr(n_seg);
   for (int j = 0; j < n_seg; j++) {
     const auto & head = IMUpose[j];
     const auto & tail = IMUpose[j + 1];
     seg_R[j] << MAT_FROM_ARRAY(head.rot);
     seg_vel[j] << VEC_FROM_ARRAY(head.vel);
     seg_pos[j] << VEC_FROM_ARRAY(head.pos);
-    seg_acc[j] << VEC_FROM_ARRAY(tail.acc);
     seg_gyr[j] << VEC_FROM_ARRAY(tail.gyr);
   }
   // Knots carry their actual propagation times, including negative offsets
@@ -850,10 +895,12 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   const V3D t_li = imu_state.offset_T_L_I;
   const M3D M_fold = R_li.transpose() * imu_state.rot.conjugate().toRotationMatrix();
   const V3D c_li = R_li.transpose() * t_li;
+  // A point's position along its segment is the closed form of the step that ended the segment's tail knot
+  // (DeskewSegment), so a point stamped at a knot lands on it.
   std::vector<M3D, Eigen::aligned_allocator<M3D>> segA0(n_seg), segA1(n_seg), segA2(n_seg);
   std::vector<V3D, Eigen::aligned_allocator<V3D>> segd0(n_seg), segd1(n_seg), segd2(n_seg), segU(n_seg), segV(n_seg),
-    segAcc(n_seg);
-  std::vector<double> seg_w(n_seg);
+    segAcc(n_seg), segJerk(n_seg), segSnap(n_seg);
+  std::vector<double> seg_w(n_seg), seg_rate_sq(n_seg);
   for (int j = 0; j < n_seg; j++) {
     const double w = seg_gyr[j].norm();
     seg_w[j] = w;
@@ -873,7 +920,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
     segd2[j] = MR2 * t_li;
     segU[j] = M_fold * (seg_pos[j] - imu_state.pos);
     segV[j] = M_fold * seg_vel[j];
-    segAcc[j] = 0.5 * (M_fold * seg_acc[j]);
+    const fast_lio::DeskewSegment & motion = knot_segments_[static_cast<std::size_t>(j) + 1];
+    segAcc[j] = M_fold * motion.half_acceleration;
+    segJerk[j] = M_fold * motion.jerk;
+    segSnap[j] = M_fold * motion.snap;
+    seg_rate_sq[j] = motion.rate_sq;
   }
 
   std::vector<int> seg_of(n_pts);
@@ -917,9 +968,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
       vers = 1.0 - std::cos(th);
     }
 
+    const std::array<double, 2> turn = fast_lio::turnSecondCoefficients(seg_rate_sq[s] * dt_i * dt_i);
     const V3D P_i(pt.x, pt.y, pt.z);
     const V3D P_compensate = segA0[s] * P_i + sn * (segA1[s] * P_i) + vers * (segA2[s] * P_i) + segd0[s] +
-                             sn * segd1[s] + vers * segd2[s] + segU[s] + dt_i * segV[s] + (dt_i * dt_i) * segAcc[s];
+                             sn * segd1[s] + vers * segd2[s] + segU[s] + dt_i * segV[s] +
+                             (dt_i * dt_i) * (segAcc[s] + dt_i * (turn[0] * segJerk[s] + dt_i * turn[1] * segSnap[s]));
 
     pt.x = P_compensate(0);
     pt.y = P_compensate(1);

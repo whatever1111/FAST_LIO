@@ -109,10 +109,6 @@ struct ExportProducerSetup
   std::string pairwiseDiagnosticsFile;
 };
 
-/// The parameter layout with a fixed calibration: the lidar extrinsic's six columns, then the time offset's.
-inline constexpr int kTimeOffsetThetaCol = 6;
-inline constexpr int kLedgerThetaCols = kTimeOffsetThetaCol + 1;
-
 /// Whether the process runs as a stepped replay (FLIO_OFFLINE_STEP set and not "0").
 bool offlineStepRequested();
 

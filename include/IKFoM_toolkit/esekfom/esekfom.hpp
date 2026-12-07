@@ -41,20 +41,22 @@
 #include <Eigen/Sparse>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
+#include <limits>
 #include <omp.h>
 #include <stdexcept>
 #include <vector>
 
+#include "../../rp_consider.hpp"
 #include "../mtk/build_manifold.hpp"
 #include "../mtk/startIdx.hpp"
 #include "../mtk/types/S2.hpp"
 #include "../mtk/types/SOn.hpp"
 #include "../mtk/types/vect.hpp"
-#include "../../rp_consider.hpp"
 #include "util.hpp"
 
 // #define USE_sparse
@@ -485,10 +487,22 @@ public:
   void predict_exact_step(const state & x_next, const cov & transition, const cov & step_noise)
   {
     x_ = x_next;
-    F_x1 = transition;
-    predict_noise_ = step_noise;
-    P_ = (transition * P_ * transition.transpose() + step_noise).eval();
-    interruptUpdateTransition();
+    exact_step_covariance(transition, step_noise);
+  }
+
+  // predict_exact_step() for the IMU's own step, which moves the position, the attitude and the velocity only: they
+  // are written in place, and no state is copied.
+  template<typename Position, typename Rotation, typename Velocity>
+  void predict_exact_imu_step(const Position & pos_next,
+                              const Rotation & rot_next,
+                              const Velocity & vel_next,
+                              const cov & transition,
+                              const cov & step_noise)
+  {
+    x_.pos = pos_next;
+    x_.rot = rot_next;
+    x_.vel = vel_next;
+    exact_step_covariance(transition, step_noise);
   }
 
   // iterated error state EKF update for measurement as a manifold.
@@ -2112,6 +2126,41 @@ private:
       update_carried_ = false;
   }
 
+  void exact_step_covariance(const cov & transition, const cov & step_noise)
+  {
+    F_x1 = transition;
+    predict_noise_ = step_noise;
+    const cov carried = transition * P_ * transition.transpose();
+    P_ = scalar_type(0.5) * (carried + carried.transpose()) + step_noise;
+    interruptUpdateTransition();
+  }
+
+  // Applies the correction dx to the state and returns tangent_transport() for it, taking each direction's Mx
+  // before the correction instead of from a copy of the state.
+  cov apply_correction(const vectorized_state & dx)
+  {
+    constexpr int kMaxDirections = n / 2 + 1;
+    std::array<Eigen::Matrix<scalar_type, 3, 2>, kMaxDirections> before;
+    int direction = 0;
+    for (const auto & entry : x_.S2_state) {
+      const MTK::vect<2, scalar_type> direction_delta = dx.template segment<2>(entry.first);
+      x_.S2_Mx(before[direction++], direction_delta, entry.first);
+    }
+    x_.boxplus(dx);
+    cov transport = cov::Identity();
+    for (const auto & entry : x_.SO3_state) {
+      const MTK::vect<3, scalar_type> rotation_delta = dx.template segment<3>(entry.first);
+      transport.template block<3, 3>(entry.first, entry.first) = MTK::A_matrix(rotation_delta).transpose();
+    }
+    direction = 0;
+    for (const auto & entry : x_.S2_state) {
+      Eigen::Matrix<scalar_type, 2, 3> Nx;
+      x_.S2_Nx_yy(Nx, entry.first);
+      transport.template block<2, 2>(entry.first, entry.first) = Nx * before[direction++];
+    }
+    return transport;
+  }
+
 public:
 
   // Non-iterated EKF update with full-width H matrix (for velocity/external observations).
@@ -2173,60 +2222,101 @@ public:
     }
   }
 
-  // update_simple_consider() for a measurement whose noise is correlated with the state's error: R is the noise's
-  // full covariance and cross = Cov(state error, noise). The measurement is decorrelated (Bar-Shalom, Li and
-  // Kirubarajan, Estimation with Applications to Tracking and Navigation, 8.3.3): with U = pinv(P) cross, the
-  // measurement H_eff = H + U^T, R_eff = R - cross^T U has the same innovation covariance H P H^T + H cross +
-  // cross^T H^T + R and the same gain, and the Joseph step of the gain over it is the correlated posterior, with
-  // the positive semi-definite noise K R_eff K^T. R_eff is the Schur complement of the joint covariance of the
-  // state and the noise; where rounding leaves it under a rounding floor, the correlation is shrunk to the largest
-  // share that keeps it there (correlationKept()).
-  void update_correlated_consider(const Eigen::Matrix<scalar_type, Eigen::Dynamic, n> & H,
-                                  const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & r,
-                                  const Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> & R,
-                                  const Eigen::Matrix<scalar_type, n, Eigen::Dynamic> & cross,
-                                  const vectorized_state & gain_rows,
-                                  UpdateDiagnostics * diagnostics = nullptr)
+  /// What a linear update did to the state's error: e+ = transition e - gain v, v the measurement's noise, both in
+  /// the tangent at the corrected state.
+  template<int MaxRows>
+  struct LinearUpdateStep
   {
-    using Square = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>;
-    const Square noise = 0.5 * (R + R.transpose());
-    Eigen::Matrix<scalar_type, n, Eigen::Dynamic> regression = stateRegression(cross);
-    Square explained = cross.transpose() * regression;
-    explained = (0.5 * (explained + explained.transpose())).eval();
-    const scalar_type kept = correlationKept(noise, explained);
-    regression *= std::sqrt(kept);
-    const Square noise_eff = noise - kept * explained;
-    const Eigen::Matrix<scalar_type, Eigen::Dynamic, n> H_eff = H + regression.transpose();
-    Square S = H_eff * P_ * H_eff.transpose() + noise_eff;
-    S = (0.5 * (S + S.transpose())).eval();
-    const Eigen::Matrix<scalar_type, n, Eigen::Dynamic> K =
-      gain_rows.asDiagonal() * S.ldlt().solve(H_eff * P_).transpose();
+    cov transition = cov::Identity();
+    Eigen::Matrix<scalar_type, n, MaxRows> gain = Eigen::Matrix<scalar_type, n, MaxRows>::Zero();
+  };
+
+  /// A linear update over the first `rows` rows of r = H e + v, Cov(v) = noise, taken from the prior P + dependent.
+  /// A measurement whose noise is correlated, in a way the filter does not hold, with a part G of the error the
+  /// covariance holds takes the split covariance intersection's update (Julier and Uhlmann): `dependent` the inflation
+  /// of that part and `noise` the inflated noise; an independent measurement passes zero. The gain is
+  /// K = (P + dependent) H^T S^+, S = H (P + dependent) H^T + noise, and the covariance takes one Joseph step,
+  /// P+ = A (P + dependent) A^T + K noise K^T with A = I - K H, which the record keeps as the step
+  /// (A, A dependent A^T + K noise K^T). S^+ is taken over its eigen-directions above the rounding of its largest one,
+  /// so a direction the measurement holds no information along (a zero row, a gauge) gets no gain. Returns false, with
+  /// nothing changed, for a row count outside 1..MaxRows, a non-finite input, an S that is not positive semi-definite
+  /// to within that rounding, or an S with no direction left. Fixed-size: no allocation.
+  template<int MaxRows>
+  bool update_split(int rows,
+                    const Eigen::Matrix<scalar_type, MaxRows, n> & H_x,
+                    const Eigen::Matrix<scalar_type, MaxRows, 1> & residual,
+                    const Eigen::Matrix<scalar_type, MaxRows, MaxRows> & noise,
+                    const cov & dependent,
+                    LinearUpdateStep<MaxRows> & step,
+                    UpdateDiagnostics * diagnostics = nullptr)
+  {
+    using Square = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows>;
+    using StateRows = Eigen::Matrix<scalar_type, n, Eigen::Dynamic, 0, n, MaxRows>;
+    using Column = Eigen::Matrix<scalar_type, Eigen::Dynamic, 1, 0, MaxRows, 1>;
+    if (rows < 1 || rows > MaxRows)
+      return false;
+    const auto Hx = H_x.topRows(rows);
+    const auto r = residual.head(rows);
+    const auto own = noise.topLeftCorner(rows, rows);
+    if (!Hx.allFinite() || !r.allFinite() || !own.allFinite() || !dependent.allFinite())
+      return false;
+
+    cov prior = P_;
+    prior += dependent;
+    const StateRows V = prior * Hx.transpose();
+    Square S = Hx * V;
+    S += own;
+    S = (scalar_type(0.5) * (S + S.transpose())).eval();
+    const Eigen::SelfAdjointEigenSolver<Square> eigen(S);
+    if (eigen.info() != Eigen::Success)
+      return false;
+    const auto & values = eigen.eigenvalues();
+    const scalar_type largest = values.maxCoeff();
+    const scalar_type rounding = 64 * std::numeric_limits<scalar_type>::epsilon();
+    if (!(values.minCoeff() >= -rounding * std::max<scalar_type>(1, std::abs(largest))) || !(largest > 0))
+      return false;
+    Column inverse_values = Column::Zero(rows);
+    for (int k = 0; k < rows; ++k) {
+      if (values(k) > rounding * largest)
+        inverse_values(k) = 1 / values(k);
+    }
+    if (inverse_values.isZero())
+      return false;
+    Square S_plus = eigen.eigenvectors() * inverse_values.asDiagonal() * eigen.eigenvectors().transpose();
+    const StateRows K = V * S_plus;
     const vectorized_state dx = K * r;
+
+    cov A = cov::Identity();
+    A.noalias() -= K * Hx;
+    cov spread = A * dependent * A.transpose();
+    spread.noalias() += K * own * K.transpose();
     if (diagnostics != nullptr) {
       *diagnostics = UpdateDiagnostics();
       diagnostics->valid = true;
       diagnostics->converged = true;
       diagnostics->iterations = 1;
-      diagnostics->measurement_dim = static_cast<int>(H.rows());
+      diagnostics->measurement_dim = rows;
       diagnostics->residual_norm = r.norm();
-      diagnostics->weighted_residual_squared = r.dot(noise.ldlt().solve(r));
+      diagnostics->weighted_residual_squared = r.dot(S_plus * r);
       diagnostics->covariance_diag_before = P_.diagonal();
       diagnostics->last_dx = dx;
       diagnostics->innovation_dx = dx;
-      const cov correction_projection = K * H_eff;
+      const cov correction_projection = K * Hx;
       for (int row = 0; row < n; ++row) {
         diagnostics->gain_row_norm(row) = K.row(row).norm();
         diagnostics->correction_projection_row_norm(row) = correction_projection.row(row).norm();
       }
     }
-    state x_before = x_;
-    x_.boxplus(dx);
-    const cov reset = tangent_transport(dx, x_before);
-    const Eigen::Matrix<scalar_type, n, Eigen::Dynamic> reset_gain = reset * K;
-    applyLinearStep(reset - reset_gain * H_eff, reset_gain * noise_eff * reset_gain.transpose());
+    const cov reset = apply_correction(dx);
+    step.transition = reset * A;
+    step.gain.setZero();
+    step.gain.leftCols(rows) = reset * K;
+    const cov moved = reset * spread * reset.transpose();
+    applyLinearStep(step.transition, scalar_type(0.5) * (moved + moved.transpose()));
     if (diagnostics != nullptr) {
       diagnostics->covariance_diag_after = P_.diagonal();
     }
+    return true;
   }
 
   /// A covariance step that is linear in the error state: P = A P A^T + Q. The steps of a scan compose into one,
@@ -2324,6 +2414,8 @@ public:
   /// wTop18, the gain's noise qKTop18 and its gain after the reset, resetGain.
   const lio_slam_core::CollectiveSkfUpdate<6, n> & clusteredPoseUpdate() const { return pose_update_; }
 
+  // A state written over is no linear step of the error the covariance describes: whoever follows the covariance
+  // (the update transition, the linear-step record) is told so.
   void change_x(state & input_state)
   {
     x_ = input_state;
@@ -2332,11 +2424,34 @@ public:
       x_.build_SO3_state();
       x_.build_vect_state();
     }
+    steps_exact_ = false;
+    breakUpdateTransition();
   }
 
   void change_P(cov & input_cov)
   {
     P_ = input_cov;
+    steps_exact_ = false;
+    breakUpdateTransition();
+  }
+
+  /// Sets the velocity, and nothing else of the state. With sigma_v positive the value is known to sigma_v per axis
+  /// independently of every other error: a linear step that forgets the velocity's error and puts sigma_v^2 I in its
+  /// place, which whoever follows the covariance can follow. Without one the covariance stays as it was, as a reset
+  /// sigma of zero means: the value is written over like change_x(), and whoever follows the covariance is told so.
+  template<typename Velocity>
+  void assign_velocity_with_covariance(const Velocity & vel_new, scalar_type sigma_v)
+  {
+    x_.vel = vel_new;
+    if (std::isfinite(sigma_v) && sigma_v > 0) {
+      const int vel = x_.vel.IDX;
+      cov keep = cov::Identity();
+      keep.template block<3, 3>(vel, vel).setZero();
+      cov noise = cov::Zero();
+      noise.template block<3, 3>(vel, vel).diagonal().setConstant(sigma_v * sigma_v);
+      applyLinearStep(keep, noise);
+      return;
+    }
     steps_exact_ = false;
     breakUpdateTransition();
   }
@@ -2426,67 +2541,6 @@ private:
   bool mark_update_carried_ = true;
   measurementModelContext_dyn_share * h_dyn_share_context_ = nullptr;
   void * h_context_ = nullptr;
-
-  // A covariance eigenvalue under this share of the largest is rounding: a few units of a double's last bit.
-  static constexpr scalar_type kRoundingFloor = 1e-15;
-
-  // U = pinv(P) cross over the states P holds (a nonzero diagonal): an eigenvalue of their block under the rounding
-  // floor of the largest is a direction P does not hold (a gauge), and carries nothing to regress on.
-  Eigen::Matrix<scalar_type, n, Eigen::Dynamic>
-  stateRegression(const Eigen::Matrix<scalar_type, n, Eigen::Dynamic> & cross) const
-  {
-    using Square = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>;
-    Eigen::Matrix<scalar_type, n, Eigen::Dynamic> regression =
-      Eigen::Matrix<scalar_type, n, Eigen::Dynamic>::Zero(n, cross.cols());
-    Eigen::Matrix<int, n, 1> held;
-    int count = 0;
-    for (int i = 0; i < n; ++i) {
-      if (P_(i, i) != scalar_type(0))
-        held(count++) = i;
-    }
-    if (count == 0)
-      return regression;
-    Square block(count, count);
-    Square held_cross(count, cross.cols());
-    for (int a = 0; a < count; ++a) {
-      held_cross.row(a) = cross.row(held(a));
-      for (int b = 0; b < count; ++b)
-        block(a, b) = P_(held(a), held(b));
-    }
-    const Eigen::SelfAdjointEigenSolver<Square> eigen(0.5 * (block + block.transpose()));
-    const auto & values = eigen.eigenvalues();
-    const scalar_type floor = kRoundingFloor * values.maxCoeff();
-    Square inverse = Square::Zero(count, count);
-    for (int k = 0; k < count; ++k) {
-      if (values(k) > floor)
-        inverse.noalias() += eigen.eigenvectors().col(k) * eigen.eigenvectors().col(k).transpose() / values(k);
-    }
-    const Square held_regression = inverse * held_cross;
-    for (int a = 0; a < count; ++a)
-      regression.row(held(a)) = held_regression.row(a);
-    return regression;
-  }
-
-  // The share of the correlation an update takes: 1 when R - C^T U keeps the rounding floor of R; else the largest
-  // share s that does, R - s C^T U >= floor I, which is 1 / mu for the largest generalized eigenvalue mu of
-  // (C^T U, R - floor I); 0 when R itself is under the floor.
-  template<typename Square>
-  static scalar_type correlationKept(const Square & noise, const Square & explained)
-  {
-    const scalar_type floor = kRoundingFloor * std::max<scalar_type>(1, noise.trace());
-    const Square decorrelated = noise - explained;
-    if (Eigen::SelfAdjointEigenSolver<Square>(decorrelated, Eigen::EigenvaluesOnly).eigenvalues().minCoeff() >= floor)
-      return 1;
-    const Eigen::LLT<Square> factor(noise - floor * Square::Identity(noise.rows(), noise.cols()));
-    if (factor.info() != Eigen::Success)
-      return 0;
-    const Square whitened = factor.matrixL().solve(Square(factor.matrixL().solve(explained).transpose()));
-    const scalar_type largest =
-      Eigen::SelfAdjointEigenSolver<Square>(0.5 * (whitened + whitened.transpose()), Eigen::EigenvaluesOnly)
-        .eigenvalues()
-        .maxCoeff();
-    return largest > 1 ? 1 / largest : 1;
-  }
 
   // The bound dyn_share model, through whichever init entry bound it.
   void evaluate_dyn_share(state & x, dyn_share_datastruct<scalar_type> & data)

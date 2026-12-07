@@ -959,10 +959,39 @@ void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
   }
 }
 
+// The fixed calibration as the update considers it (cluster_woodbury_solver.hpp, considerCalibration()): the
+// ledger's covariance, diagonal in its physical units, and the sensitivities to it the companion carries, of the
+// filter's prior (its live rows, carried by the scan's prediction) and of each hit keyframe, in their order. The
+// frame's own sensitivity moves with the iterate and is set at each evaluation.
+void readCalibrationSensitivity(const fe::FixedMapSkfCompanion & companion,
+                                const fe::LiveStateMatrix & scan_transition,
+                                const std::vector<std::uint16_t> & slots,
+                                const FrontendParams::CalibrationLedger & ledger,
+                                lio_slam_core::HitKeyframePrior & prior)
+{
+  const auto & storage = companion.storage();
+  constexpr double kRadPerDeg = M_PI / 180.0;
+  const double rot_rad = ledger.rot_deg * kRadPerDeg;
+  Eigen::Matrix<double, kLedgerThetaCols, 1> variance;
+  variance << Eigen::Vector3d::Constant(ledger.trans_m * ledger.trans_m), Eigen::Vector3d::Constant(rot_rad * rot_rad),
+    ledger.tau_s * ledger.tau_s;
+  prior.thetaCov = variance.asDiagonal();
+  const Eigen::Matrix<double, fe::kLiveUpdateDim, kLedgerThetaCols> live = scan_transition * storage.jL();
+  prior.liveTheta.setZero(state_ikfom::DOF, kLedgerThetaCols);
+  for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
+    prior.liveTheta.row(kExportLiveFromFilter[row]) = live.row(static_cast<Eigen::Index>(row));
+  const auto hits = static_cast<Eigen::Index>(slots.size());
+  prior.anchorTheta.resize(fe::kPoseTangentDim * hits, kLedgerThetaCols);
+  for (Eigen::Index r = 0; r < hits; ++r)
+    prior.anchorTheta.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * r) =
+      storage.jB().middleRows<fe::kPoseTangentDim>(
+        fe::SkfPackedUpperStorage::poseOffset(slots[static_cast<std::size_t>(r)]));
+}
+
 // The pose error every row of this evaluation shares (scan_coherent_pose_noise.hpp), in the rows' order: the
 // position, then the attitude in the body frame. The deskew shear takes the body's velocity along the vertical up
 // (body frame), the prior's error and the scan's oscillation, over the roll/pitch lever of this evaluation's own
-// rows; with the lidar extrinsic held fixed, the ledger's calibration error enters as the scan meets it anew.
+// rows.
 Eigen::Matrix<double, 6, 6> scanSharedPoseError(const FrontendParams & params,
                                                 const MeasurementInputs & inputs,
                                                 const MeasurementTelemetry & telemetry,
@@ -972,31 +1001,17 @@ Eigen::Matrix<double, 6, 6> scanSharedPoseError(const FrontendParams & params,
 {
   constexpr int kVelocity = decltype(state_ikfom::vel)::IDX;
   const ScanDeskewSummary & deskew = inputs.scan_deskew;
-  const M3D to_body = state.rot.toRotationMatrix().transpose();
+  const M3D rotation = state.rot.toRotationMatrix();
+  const M3D to_body = rotation.transpose();
   const M3D body_velocity = to_body * inputs.prior_covariance.block<3, 3>(kVelocity, kVelocity) * to_body.transpose();
   const double vertical_var = up.dot((body_velocity + deskew.oscillatoryVelCov()) * up);
-  const double sigma_r = params.lidar_noise.sigma_r_m;
-  const double rp_information = telemetry.lidar_rot_obs_rp_min;
-  const auto & ledger = params.fe_calibration_ledger;
-  const double tau = ledger.present ? ledger.tau_s : 0.0;
-  Eigen::Matrix<double, 6, 6> shared = Eigen::Matrix<double, 6, 6>::Zero();
-  shared.bottomRightCorner<3, 3>() =
-    computeScanCoherentRotCov(params.lidar_noise.alpha_bin_rad,
-                              deskew.rot_noise,
-                              deskew.timeOffsetRotCov(tau),
-                              computeDeskewShearCov(deskew.duration, rp_information, rows, up, vertical_var, sigma_r));
-  if (!params.extrinsic_est_en && ledger.present) {
-    shared += computeCalibrationAdvectionPoseCov(ledger.trans_m,
-                                                 ledger.rot_deg * (M_PI / 180.0),
-                                                 state.vel.norm(),
-                                                 deskew.duration,
-                                                 deskew.rate_integral,
-                                                 rp_information,
-                                                 rows,
-                                                 up,
-                                                 sigma_r);
-  }
-  return shared;
+  return computeScanSharedPoseCov(
+    rotation,
+    V3D(state.offset_T_L_I),
+    params.lidar_noise.alpha_bin_rad,
+    deskew.rotWalkCov(),
+    computeDeskewShearCov(
+      deskew.duration, telemetry.lidar_rot_obs_rp_min, rows, up, vertical_var, params.lidar_noise.sigma_r_m));
 }
 
 // The last reduction's rotation information and clusters, for the node's channel trace.
@@ -1014,14 +1029,17 @@ void noteRotationInformation(const lio_slam_core::SaturatedLidarNormalEquations<
 }  // namespace
 
 // One of the two solvers reduces the rows, as the configuration estimates the lidar extrinsic or not. Only the
-// pose equations name keyframes: the companion holds no extrinsic for them to correlate with.
+// pose equations name keyframes and the fixed calibration: the companion holds no extrinsic for them to correlate
+// with, and carries the calibration's sensitivities only while the extrinsic is fixed.
 void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
                                            esekfom::dyn_share_datastruct<double> & data,
                                            int rows,
-                                           const Eigen::Matrix<double, 6, 6> & shared_pose_error)
+                                           const Eigen::Matrix<double, 6, 6> & shared_pose_error,
+                                           const Eigen::Vector3d & end_rate)
 {
   const auto count = static_cast<std::size_t>(rows);
   clusters_.linearization_rot = Eigen::Quaterniond(state.rot.coeffs());
+  clusters_.calibration_considered = false;
   if (params_.extrinsic_est_en) {
     clusters_.extrinsic_rows.resize(count);
     fillClusterRows(scratch_, params_.lidar_noise, nullptr, state, data, clusters_, clusters_.extrinsic_rows);
@@ -1044,13 +1062,30 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
   // The hit keyframes come in slot order, so one set of them is one list: what was read for it stands until the
   // scan's evaluations hit another.
   const std::vector<std::uint16_t> & slots = clusters_.pose_equations->hit_slots;
-  if (slots.empty())
+  const bool calibration =
+    clusters_.companion != nullptr && clusters_.companion->storage().thetaDim() == kLedgerThetaCols;
+  if (slots.empty() && !calibration)
     return;
-  if (clusters_.covariance_slots != slots) {
+  if (!clusters_.keyframes_read || clusters_.covariance_slots != slots) {
     readKeyframeTransforms(
       *clusters_.companion, clusters_.prior_pos, clusters_.prior_to_body, slots, clusters_.keyframes.gamma);
     readKeyframeCovariance(*clusters_.companion, clusters_.scan_transition, slots, clusters_.keyframes);
+    if (calibration)
+      readCalibrationSensitivity(
+        *clusters_.companion, clusters_.scan_transition, slots, params_.fe_calibration_ledger, clusters_.keyframes);
+    else
+      clusters_.keyframes.thetaCov.resize(0, 0);
     clusters_.covariance_slots = slots;
+    clusters_.keyframes_read = true;
+  }
+  if (calibration) {
+    clusters_.calibration_pose = calibrationAsPoseError(state.rot.toRotationMatrix(),
+                                                        state.offset_R_L_I.toRotationMatrix(),
+                                                        V3D(state.offset_T_L_I),
+                                                        V3D(state.vel),
+                                                        end_rate);
+    clusters_.keyframes.poseTheta = clusters_.calibration_pose;
+    clusters_.calibration_considered = true;
   }
   data.keyframes = &clusters_.keyframes;
 }
@@ -1232,7 +1267,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   reduceToClusters(state,
                    data,
                    outputs.effective_rows,
-                   scanSharedPoseError(params_, inputs, telemetry_, state, up_body, outputs.effective_rows));
+                   scanSharedPoseError(params_, inputs, telemetry_, state, up_body, outputs.effective_rows),
+                   inputs.scan_deskew.end_rate);
   if (params_.degeneracy_spectrum_trace) {
     traceSpectrum(params_, spectrum_clock_, inputs, outputs, data);
   }

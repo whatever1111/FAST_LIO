@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "cached_plane.hpp"
+#include "export_imu_substep.hpp"
 #include "frontend_params.hpp"
 #include "frontend_point_types.hpp"
 #include "ikfom_types.hpp"
@@ -192,9 +193,14 @@ struct MeasurementClusters
   std::size_t capacity = 0;
   const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
   lio_slam_core::HitKeyframePrior keyframes;
-  // The hit keyframes that keyframes was read for. None of its blocks moves with the filter's iterate, so they
-  // stand while one scan's evaluations hit the same keyframes; empty: none are read.
+  // Whether keyframes was read under this loan, and for which hit keyframes. None of its blocks moves with the
+  // filter's iterate, so they stand while one scan's evaluations hit the same keyframes.
+  bool keyframes_read = false;
   std::vector<std::uint16_t> covariance_slots;
+  // The last pose update considered the fixed calibration the loan's companion carries (HitKeyframePrior::thetaCov),
+  // with its pose sensitivity at that evaluation's iterate. Both stand after the loan, for the update's witness.
+  bool calibration_considered = false;
+  CalibrationPoseMatrix calibration_pose = CalibrationPoseMatrix::Zero();
   // The pose the scan's update starts from, read at its first evaluation: a keyframe's error is carried to the
   // scan's pose there, whichever iterate the rows are linearised at, and the filter takes it on to the iterate's
   // tangent.
@@ -290,6 +296,10 @@ public:
   /// The attitude the last evaluation's rows, and so the update's gain, were linearised at: a row's sensitivity
   /// to the lidar extrinsic is its pose Jacobian turned by this attitude, not by the one the scan publishes.
   const Eigen::Quaterniond & linearizationRotation() const { return clusters_.linearization_rot; }
+  /// Whether the last pose update considered the fixed calibration, and the calibration's pose sensitivity its
+  /// gain took (calibrationAsPoseError() at the last evaluation's iterate).
+  bool calibrationConsidered() const { return clusters_.calibration_considered; }
+  const CalibrationPoseMatrix & calibrationPoseSensitivity() const { return clusters_.calibration_pose; }
   /// Reduces the last valid evaluation's rows to per-anchor blocks. out.mapGeneration is read: rows matched
   /// against another generation are not attributed to it (kMapGenerationChanged, no rows, no blocks).
   void collectCompanionLidarWitness(const lio_slam_core::fe_export_v2::SpatialKeyframeManager & manager,
@@ -301,15 +311,18 @@ public:
 
 private:
   // Reduces the rows to the normal equations of their clusters, with the pose error they all share in them
-  // (scan_coherent_pose_noise.hpp; 6x6, position then the attitude in the body frame).
+  // (scan_coherent_pose_noise.hpp; 6x6, position then the attitude in the body frame). end_rate is the body's
+  // rate at the scan's end, which a time offset of the head moves the scan by.
   void reduceToClusters(const state_ikfom & state,
                         esekfom::dyn_share_datastruct<double> & data,
                         int rows,
-                        const Eigen::Matrix<double, 6, 6> & shared_pose_error);
+                        const Eigen::Matrix<double, 6, 6> & shared_pose_error,
+                        const Eigen::Vector3d & end_rate);
   // Drops what the evaluations kept of the companion's keyframes, of the points' neighbours and of the pose the
   // update started from.
   void forgetKeyframeReads()
   {
+    clusters_.keyframes_read = false;
     clusters_.covariance_slots.clear();
     clusters_.prior_pose_read = false;
     ++clusters_.attachment_epoch;

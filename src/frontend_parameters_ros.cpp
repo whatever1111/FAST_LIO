@@ -193,14 +193,26 @@ void FrontendParameters::declareCalibrationLedger(rclcpp::Node & node)
   ledger.trans_m = declareValue(node, output.fe_calibration_ledger_trans_m);
   ledger.rot_deg = declareValue(node, output.fe_calibration_ledger_rot_deg);
   ledger.tau_s = declareValue(node, output.fe_calibration_ledger_tau_s);
+  // The lidar update considers a present ledger's calibration with these scales (frontend_measurement.cpp).
+  if (ledger.present) {
+    const std::pair<const char *, double> scales[] = {{"fe_calibration_ledger.trans_m", ledger.trans_m},
+                                                      {"fe_calibration_ledger.rot_deg", ledger.rot_deg},
+                                                      {"fe_calibration_ledger.tau_s", ledger.tau_s}};
+    for (const auto & [name, value] : scales) {
+      if (!std::isfinite(value) || value < 0.0) {
+        RCLCPP_FATAL(node.get_logger(), "%s must be finite and not negative", name);
+        throw std::invalid_argument(std::string(name) + " must be finite and not negative");
+      }
+    }
+  }
   // The one place the lidar's noise is checked: a configuration that does not state it positive throws here, and
-  // the node does not start. The extrinsic's translation sigma is the ledger's, 0 without one.
+  // the node does not start. The rows' variance is the sensor's alone: the fixed calibration is one latent error of
+  // the scan and of the map it meets, which the update considers as such and no row repeats.
   const MeasurementParameterSpecs measurement{};
   const double range_sigma_m = declareValue(node, measurement.lidar_noise_range_sigma_m);
   const double angle_sigma_deg = declareValue(node, measurement.lidar_noise_angle_sigma_deg);
   try {
-    values_.lidar_noise = lio_slam_core::deriveClusterVarianceFloorParams(
-      range_sigma_m, angle_sigma_deg, ledger.present ? ledger.trans_m : 0.0);
+    values_.lidar_noise = lio_slam_core::deriveClusterVarianceFloorParams(range_sigma_m, angle_sigma_deg, 0.0);
   } catch (const std::invalid_argument & refusal) {
     RCLCPP_FATAL(node.get_logger(), "%s", refusal.what());
     throw;

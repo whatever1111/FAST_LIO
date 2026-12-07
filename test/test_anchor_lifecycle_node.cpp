@@ -5479,9 +5479,13 @@ struct TiltNodeReadings
   double max_rebuild_pitched_diff = 1.0;
   double max_rebuild_witness_diff = 1.0;
   // How long the specific-force window of the gravity alignment had run before each event and right after the
-  // event's scan (s).
-  double window_before[kGapRunEvents] = {0.0, 0.0, 0.0};
-  double window_after[kGapRunEvents] = {0.0, 0.0, 0.0};
+  // event's scan (s); NaN for an event the run did not reach.
+  double window_before[kGapRunEvents] = {std::numeric_limits<double>::quiet_NaN(),
+                                         std::numeric_limits<double>::quiet_NaN(),
+                                         std::numeric_limits<double>::quiet_NaN()};
+  double window_after[kGapRunEvents] = {std::numeric_limits<double>::quiet_NaN(),
+                                        std::numeric_limits<double>::quiet_NaN(),
+                                        std::numeric_limits<double>::quiet_NaN()};
 };
 
 struct TiltNodeResult : TiltNodeReadings
@@ -5730,10 +5734,9 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
         wait_for([&] { return seed_witness_count >= 1; }, "initial level seed did not write initial map");
 
         // (a) The IMU is silent from 1.26 to 2.76: longer than imu_gap_min_s and shorter than
-        // imu_coverage.max_gap_s, a gap the scan at [2.75, 2.80] bridges, and a new start of the specific-force
-        // window. That scan sees the patch at x_base=14, floor no earlier scan wrote, before rest is proven
-        // (parked_map_write.hpp): the patch goes into the map, and the scan at [2.85, 2.90] finds it there at the
-        // filter's attitude of the scan that wrote it. The scans at rest over [2.85, 4.00] run the window on.
+        // imu_coverage.max_gap_s, a gap the scan at [2.75, 2.80] bridges. That scan sees the patch at x_base=14,
+        // floor no earlier scan wrote, before rest is proven (parked_map_write.hpp): the patch goes into the map, and
+        // the scan at [2.85, 2.90] finds it there at the filter's attitude of the scan that wrote it.
         const double window_before_bridge = window_span();
         publish_imu_range(2.76, 4.01, 0.0, false);
         const int before_bridge = completed_scans;
@@ -5746,8 +5749,7 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
         rest_through(2.95, 3.95);
 
         // (b) The IMU is silent from 4.01 to 6.26, longer than imu_coverage.max_gap_s: the scan at [6.25, 6.30] is
-        // refused for it, and the window starts again. The body is proven at rest by now and writes nothing more to
-        // the map, so this gap is read on the window alone.
+        // refused for it. The body is proven at rest by now and writes nothing more to the map.
         const double window_before_gap = window_span();
         publish_imu_range(6.26, 7.51, 0.0, false);
         publish_floor_scan(6.25);
@@ -5757,8 +5759,7 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
 
         // (c) A rebuild of the local map without a prior, at [7.55, 7.60], where the anchor-step hook sets the
         // filter's attitude to a pitch of 0.18 rad on the level body: the seed witness and the rebuilt map's normals
-        // carry the pitched attitude. The window runs on through the rebuild: what it measures is the body's, not
-        // the map's.
+        // carry the pitched attitude.
         const double window_before_rebuild = window_span();
         publish_imu_range(7.515, 8.91, 0.0, false);
         const int seeds_before_rebuild = seed_witness_count;
@@ -5847,8 +5848,8 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
 
 // The map takes every scan at the filter's own attitude. A pending seed and a rebuilt seed carry state_point.rot in
 // their normals and their witness where the accelerometer shows another vertical, and so does the floor the scan
-// that bridges a gap writes, where the body at rest leaves the two no room to differ. The specific-force window of
-// the gravity alignment starts afresh at a bridged gap and at a coverage gap, and runs on through the rebuild.
+// that bridges a gap writes, where the body at rest leaves the two no room to differ. The gravity alignment is off:
+// its specific-force window, given a span, never starts and keeps no part of the filter's covariance.
 TEST(AnchorLifecycleInputs, PendingRelocalizationSeedAndCoverageGapKeepTiltInsertionConsistent)
 {
   ASSERT_TRUE(writePriorMap(priorMapPath()));
@@ -5864,13 +5865,10 @@ TEST(AnchorLifecycleInputs, PendingRelocalizationSeedAndCoverageGapKeepTiltInser
   EXPECT_LT(gap.rebuild_witness_state_angle, 1e-3);
   EXPECT_LT(gap.max_rebuild_pitched_diff, 0.02);
   EXPECT_LT(gap.max_rebuild_witness_diff, 0.02);
-  // After a gap the window holds no more than the samples of the event's 0.05 s scan past the gap; the window the
-  // coverage gap ended had run over the second at rest since the bridged one.
-  EXPECT_LT(gap.window_after[kBridgedGap], 0.05);
-  EXPECT_GT(gap.window_before[kCoverageGap], 1.0);
-  EXPECT_LT(gap.window_after[kCoverageGap], 0.05);
-  EXPECT_GT(gap.window_before[kRebuild], 1.0);
-  EXPECT_GT(gap.window_after[kRebuild], gap.window_before[kRebuild]);
+  for (const GapRunEvent event : {kBridgedGap, kCoverageGap, kRebuild}) {
+    EXPECT_EQ(gap.window_before[event], 0.0) << "event " << event;
+    EXPECT_EQ(gap.window_after[event], 0.0) << "event " << event;
+  }
 }
 
 // Missing evidence, an expired/non-finite newest causal sample, or only another epoch inside the freshness window is

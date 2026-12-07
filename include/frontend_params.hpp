@@ -70,7 +70,8 @@ struct FrontendParams
   // measurement of the motion, with the covariance of its fit, the gyro and the lever (gravity_align_kinematics.hpp
   // legSpecificForceEdge). The iEKF's own velocity drifts with the attitude error where the LiDAR does not observe
   // it and would cancel the gravity leakage the prior exists to correct.
-  double gravity_align_leg_vel_sigma = 0.15;     // m/s; declared and recorded only: the edge's fit gives its sigma
+  double gravity_align_leg_vel_sigma = 0.15;     // m/s; an edge's own velocity sigma per axis without the bridge's
+                                                 // variances (gravity_align_kinematics.hpp LegEdgeModel)
   double gravity_align_leg_edge_window_s = 0.2;  // s; the span each scan end's fit covers
   Eigen::Vector3d gravity_align_leg_lever_arm =
     Eigen::Vector3d::Zero();  // m, IMU frame; IMU point minus the legs' reference point
@@ -252,9 +253,10 @@ struct FrontendParams
   };
   CalibrationLedger fe_calibration_ledger;
 
-  // The variance of every lidar row: the lidar's stated range and angle noise (lidar_noise.*) and the ledger's
-  // extrinsic translation sigma. FrontendParameters derives it and refuses a configuration that states none; a
-  // fixture that fills this struct itself keeps the type's values.
+  // The variance of every lidar row: the lidar's stated range and angle noise (lidar_noise.*). FrontendParameters
+  // derives it without a translation calibration sigma, since the update considers the calibration as one latent
+  // error (fe_calibration_ledger), and refuses a configuration that states none; a fixture that fills this struct
+  // itself keeps the type's values.
   lio_slam_core::PhysicalPointNoiseParams lidar_noise;
 };
 }  // namespace fast_lio

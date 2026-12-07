@@ -149,34 +149,15 @@ void FrontendExportCompanionHost::announceToProducer(CompanionFeedKind kind, boo
 
 namespace
 {
-Eigen::Matrix3d crossMatrix(const Eigen::Vector3d & v)
+// The fixed calibration as a pose error of the published state seen from the attitude given.
+CalibrationPoseMatrix publishedCalibrationAsPoseError(const Eigen::Quaterniond & rotationOdom,
+                                                      const PublishedFilterState & filter)
 {
-  Eigen::Matrix3d cross;
-  cross << 0.0, -v.z(), v.y(), v.z(), 0.0, -v.x(), -v.y(), v.x(), 0.0;
-  return cross;
-}
-
-// The pose error, in the filter's coordinates, that moves every lidar point as an error of the fixed lidar
-// extrinsic does at the attitude given: columns for its translation, then its rotation, as the parameter layout
-// orders them.
-fe::Matrix6d extrinsicAsPoseError(const Eigen::Quaterniond & rotationOdom, const PublishedFilterState & filter)
-{
-  const Eigen::Matrix3d rot = rotationOdom.toRotationMatrix();
-  const Eigen::Matrix3d lidarRot = filter.lidarRotationImu.toRotationMatrix();
-  fe::Matrix6d equivalent = fe::Matrix6d::Zero();
-  equivalent.block<3, 3>(0, 0) = rot;
-  equivalent.block<3, 3>(0, 3) = rot * crossMatrix(filter.lidarPositionImu) * lidarRot;
-  equivalent.block<3, 3>(3, 3) = lidarRot;
-  return equivalent;
-}
-
-// The pose error, in the filter's coordinates, that a time offset of the head brings into every lidar point per
-// second of it: the scan is seen from where the platform is that much later, [v_odom; omega_body].
-fe::Vector6d timeOffsetAsPoseError(const PublishedFilterState & filter)
-{
-  fe::Vector6d equivalent;
-  equivalent << filter.velocityOdom, filter.angularVelocityBody;
-  return equivalent;
+  return calibrationAsPoseError(rotationOdom.toRotationMatrix(),
+                                filter.lidarRotationImu.toRotationMatrix(),
+                                filter.lidarPositionImu,
+                                filter.velocityOdom,
+                                filter.angularVelocityBody);
 }
 
 // A transition over the filter's error state as the companion takes it over its live state.
@@ -215,7 +196,8 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
   write.lWriteTheta.setZero(fe::kPoseTangentDim, worker_->config().thetaCols);
   if (write.lWriteTheta.cols() == kLedgerThetaCols) {
     write.lWriteTheta.leftCols<fe::kPoseTangentDim>() =
-      feed.fBase.leftCols<fe::kPoseTangentDim>() * extrinsicAsPoseError(filter.rotationOdom, filter);
+      feed.fBase.leftCols<fe::kPoseTangentDim>() *
+      publishedCalibrationAsPoseError(filter.rotationOdom, filter).leftCols<fe::kPoseTangentDim>();
     write.lWriteTheta.col(kTimeOffsetThetaCol) = feed.endpoint.timeJacobianOdom;
   }
   write.useCompanionRelCovForRevisit = false;
@@ -245,10 +227,11 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
   witness.hitSlots = measurement.poseEquations()->hit_slots;
   witness.wTop18.setZero(fe::kLiveUpdateDim, update.wTop18.cols());
   witness.cThetaTop18.setZero(fe::kLiveUpdateDim, thetaCols);
-  Eigen::Matrix<double, kExportFilterDim, kLedgerThetaCols> onCalibration;
-  onCalibration.leftCols<fe::kPoseTangentDim>() =
-    update.resetGain * extrinsicAsPoseError(measurement.linearizationRotation(), filter);
-  onCalibration.col(kTimeOffsetThetaCol) = update.resetGain * timeOffsetAsPoseError(filter);
+  // The calibration's pose sensitivity the update's gain considered, where it considered one.
+  const CalibrationPoseMatrix calibration =
+    measurement.calibrationConsidered() ? measurement.calibrationPoseSensitivity()
+                                        : publishedCalibrationAsPoseError(measurement.linearizationRotation(), filter);
+  const Eigen::Matrix<double, kExportFilterDim, kLedgerThetaCols> onCalibration = update.resetGain * calibration;
   for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row) {
     witness.wTop18.row(static_cast<Eigen::Index>(row)) = update.wTop18.row(kExportLiveFromFilter[row]);
     if (thetaCols == kLedgerThetaCols)

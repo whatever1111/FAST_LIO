@@ -13,11 +13,15 @@
 
 int main()
 {
-  auto * buf = static_cast<volatile char *>(std::malloc(4));
+  // Keep size and index runtime-only so UBSan object-size cannot short-circuit
+  // before ASan's shadow-memory heap-buffer-overflow check runs.
+  volatile std::size_t size = 4;
+  auto * buf = static_cast<volatile char *>(std::malloc(size));
   if (buf == nullptr) {
     return 0;
   }
-  buf[4] = 42;  // intentional 1-byte heap-buffer-overflow negative control
+  volatile std::size_t idx = 4;
+  buf[idx] = 42;  // intentional 1-byte heap-buffer-overflow negative control
   std::printf("asan negative control: %d\n", static_cast<int>(buf[0]));
   std::free(const_cast<char *>(buf));
   return 0;

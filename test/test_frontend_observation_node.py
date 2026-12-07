@@ -17,6 +17,7 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from fast_lio_interfaces.msg import FrontendObservation, ImuSample
 from rcl_interfaces.msg import Log
+from rcl_interfaces.srv import GetParameters
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu
@@ -102,10 +103,14 @@ def test_frontend_idle_and_restart(tmp_path):
             rclpy.spin_once(observer, executor=executor, timeout_sec=0.02)
         assert predicate(), "DDS contract condition timed out"
 
-    def settle(seconds):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            rclpy.spin_once(observer, executor=executor, timeout_sec=0.02)
+    def fence_subject(subject):
+        client = observer.create_client(GetParameters, f"/{subject}/get_parameters")
+        try:
+            spin_until(client.service_is_ready)
+            future = client.call_async(GetParameters.Request(names=["common.imu_topic"]))
+            spin_until(future.done)
+        finally:
+            observer.destroy_client(client)
 
     def activation(index, enabled):
         samples.clear()
@@ -142,17 +147,26 @@ def test_frontend_idle_and_restart(tmp_path):
                     if hasattr(subscription, "get_publisher_count"):
                         spin_until(lambda: subscription.get_publisher_count() == 1)
                     spin_until(lambda: subject in rosout_senders)
-                for stamp_ns in (100_000_000_000, 100_100_000_000, 100_500_000_000):
+
+                def publish_imu_at(stamp_ns):
                     msg = Imu()
                     msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
                     msg.linear_acceleration.z = 9.81
                     publisher.publish(msg)
-                    settle(0.15)
-                assert process.poll() is None, log_path.read_text()
+
                 if not enabled:
+                    for stamp_ns in (100_000_000_000, 100_100_000_000, 100_500_000_000):
+                        publish_imu_at(stamp_ns)
+                    fence_subject(subject)
+                    assert process.poll() is None, log_path.read_text()
                     assert not samples
                     assert observer.count_publishers(observation_topic) == 0
                     return None
+                publish_imu_at(100_000_000_000)
+                spin_until(lambda: len(samples) >= 1)
+                publish_imu_at(100_100_000_000)
+                publish_imu_at(100_500_000_000)
+                assert process.poll() is None, log_path.read_text()
                 spin_until(lambda: len(samples) >= 2)
                 assert len(samples) == 2  # 0.1s input is throttled, 0.5s input publishes
                 for sample in samples:
@@ -170,7 +184,7 @@ def test_frontend_idle_and_restart(tmp_path):
                 assert samples[1].sample_sequence == samples[0].sample_sequence + 1
                 assert bytes(samples[0].source_instance) == bytes(samples[1].source_instance)
                 before = len(samples)
-                settle(0.6)  # no input: no wall timer heartbeat, even across an idle period
+                fence_subject(subject)  # no input: FLIO_OFFLINE_STEP=1 runs no wall timer heartbeat
                 assert len(samples) == before
                 return bytes(samples[0].source_instance)
             finally:
@@ -202,7 +216,6 @@ def test_frontend_idle_and_restart(tmp_path):
                     assert not killed, "subject required SIGKILL; shutdown contract failed"
                     assert process.returncode == 0, log_path.read_text()
                     spin_until(lambda: publisher.get_subscription_count() == 0)
-                    settle(0.1)
 
     try:
         activation(0, False)

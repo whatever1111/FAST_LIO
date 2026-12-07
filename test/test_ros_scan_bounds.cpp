@@ -361,10 +361,10 @@ TEST_F(RosScanBounds, RealSubscriptionsDownsampleAndModelAllThreeBounds)
   double warmupEnd = -1.0;
   // First scan, real IMU initialization, map seeding, then a real lidar update.
   for (int i = 0; i < 6 && modeled.empty(); ++i, start += 0.1) {
+    const std::size_t beforeBatches = imuBatches.size();
     sendScan(2000, start);
     warmupEnd = start + 0.05;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    spinUntil([&] { return std::chrono::steady_clock::now() >= until; }, 1.0);
+    ASSERT_TRUE(spinUntil([&] { return imuBatches.size() > beforeBatches; }));
   }
   ASSERT_FALSE(modeled.empty()) << "real IMU/map initialization did not reach h_model";
   // h_model precedes observer dispatch. Bind the boundary to the last successful
@@ -427,10 +427,10 @@ TEST_F(RosScanBounds, FatalTransactionRejectsRealInputsAndBoundsBothQueues)
   double start = 1.0;
   double warmupEnd = -1.0;
   for (int i = 0; i < 6 && modeled.empty(); ++i, start += 0.1) {
+    const std::size_t beforeBatches = imuBatches.size();
     sendScan(2000, start);
     warmupEnd = start + 0.05;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    spinUntil([&] { return std::chrono::steady_clock::now() >= until; }, 1.0);
+    ASSERT_TRUE(spinUntil([&] { return imuBatches.size() > beforeBatches; }));
   }
   ASSERT_TRUE(spinUntil([&] {
     return saw(modeled, 2000, warmupEnd) && lastPoseFinite && std::isfinite(lastOdom) &&
@@ -472,8 +472,10 @@ TEST_F(RosScanBounds, FatalTransactionRejectsRealInputsAndBoundsBothQueues)
     sendLidar(2000, start + 30.0 + i * 0.1);
     executor->spin_some();
   }
-  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-  spinUntil([&] { return std::chrono::steady_clock::now() >= until; }, 1.0);
+  ASSERT_TRUE(spinUntil([&] {
+    const auto s = fast_lio_test::inspectImuInput();
+    return s.lidarQueued == 0u && s.rejectedLidar >= latched.rejectedLidar + 9;
+  }));
   const auto final = fast_lio_test::inspectImuInput();
   faultSnapshots.push_back(final);
   EXPECT_EQ(final.lidarQueued, 0u);

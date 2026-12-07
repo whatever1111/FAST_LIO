@@ -118,7 +118,7 @@ void expectResetWaitsForTheWorker(int delayScans)
     return std::make_pair(before, kept);
   });
   const auto resetArrived = resetEntered.get_future().wait_for(5s);
-  const auto resetWhileBlocked = reset.wait_for(50ms);
+  const auto resetWhileBlocked = reset.wait_for(0ms);
   const bool discardedWhileBlocked = discarded.load();
   // Always release and join before assertions can abort the fixture.
   {
@@ -185,12 +185,17 @@ TEST(AsyncMapReset, TheDeletionStagedWithAnInFlightBatchRunsBeforeTheResetForget
     std::unique_lock<std::mutex> lock(mutex);
     workerEntered = cv.wait_for(lock, 5s, [&] { return entered; });
   }
+  std::promise<void> resetEntered;
+  fast_lio_test::beforeResetJoin = [&] {
+    resetEntered.set_value();
+  };
   auto reset = std::async(std::launch::async, [&] {
     int before = 0;
     rebuildLocalMapStorage(before, 0);  // fixture cloud: no staging scan
     return before;
   });
-  const auto resetWhileBlocked = reset.wait_for(50ms);
+  const auto resetArrived = resetEntered.get_future().wait_for(5s);
+  const auto resetWhileBlocked = reset.wait_for(0ms);
   // Always release and join before assertions can abort the fixture.
   {
     std::lock_guard<std::mutex> lock(mutex);
@@ -200,8 +205,10 @@ TEST(AsyncMapReset, TheDeletionStagedWithAnInFlightBatchRunsBeforeTheResetForget
   const int before = reset.get();
   stopMapWorker();
   fast_lio_test::beforeMapAdd = {};
+  fast_lio_test::beforeResetJoin = {};
 
   ASSERT_TRUE(workerEntered);
+  EXPECT_EQ(resetArrived, std::future_status::ready);
   EXPECT_EQ(resetWhileBlocked, std::future_status::timeout);
   EXPECT_EQ(before, 1) << "the in-flight point alone: its deletion took the original point before the reset";
   EXPECT_EQ(ikdtree.size(), 1);  // the rebuild scan at x = 50

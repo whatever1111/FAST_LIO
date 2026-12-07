@@ -469,6 +469,7 @@ inline const char * ledgerItemsOf(ThetaGroupKind kind) noexcept
     case ThetaGroupKind::kHeadTimeOffset:
       return "ADP-001+ADP-015";
     case ThetaGroupKind::kTiltStaticAccelBias:
+    case ThetaGroupKind::kWheelRigidExtrinsic:
     case ThetaGroupKind::kUnspecified:
       break;
   }
@@ -482,6 +483,18 @@ inline Hash256 makeLedgerCalibrationRef(ThetaGroupKind kind, const Hash256 & led
     return Hash256{};
   }
   return makeAdpCalibrationRef(std::string(items) + "@lidar_estimate_params.yaml", "", "", nullptr, 0, ledgerDigest);
+}
+
+inline Hash256 makeUnitWheelCalibrationRef() noexcept
+{
+  return makeAdpCalibrationRef("UNIT-PRIOR-WHEEL-RIGID-6D-V1", "imu", "wheel_odom", nullptr, 0, Hash256{});
+}
+
+inline Hash256 makeUnconfiguredLidarCalibrationRef(ThetaGroupKind kind) noexcept
+{
+  const char * const tag =
+    (kind == ThetaGroupKind::kHeadTimeOffset) ? "UNCONFIGURED-LIDAR-TAU-V1" : "UNCONFIGURED-LIDAR-EXTR-V1";
+  return makeAdpCalibrationRef(tag, "imu", "lidar", nullptr, 0, Hash256{});
 }
 
 inline std::vector<ThetaColumnGroup>

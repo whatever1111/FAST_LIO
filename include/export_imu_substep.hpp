@@ -63,10 +63,32 @@ inline fe::Row6xLiveMatrix exportPoseJacobian(const Eigen::Quaterniond & rotatio
 }
 
 /// The parameter layout with a fixed calibration: the lidar extrinsic's six columns (translation, then rotation),
-/// then the head's time offset.
+/// then the head's time offset, which the calibration ledger weighs; then the wheel odometer's rigid extrinsic, its
+/// lever arm and then its mounting rotation, each column in units of its own standard deviation.
 inline constexpr int kTimeOffsetThetaCol = 6;
-inline constexpr int kLedgerThetaCols = kTimeOffsetThetaCol + 1;
-using CalibrationPoseMatrix = Eigen::Matrix<double, fe::kPoseTangentDim, kLedgerThetaCols>;
+inline constexpr int kLidarLedgerThetaCols = kTimeOffsetThetaCol + 1;
+inline constexpr int kLedgerThetaCols = kLidarLedgerThetaCols;
+inline constexpr int kWheelRigidThetaOffset = kLidarLedgerThetaCols;
+inline constexpr int kWheelRigidThetaCols = 6;
+inline constexpr int kConsiderThetaCols = kLidarLedgerThetaCols + kWheelRigidThetaCols;
+static_assert(kConsiderThetaCols <= fe::kMaxThetaCols);
+using CalibrationPoseMatrix = Eigen::Matrix<double, fe::kPoseTangentDim, kLidarLedgerThetaCols>;
+
+/// The companion's rows of a sensitivity of the filter's error state to the parameters. An expression is evaluated
+/// once, here; a matrix is read in place.
+template<typename Derived>
+fe::LiveThetaMatrix exportLiveTheta(const Eigen::MatrixBase<Derived> & filterTheta)
+{
+  static_assert((Derived::RowsAtCompileTime == Eigen::Dynamic || Derived::RowsAtCompileTime == kExportFilterDim) &&
+                  (Derived::ColsAtCompileTime == Eigen::Dynamic || Derived::ColsAtCompileTime <= fe::kMaxThetaCols),
+                "a sensitivity over the filter's error state, of at most kMaxThetaCols parameters");
+  const auto & evaluated = filterTheta.eval();
+  fe::LiveThetaMatrix live = fe::LiveThetaMatrix::Zero(fe::kLiveDimStage2MainPose, evaluated.cols());
+  for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row) {
+    live.row(static_cast<Eigen::Index>(row)) = evaluated.row(kExportLiveFromFilter[row]);
+  }
+  return live;
+}
 
 /// The pose error, in the filter's coordinates (position, then the body-frame attitude), that an error of the fixed
 /// calibration brings into every lidar point of a scan seen from `rotation`. An extrinsic error moves each point as

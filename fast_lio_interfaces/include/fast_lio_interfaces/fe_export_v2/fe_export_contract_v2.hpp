@@ -174,6 +174,7 @@ enum class ThetaGroupKind : std::uint8_t
   kSecondaryHeadExtrinsic = 2,    // 6 cols: [dt_L1_Lh(3, m); dtheta_L1_Lh(3, rad)] -> ADP-047 + ADP-048
   kHeadTimeOffset = 3,            // 1 col:  [dtau_h(1, s)] -> ADP-001 + ADP-015
   kTiltStaticAccelBias = 4,       // 3 cols: [dba_tilt(3, m/s^2)] -> ADP-003 + ADP-018 (Stage 1 only)
+  kWheelRigidExtrinsic = 5,       // 6 cols: [dr/sigma_r(3); -dtheta_m/sigma_m(3)], standardized -> unit prior I_6
 };
 
 enum class ValidateStatus : std::uint8_t
@@ -209,8 +210,8 @@ struct ThetaColumnGroup
   ThetaGroupKind kind = ThetaGroupKind::kUnspecified;
   std::uint8_t headIndex = 0;   // 1-based for head-specific groups; 0 for rig-wide groups
   std::uint16_t colOffset = 0;  // Contiguous starting column in jTheta
-  std::uint16_t colDim = 0;     // 6, 6, 1, or 3
-  Hash256 calibrationRef{};     // Domain-separated SHA-256 binding to single ADP ledger item
+  std::uint16_t colDim = 0;     // expectedThetaGroupDim(kind)
+  Hash256 calibrationRef{};     // Domain-separated SHA-256 binding to the calibration the columns are taken at
   SourceRelationship relationship = SourceRelationship::kUnspecified;
   BoundBlock bound;  // Orthogonal magnitude bound (kind = kUnknown when unbounded)
 };
@@ -296,6 +297,7 @@ inline std::uint16_t expectedThetaGroupDim(ThetaGroupKind kind) noexcept
   switch (kind) {
     case ThetaGroupKind::kPrimaryLidarImuExtrinsic:
     case ThetaGroupKind::kSecondaryHeadExtrinsic:
+    case ThetaGroupKind::kWheelRigidExtrinsic:
       return kExtrinsicDim;
     case ThetaGroupKind::kHeadTimeOffset:
       return kTimeOffsetDim;
@@ -358,6 +360,15 @@ const char * ledgerItemsOf(ThetaGroupKind kind) noexcept;
 // digest. Producer and consumer both make it here, so a group is weighed by a ledger exactly when both run
 // with that ledger. The zero hash for a kind the ledger has no entry for.
 Hash256 makeLedgerCalibrationRef(ThetaGroupKind kind, const Hash256 & ledgerDigest) noexcept;
+
+// The reference a wheel rigid-extrinsic group carries. Its columns are in units of their own standard deviation,
+// so its prior is the unit matrix, whatever calibration ledger producer and consumer run with or without.
+Hash256 makeUnitWheelCalibrationRef() noexcept;
+
+// The reference a group of the primary lidar's extrinsic or of its time offset carries when the producer runs
+// without a calibration ledger. No ledger makes it, so no consumer gives the group a prior: the producer keeps
+// its columns at zero.
+Hash256 makeUnconfiguredLidarCalibrationRef(ThetaGroupKind kind) noexcept;
 
 // The parameter groups of a lidar extrinsic that is held fixed at the ledger's calibration: the primary
 // lidar's and, on a rig with a second head, that head's. `relationship` is what the producer can say of

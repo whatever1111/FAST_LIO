@@ -50,9 +50,9 @@ struct ScanDeskewSummary
   Eigen::Vector3d end_rate = Eigen::Vector3d::Zero();              ///< rad/s, bias-removed rate of the last step
   Eigen::Matrix3d angle_outer_integral = Eigen::Matrix3d::Zero();  ///< rad^2*s, int_0^T Theta(t) Theta(t)^T dt
   Eigen::Vector3d time_angle_integral = Eigen::Vector3d::Zero();   ///< rad*s^2, int_0^T t Theta(t) dt
-  double vz_integral = 0.0;                                        ///< m/s, int_0^T f_z(t) dt
-  double vz_sq_integral = 0.0;                                     ///< m^2/s, int_0^T V_z(t)^2 dt
-  double time_vz_integral = 0.0;                                   ///< m*s, int_0^T t V_z(t) dt
+  Eigen::Vector3d vel_integral = Eigen::Vector3d::Zero();          ///< m/s, int_0^T f(t) dt
+  Eigen::Vector3d vel_sq_integral = Eigen::Vector3d::Zero();       ///< m^2/s, componentwise int_0^T V(t)^2 dt
+  Eigen::Vector3d time_vel_integral = Eigen::Vector3d::Zero();     ///< m*s, int_0^T t V(t) dt
   double duration = 0.0;                                           ///< s
 
   void addStep(const Eigen::Matrix3d & step_rot_noise,
@@ -65,8 +65,8 @@ struct ScanDeskewSummary
     if (!(h > 0.0)) {
       return;
     }
-    // Over [t0, t0 + h] with constant substep rate and specific force, Theta(t) and V_z(t) are linear in t, so
-    // Simpson's rule evaluates the quadratic integrals of Theta Theta^T, t Theta, V_z^2 and t V_z exactly.
+    // Over [t0, t0 + h] with constant substep rate and specific force, Theta(t) and V(t) are linear in t, so
+    // Simpson's rule evaluates the quadratic integrals of Theta Theta^T, t Theta, V^2 and t V exactly.
     const double t0 = duration;
     const double tm = t0 + 0.5 * h;
     const double t1 = t0 + h;
@@ -77,15 +77,14 @@ struct ScanDeskewSummary
     angle_outer_integral.noalias() += w * (th0 * th0.transpose() + 4.0 * thm * thm.transpose() + th1 * th1.transpose());
     time_angle_integral.noalias() += w * (t0 * th0 + 4.0 * tm * thm + t1 * th1);
 
-    const double fz = specific_force.z();
-    const double v0 = vz_integral;
-    const double vm = v0 + 0.5 * h * fz;
-    const double v1 = v0 + h * fz;
-    vz_sq_integral += w * (v0 * v0 + 4.0 * vm * vm + v1 * v1);
-    time_vz_integral += w * (t0 * v0 + 4.0 * tm * vm + t1 * v1);
+    const Eigen::Vector3d v0 = vel_integral;
+    const Eigen::Vector3d vm = v0 + (0.5 * h) * specific_force;
+    const Eigen::Vector3d v1 = v0 + h * specific_force;
+    vel_sq_integral.array() += w * (v0.array().square() + 4.0 * vm.array().square() + v1.array().square());
+    time_vel_integral.noalias() += w * (t0 * v0 + 4.0 * tm * vm + t1 * v1);
 
     rate_integral = th1;
-    vz_integral = v1;
+    vel_integral = v1;
     duration = t1;
   }
 
@@ -120,19 +119,24 @@ struct ScanDeskewSummary
     return eig.eigenvectors() * clamped.asDiagonal() * eig.eigenvectors().transpose();
   }
 
-  /// Exact second moment (1/T) int_0^T (V_z(t) - (t/T) V_z(T))^2 dt ((m/s)^2) of the detrended within-scan vertical
-  /// velocity oscillation. Identically zero at rest and under any constant vertical acceleration; non-negative.
-  double verticalVelocityVibrationVariance() const
+  /// Exact componentwise second moment (1/T) int_0^T (V(t) - (t/T) V(T))^2 dt ((m/s)^2) of the detrended within-scan
+  /// body-velocity oscillation in the IMU frame. Identically zero at rest and under any constant acceleration.
+  Eigen::Vector3d oscillatoryVelVar() const
   {
     if (!(duration > 0.0)) {
-      return 0.0;
+      return Eigen::Vector3d::Zero();
     }
     const double inv_t = 1.0 / duration;
     const double inv_t2 = inv_t * inv_t;
-    const double var =
-      inv_t * vz_sq_integral - 2.0 * inv_t2 * vz_integral * time_vz_integral + (1.0 / 3.0) * vz_integral * vz_integral;
-    return std::max(0.0, var);
+    const Eigen::Vector3d var = inv_t * vel_sq_integral -
+                                (2.0 * inv_t2) * vel_integral.cwiseProduct(time_vel_integral) +
+                                (1.0 / 3.0) * vel_integral.cwiseProduct(vel_integral);
+    return var.cwiseMax(0.0);
   }
+
+  /// Exact second moment (1/T) int_0^T (V_z(t) - (t/T) V_z(T))^2 dt ((m/s)^2) of the detrended within-scan vertical
+  /// velocity oscillation. Identically zero at rest and under any constant vertical acceleration; non-negative.
+  double verticalVelocityVibrationVariance() const { return oscillatoryVelVar().z(); }
 };
 
 /// The tilt the deskew of a spinning head leaves of the prior's vertical velocity (body frame, variance in

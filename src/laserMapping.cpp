@@ -1346,7 +1346,8 @@ struct GravityLegEdgeSamples
 // The legs' velocity at this scan's end, the edge a specific-force window opens or closes with
 // (imu_specific_force_window.hpp): the mean leg speed and body rate over the last
 // gravity_align_leg_edge_window_s, the rate from the gyro samples this and the scans before it recorded.
-static GravityLegEdgeSamples sampleGravityLegEdge(const fast_lio::FrontendParams & p, bool body_static)
+static GravityLegEdgeSamples
+sampleGravityLegEdge(const fast_lio::FrontendParams & p, bool body_static, double osc_vel_trace, const V3D & gyro_bias)
 {
   GravityLegEdgeSamples edge;
   const double t_lo = lidar_end_time - p.gravity_align_leg_edge_window_s;
@@ -1378,8 +1379,14 @@ static GravityLegEdgeSamples sampleGravityLegEdge(const fast_lio::FrontendParams
   edge.vx_mean = edge.n_leg > 0 ? vx_sum / double(edge.n_leg) * p.wheel_speed_scale : 0.0;
   if (edge.n_w > 0)
     edge.gyro_mean = w_sum / double(edge.n_w);
+  const double omega_norm = edge.n_w > 0 ? (edge.gyro_mean - gyro_bias).norm() : 0.0;
   edge.valid = fast_lio::legEdgeValid(edge.n_leg, edge.vx_mean, body_static);
-  edge.variance = fast_lio::legEdgeVariance(edge.vx_mean, body_static, p.gravity_align_leg_vel_sigma);
+  edge.variance = fast_lio::legEdgeVarianceContinuous(edge.vx_mean,
+                                                      osc_vel_trace,
+                                                      omega_norm,
+                                                      p.gravity_align_leg_lever_arm.norm(),
+                                                      zupt_wheel_speed_thresh,
+                                                      p.gravity_align_leg_vel_sigma);
   return edge;
 }
 
@@ -4218,11 +4225,13 @@ private:
     }
   }
 
-  // The wheel update after the lidar update (design B.2): the paired samples of the scan's own span fitted at its
-  // end, the slip regressor from the raw IMU, one non-iterated update, and one [WHEEL] line per scan.
-  // When skip_stationary_update is true, the scan already received the strong-weight stationary zero-velocity
-  // observation; we still drain the wheel ring and IMU slip history so samples stay current without double-updating.
-  void updateWheelSpeed(const fast_lio::FrontendParams & p, bool skip_stationary_update = false)
+  // Unified body-velocity update after the lidar update: drains the wheel ring and IMU slip history on every scan,
+  // evaluates one continuous body-velocity model h(x) = R_robot<-imu (R^T v - (omega - bg) x r) whose covariance
+  // varies smoothly from standstill sigma_still to walking sigmas (or comes directly from wheel_cov_topic when set),
+  // and applies kf.update_simple once. When the wheel stream has no valid sample on a stationary healthy scan (or
+  // wheel_odom_en is off), falls back to the standstill zero-velocity limit of the same observation equation.
+  void
+  updateWheelSpeed(const fast_lio::FrontendParams & p, bool skip_update = false, bool allow_static_fallback = false)
   {
     fast_lio::WheelRingRead ring;
     {
@@ -4234,7 +4243,7 @@ private:
       wheel_speed_.recordImu(get_time_sec(imu->header.stamp),
                              fast_lio::wheelForward(p.R_robot_to_imu, V3D(a.x, a.y, a.z)));
     }
-    if (skip_stationary_update)
+    if (skip_update)
       return;
     // The endpoint rate is a mean of raw samples: its variance is a sample's, not the gyro's noise density.
     const auto angular = fast_lio::angularEndpointFromImu(Measures.imu, lidar_end_time, p_imu->gyroSampleVariance());
@@ -4248,6 +4257,11 @@ private:
     model.sigma_vz = p.wheel_vel_noise_vz;
     model.sigma_lever = p.wheel_lever_sigma;
     model.lever_arm = p.wheel_lever_arm;
+    model.sigma_still = zupt_vel_reset_sigma > 0.0
+                          ? zupt_vel_reset_sigma
+                          : (zupt_wheel_speed_thresh > 0.0 ? zupt_wheel_speed_thresh / 3.0 : 0.0167);
+    model.motion_speed_thresh = zupt_wheel_speed_thresh;
+    model.osc_vel_trace = p_imu->scanDeskew().oscillatoryVelVar().sum();
     const state_ikfom st = kf.get_x();
     const fast_lio::WheelStep step = wheel_speed_.step(
       ring, lidar_end_time, angular, st.rot.toRotationMatrix(), st.vel, st.bg, p.R_robot_to_imu, model, kf.get_P());
@@ -4272,6 +4286,8 @@ private:
                            step.measurement->h,
                            &step);
       }
+    } else if (allow_static_fallback) {
+      updateZeroVelocity(p);
     }
     RCLCPP_INFO(this->get_logger(), "%s", fast_lio::wheelLine(lidar_end_time, step, wheel_speed_.counts()).c_str());
   }
@@ -5903,10 +5919,14 @@ private:
     window.noteScan(body_static_now);
     fast_lio::SpecificForceEdge end = fast_lio::restingEdge();
     if (p.gravity_align_lin_accel_comp) {
-      // sampled every scan: an edge's body rate comes from the gyro samples this and the scans before it recorded
-      const GravityLegEdgeSamples leg = sampleGravityLegEdge(p, body_static_now);
-      if (!body_static_now)
-        end = leg.windowEdge(p, kf.get_x().bg);
+      // Sampled continuously on every scan regardless of static/moving state: edge velocity and variance vary
+      // smoothly from rest to cruise with no binary switch. Fall back to restingEdge() only when the leg stream
+      // has too few samples while the IMU proves rest.
+      const V3D gyro_bias = kf.get_x().bg;
+      const double osc_vel_trace = p_imu->scanDeskew().oscillatoryVelVar().sum();
+      const GravityLegEdgeSamples leg = sampleGravityLegEdge(p, body_static_now, osc_vel_trace, gyro_bias);
+      if (leg.n_leg >= fast_lio::kLegEdgeMinSamples || !body_static_now)
+        end = leg.windowEdge(p, gyro_bias);
     } else if (!body_static_now) {
       end = fast_lio::SpecificForceEdge{};
     }
@@ -5962,6 +5982,7 @@ private:
     if (p.gravity_align_mag_ref > kUnsetMagnitude)
       params.reference = p.gravity_align_mag_ref * fast_lio::G_m_s2 / p_imu->gravity_norm();
     params.acc_psd = p_imu->cov_acc_scale.maxCoeff();
+    params.gyr_psd = p_imu->cov_gyr_scale.maxCoeff();
     return params;
   }
 
@@ -7016,15 +7037,18 @@ private:
         // only: the healthy scan owns the pose, so a false "parked" costs one scan
         // of re-convergence rather than a pin at the wrong place.
         if (body_static) {
-          // Unified strong-weight stationary body-velocity observation (kf.update_simple):
-          // keeps the covariance chain exact (kKnown) instead of overwriting st.vel outside the EKF.
-          updateZeroVelocity(p);
+          if (!p.wheel_odom_en) {
+            // Wheel-less platform: apply the standstill zero-velocity limit of h(x) = R^T v directly.
+            // When wheel_odom_en is true, the single unified body-velocity update below runs continuously
+            // across rest and motion (with fallback to updateZeroVelocity if the wheel stream has no fit).
+            updateZeroVelocity(p);
+          }
           if (zupt_verdict.report) {
             RCLCPP_WARN_THROTTLE(this->get_logger(),
                                  *this->get_clock(),
                                  5000,
-                                 "[ZUPT] parked with a healthy scan: strong-weight zero-vel update from %.2fm/s "
-                                 "(effct=%d far_frac=%.2f)",
+                                 "[ZUPT] parked with a healthy scan: standstill body-velocity observation from "
+                                 "%.2fm/s (effct=%d far_frac=%.2f)",
                                  zupt_in.speed,
                                  effct_feat_num,
                                  scan_far_frac);
@@ -7205,10 +7229,15 @@ private:
         flio_in_degraded, recovery_match, fast_lio::traceNs(Measures.lidar_beg_time), anchor_in.end_ns);
       anchorTraceAfterStep();
 
-      // The wheel update can move both position and attitude through the full EKF gain.
-      // Stationary healthy scans already received the strong-weight zero-velocity observation above.
-      if (p.wheel_odom_en)
-        updateWheelSpeed(p, body_static && !reanchor.degraded);
+      // Unified body-velocity observation (wheel_measurement.hpp): runs once across rest, transition and motion
+      // AFTER runaway_watchdog so the watchdog always compares the LiDAR-updated state against independent
+      // external wheel/IMU evidence. Skips only when a blind-stretch anchor pin already zeroed velocity, or when
+      // the runaway watchdog just tripped on this scan.
+      if (p.wheel_odom_en) {
+        updateWheelSpeed(p,
+                         /*skip_update=*/(reanchor.degraded && zupt_verdict.hold) || frontend_runaway,
+                         /*allow_static_fallback=*/body_static && !reanchor.degraded);
+      }
 
       euler_cur = SO3ToEuler(state_point.rot);
       pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;

@@ -1004,3 +1004,68 @@ TEST(ImuSpecificForceWindow, UnifiedWalkingUpdateSeparatesBiasAndGravityAcrossHe
   EXPECT_LT(filter.get_P()(kAccelBias, kAccelBias), 0.5 * P(kAccelBias, kAccelBias));
   EXPECT_LT(filter.get_P()(kGravity, kGravity), 0.5 * P(kGravity, kGravity));
 }
+
+// Continuous gravity edge variance and Fisher-information-rate FTC closure: at rest the window closes at window_s
+// (1 s) with vanishing edge variance; while walking it smoothly extends to ~6 s where interior velocity cancellation
+// balances (1/3) * gyr_psd * T, cutting direction variance by >20x without any binary static/moving switch.
+TEST(ImuSpecificForceWindow, ContinuousEdgeVarianceAndFisherOptimalWindowClosure)
+{
+  const double v_walk = 0.045 * 0.045;
+  EXPECT_DOUBLE_EQ(fast_lio::legEdgeVarianceContinuous(0.0, 0.0, 0.0, 0.43, 0.05, 0.045), 0.0);
+  EXPECT_NEAR(fast_lio::legEdgeVarianceContinuous(0.05, 0.0, 0.0, 0.43, 0.05, 0.045), 0.5 * v_walk, 1e-15);
+  EXPECT_NEAR(fast_lio::legEdgeVarianceContinuous(1.33, 0.0, 0.0, 0.43, 0.05, 0.045), v_walk, 5e-6);
+  // In-place spin raises edge variance continuously even at vx == 0.
+  EXPECT_GT(fast_lio::legEdgeVarianceContinuous(0.0, 0.0, 0.8, 0.43, 0.05, 0.045), 0.9 * v_walk);
+
+  SpecificForceWindowParams params;
+  params.noise_static = 0.0;
+  params.acc_psd = 2.3e-5;
+  params.gyr_psd = 2.85e-7;
+  params.lin_accel_comp = true;
+
+  // 1. Stationary continuous edge (~0.0007 m/s): closes immediately at 1.0 s.
+  {
+    ImuSpecificForceWindow window;
+    const double rest_var = fast_lio::legEdgeVarianceContinuous(0.0005, 1e-8, 0.002, 0.43, 0.05, 0.045);
+    const SpecificForceEdge rest_edge{kZero, rest_var, true};
+    window.restart(rest_edge);
+    std::optional<SpecificForceClosure> closed;
+    for (int scan = 0; scan < 10; ++scan) {
+      window.openScan();
+      for (int s = 0; s < 20; ++s) {
+        window.accumulateSubstep(kZero, kZero, Eigen::Vector3d(0.0, 0.0, fast_lio::G_m_s2), kDt);
+      }
+      window.noteScan(true);
+      closed = window.closeIfComplete(1.0, rest_edge, params);
+    }
+    ASSERT_TRUE(closed.has_value());
+    ASSERT_TRUE(closed->valid);
+    EXPECT_NEAR(closed->duration, 1.0, 1e-9);
+    const double expected_var = params.acc_psd / (fast_lio::G_m_s2 * fast_lio::G_m_s2) +
+                                2.0 * rest_var / (fast_lio::G_m_s2 * fast_lio::G_m_s2) + params.gyr_psd / 3.0;
+    EXPECT_NEAR(closed->variance, expected_var, 1e-15);
+  }
+
+  // 2. Walking continuous edge (sigma_v ~ 0.045 m/s): defers closure past 1.0 s and closes near T* ~ 6.05 s.
+  {
+    ImuSpecificForceWindow window;
+    const double walk_var = fast_lio::legEdgeVarianceContinuous(1.33, 1e-3, 0.1, 0.43, 0.05, 0.045);
+    const SpecificForceEdge walk_edge{Eigen::Vector3d(1.33, 0.0, 0.0), walk_var, true};
+    window.restart(walk_edge);
+    std::optional<SpecificForceClosure> closed;
+    for (int scan = 0; scan < 80 && !closed.has_value(); ++scan) {
+      window.openScan();
+      for (int s = 0; s < 20; ++s) {
+        window.accumulateSubstep(kZero, kZero, Eigen::Vector3d(0.0, 0.0, fast_lio::G_m_s2), kDt);
+      }
+      window.noteScan(false);
+      closed = window.closeIfComplete(1.0, walk_edge, params);
+    }
+    ASSERT_TRUE(closed.has_value());
+    ASSERT_TRUE(closed->valid);
+    EXPECT_GT(closed->duration, 5.5);
+    EXPECT_LT(closed->duration, 6.5);
+    const double one_sec_var = 2.0 * walk_var / (fast_lio::G_m_s2 * fast_lio::G_m_s2);
+    EXPECT_LT(closed->variance, one_sec_var / 20.0);
+  }
+}

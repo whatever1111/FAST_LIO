@@ -118,6 +118,27 @@ inline double legEdgeVariance(double vx_mean, bool body_static, double leg_vel_s
   return leg_vel_sigma * leg_vel_sigma;
 }
 
+/// (m/s)²; smooth rest-to-motion edge velocity variance with no binary static/moving jump:
+/// v_motion² = vx_mean² + osc_vel_trace + (|omega| * |lever_arm|)²,
+/// var = (v_motion² / (v_motion² + speed_thresh²)) * leg_vel_sigma².
+/// Identically 0 at exact rest (v_motion == 0), smoothly approaching leg_vel_sigma² under motion.
+inline double legEdgeVarianceContinuous(
+  double vx_mean, double osc_vel_trace, double omega_norm, double lever_norm, double speed_thresh, double leg_vel_sigma)
+{
+  const double walk_var = leg_vel_sigma * leg_vel_sigma;
+  if (!(speed_thresh > 0.0) || !std::isfinite(speed_thresh)) {
+    return walk_var;
+  }
+  const double v_fwd = std::isfinite(vx_mean) ? vx_mean : 0.0;
+  const double osc = (std::isfinite(osc_vel_trace) && osc_vel_trace > 0.0) ? osc_vel_trace : 0.0;
+  const double w = (std::isfinite(omega_norm) && omega_norm > 0.0) ? omega_norm : 0.0;
+  const double r = (std::isfinite(lever_norm) && lever_norm > 0.0) ? lever_norm : 0.0;
+  const double lever_speed = w * r;
+  const double v_sq = v_fwd * v_fwd + osc + lever_speed * lever_speed;
+  const double thresh_sq = speed_thresh * speed_thresh;
+  return (v_sq / (v_sq + thresh_sq)) * walk_var;
+}
+
 /// The levelling measurement's sigma, unit-vector units (rad). It describes the 1 s specific-force
 /// mean itself — exact at rest, a gait floor while moving — and the Kalman gain, through the attitude
 /// covariance, decides how much of it to use where the LiDAR is weak. Who else constrains roll/pitch

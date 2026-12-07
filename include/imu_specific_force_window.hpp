@@ -56,6 +56,7 @@ struct SpecificForceWindowParams
   bool lin_accel_comp = false;   ///< windows under way are measured, with the legs' edges
   double reference = G_m_s2;     ///< m/s^2, the magnitude of the net force of a body that does not accelerate
   double acc_psd = 0.0;          ///< m^2/s^3, the accelerometer's white noise, largest axis
+  double gyr_psd = 0.0;          ///< rad^2/s, the gyroscope's white noise, largest axis (0 disables Fisher deferral)
 };
 
 /// What a window measured when it closed.
@@ -142,23 +143,24 @@ public:
     const Eigen::Vector3d mean_force = now_from_start * force_integral_ / duration_;
     out.bias_map = now_from_start * bias_integral_ / duration_;
     out.mean_rate = rate_integral_ / duration_;
-    // Unified kinematics, variance and magnitude gate across rest and motion: an all-static window
-    // starts at a resting edge even right after startup or an IMU gap; otherwise both boundary edges
-    // carry their measured body velocity and variance into the exact same Fundamental-Theorem-of-Calculus
-    // closure, with no binary static/moving mode split or discontinuous gate jump.
-    const SpecificForceEdge start = all_static_ ? restingEdge() : start_;
+    // Unified kinematics, variance and magnitude gate across rest and motion: when no starting edge has been
+    // recorded yet (startup or right after an IMU gap) an all-static window starts at rest; otherwise both boundary
+    // edges carry their continuous body velocity and variance into the exact same Fundamental-Theorem-of-Calculus
+    // closure, including the exact (1/3) * gyr_psd * T gyro random-walk variance over the integration span.
+    const SpecificForceEdge start = (!start_.valid && all_static_) ? restingEdge() : start_;
     if ((!all_static_ && !params.lin_accel_comp) || !start.valid || !end.valid) {
       return out;
     }
     const double static_var = params.noise_static * params.noise_static;
     const double white = params.acc_psd / (G_m_s2 * G_m_s2 * duration_);
+    const double gyro_var = params.gyr_psd > 0.0 ? (params.gyr_psd * duration_ / 3.0) : 0.0;
     out.linear_acceleration = (end.velocity - now_from_start * start.velocity) / duration_;
     out.net_force = mean_force - out.linear_acceleration;
     const double scale = std::max(1.0, params.vel_sigma_scale);
     const double span = G_m_s2 * duration_;
     const double edge_var = (start.variance + end.variance) * scale * scale / (span * span);
-    out.variance = static_var + white + edge_var;
-    const double tolerance = params.accel_tol + kEdgeMagnitudeGateSigma * std::sqrt(edge_var);
+    out.variance = static_var + white + edge_var + gyro_var;
+    const double tolerance = params.accel_tol + kEdgeMagnitudeGateSigma * std::sqrt(edge_var + gyro_var);
     const double magnitude = out.net_force.norm();
     if (!(std::abs(magnitude - params.reference) <= tolerance * params.reference)) {
       return out;
@@ -168,13 +170,26 @@ public:
     return out;
   }
 
-  /// Once the window spans window_s, its measurement with the edge at its end; the next window starts at that edge,
-  /// so no sample is measured twice. Before then nothing, and the window goes on.
+  /// Once the window spans at least window_s AND (when gyr_psd > 0) reaches the continuous Fisher-information-rate
+  /// optimum d/dT [T * sigma_win^2(T)] >= 0 (edge_var <= noise_static^2 + (2/3) * gyr_psd * T), closes and returns
+  /// its measurement; the next window starts at `end` so no sample is used twice. At rest (edge_var ~ 0) this closes
+  /// immediately at window_s; under motion it extends smoothly until interior FTC velocity cancellation balances
+  /// gyro random walk, with zero binary static/moving switch.
   std::optional<SpecificForceClosure>
   closeIfComplete(double window_s, const SpecificForceEdge & end, const SpecificForceWindowParams & params)
   {
     if (!complete(window_s)) {
       return std::nullopt;
+    }
+    const SpecificForceEdge start = (!start_.valid && all_static_) ? restingEdge() : start_;
+    if (params.gyr_psd > 0.0 && start.valid && end.valid && (all_static_ || params.lin_accel_comp)) {
+      const double scale = std::max(1.0, params.vel_sigma_scale);
+      const double span = G_m_s2 * duration_;
+      const double edge_var = (start.variance + end.variance) * scale * scale / (span * span);
+      const double rate_floor = params.noise_static * params.noise_static + (2.0 / 3.0) * params.gyr_psd * duration_;
+      if (edge_var > rate_floor) {
+        return std::nullopt;
+      }
     }
     const SpecificForceClosure closure = evaluateClosure(end, params);
     restart(end);

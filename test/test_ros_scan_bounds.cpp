@@ -102,7 +102,12 @@ constexpr std::size_t kPreparedEvidenceCapacity = 64;
 constexpr std::size_t kModelEvidenceCapacity = 128;
 constexpr std::size_t kOdomEvidenceCapacity = 256;
 constexpr std::size_t kTargetEvidenceCapacity = 3;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+// Instrumented single-threaded 100k-point scans legitimately exceed 60 s under ASan+UBSan+bounds-strict.
+constexpr double kTargetWaitSeconds = 180.0;
+#else
 constexpr double kTargetWaitSeconds = 60.0;
+#endif
 
 struct TargetEvidence
 {

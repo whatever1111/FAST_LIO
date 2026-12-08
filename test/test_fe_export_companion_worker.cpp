@@ -1893,7 +1893,7 @@ TEST(CompanionWorkerRouteATest, P2_02_Oracle1SamePriorFlippedWheelSignMatchesExa
 // Covers: (1) dt = 0 with suboptimal gain K = 0.5 (Astra's exact counterexample: P_LL=P_LB=P_BB=M_L=M_B=1 ->
 // P_LB == 1.00, minEig(P_rep - P_true) >= -1e-14, Frame 3 tight LiDAR == 1.00, M_L carries M_B back);
 // (2) dt = 2.0 s OU decay rho = exp(-2/5) with optimal K = 0.5 -> P_LL = P_LB = M_L = (1+rho)/2 exact,
-// Frame 3 tight LiDAR == 1.00 and M_L == rho exact;
+// Frame 3 tight LiDAR has Cov(e_L, e_L - e_B) = P_LL - P_LB = 0 -> K_L = 0 -> P_LL == M_L == (1+rho)/2 exact;
 // (3) past-pin PassiveColumnReplay carrying mPin across the wheel step to < 1e-14.
 TEST(CompanionWorkerRouteATest, P0_01_YoungAnchorGaitCrossCovarianceAndPastPinReplayExact)
 {
@@ -1988,7 +1988,9 @@ TEST(CompanionWorkerRouteATest, P0_01_YoungAnchorGaitCrossCovarianceAndPastPinRe
     const double varRel12True = (eRel12 * distCov * eRel12.transpose())(0, 0);
     EXPECT_NEAR(rel12.sigmaStoch(0, 0), varRel12True, 1e-14);
 
-    // Frame 3: tight LiDAR registration against anchorSlot -> variance MUST stay 1.00 (never 0.75) and M_L -> rho!
+    // Frame 3: tight LiDAR registration against anchorSlot -> Cov(e_L, e_L - e_B) = P_LL - P_LB == 0, so
+    // optimal Schmidt-Kalman gain K_L -> 0 and posterior variance stays (1 + rho) / 2 (1.00 at dt = 0, never
+    // collapsing to uncorrelated P_LB = 0 variance (1 + rho) / (3 + rho))!
     lio_slam_core::CollectiveSkfUpdate<6, kDim> lidarSolve;
     {
       fast_lio::ScanBorrowLease lease = producer.worker.acquireScanBorrow();
@@ -2034,7 +2036,7 @@ TEST(CompanionWorkerRouteATest, P0_01_YoungAnchorGaitCrossCovarianceAndPastPinRe
     }
     const auto & st3 = producer.worker.companion().storage();
     const double p3True = (eLiveTrue * distCov * eLiveTrue.transpose())(0, 0);
-    EXPECT_NEAR(p3True, 1.0, 1e-10);
+    EXPECT_NEAR(p3True, 0.5 * (1.0 + rho), 1e-10);
     EXPECT_NEAR(st3.pLl()(0, 0), p3True, 1e-12);
     EXPECT_NEAR(st3.mL()(0, 0), (eLiveTrue * distCov * xi2.transpose())(0, 0), 1e-12);
   }

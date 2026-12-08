@@ -895,11 +895,12 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
     out.thetaInnovation.setZero();
     return false;
   }
-  const Eigen::Matrix<double, LiveDim, Eigen::Dynamic, Eigen::ColMajor, LiveDim, kMaxTheta> live =
-    transport * prior.liveTheta;
+  Eigen::Matrix<double, LiveDim, Eigen::Dynamic, Eigen::ColMajor, LiveDim, kMaxTheta> live(LiveDim, dTheta);
+  live.noalias() = transport * prior.liveTheta;
   Eigen::Matrix<double, ActiveDim, Eigen::Dynamic, Eigen::ColMajor, ActiveDim, kMaxTheta> observed =
     live.template topRows<ActiveDim>();
   observed.template topRows<6>() += prior.poseTheta;
+  out.deltaTheta.resize(ActiveDim, dTheta);
   out.deltaTheta.noalias() = statistic.modes * observed;
   constexpr int kVelCol = LiveDim == 23 ? 12 : 6;
   if constexpr (LiveDim >= kVelCol + 3)
@@ -912,8 +913,8 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
     out.thetaInnovation.setZero();
     return false;
   }
-  const Eigen::Matrix<double, Eigen::Dynamic, ActiveDim, Eigen::ColMajor, kMaxTheta, ActiveDim> spread =
-    prior.thetaCov * out.deltaTheta.transpose();
+  Eigen::Matrix<double, Eigen::Dynamic, ActiveDim, Eigen::ColMajor, kMaxTheta, ActiveDim> spread(dTheta, ActiveDim);
+  spread.noalias() = prior.thetaCov * out.deltaTheta.transpose();
   out.thetaCross.noalias() = live * spread;
   out.thetaInnovation.noalias() = out.deltaTheta * spread;
   out.thetaInnovation = (0.5 * (out.thetaInnovation + out.thetaInnovation.transpose())).eval();

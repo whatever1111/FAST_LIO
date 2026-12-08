@@ -701,7 +701,8 @@ private:
   bool followFilter(const CompanionFeed & feed)
   {
     if (!feed.afterSeed) {
-      if (!companion_.predictImu(feed.imu)) {
+      const bool zeroImuSubsteps = feed.imu.substeps.empty() && feed.imu.tStartNs == companion_.liveStateStampNs();
+      if (!zeroImuSubsteps && !companion_.predictImu(feed.imu)) {
         return false;
       }
       if (feed.hasPreStep && !companion_.onLiveJosephStep(feed.preTransition,

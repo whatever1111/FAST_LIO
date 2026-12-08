@@ -1023,14 +1023,16 @@ void prepareOneShotPreEpochDecoupling(const fe::FixedMapSkfCompanion * companion
   const bool decouple_live_in_lidar = (decouple_pre_epoch || lidar_reacq_will_fire) && live_pending;
   const bool scale_current_anchors = decouple_live_in_lidar || (deskew != nullptr && deskew->pre_step_decoupled_live);
   prior.needsLivePreEpochDecoupling = decouple_live_in_lidar;
-  if (!any_pre_epoch && !scale_current_anchors) {
+  if (!decouple_pre_epoch && !scale_current_anchors) {
     return;
   }
   for (Eigen::Index r = 0; r < hits; ++r) {
     const auto * rec_r = companion->keyframeManager().anchorRecord(slots[static_cast<std::size_t>(r)]);
     const bool pre_r = rec_r != nullptr && rec_r->bornExportEpoch < cur_epoch;
     if (pre_r) {
-      prior.liveAnchor.middleCols<fe::kPoseTangentDim>(fe::kPoseTangentDim * r).setZero();
+      if (decouple_pre_epoch) {
+        prior.liveAnchor.middleCols<fe::kPoseTangentDim>(fe::kPoseTangentDim * r).setZero();
+      }
     } else if (scale_current_anchors) {
       prior.liveAnchor.middleCols<fe::kPoseTangentDim>(fe::kPoseTangentDim * r) *= 2.0;
     }
@@ -1040,7 +1042,9 @@ void prepareOneShotPreEpochDecoupling(const fe::FixedMapSkfCompanion * companion
       auto blk =
         prior.anchor.block<fe::kPoseTangentDim, fe::kPoseTangentDim>(fe::kPoseTangentDim * r, fe::kPoseTangentDim * c);
       if (pre_r != pre_c) {
-        blk.setZero();
+        if (decouple_pre_epoch) {
+          blk.setZero();
+        }
       } else if ((pre_r && decouple_pre_epoch) || (!pre_r && scale_current_anchors)) {
         blk *= 2.0;
       }

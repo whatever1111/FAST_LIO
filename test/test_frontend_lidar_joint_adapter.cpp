@@ -142,6 +142,7 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
   ep.qOdomBase = Eigen::Quaterniond::Identity();
   ep.construction = fe::EndpointConstruction::kCommittedFeScan;
   const fe::Row6xLiveMatrix fBase = fast_lio::exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd fBaseCol = fBase;
   const Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
   ASSERT_TRUE(companion.initialize(cfg,
                                    fast_lio::exportLiveBlock(kf->get_P()),
@@ -317,16 +318,22 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
     liveB = fast_lio::exportLiveTheta(postB);
     liveXi = fast_lio::exportLiveXi(postXi);
     ASSERT_TRUE(companion.onLiveJosephStep(liveA, liveQ, liveB, &liveXi, rec.post_xi_decay));
+    ep.stamp.ns = 100000000LL + 100000000LL * static_cast<std::int64_t>(frameIdx + 1);
+    ASSERT_TRUE(companion.onScanCommitted(ep, fBaseCol, lBase));
   };
 
-  // Warmup at both 16 and 4 hits so every scratch reaches its high-water mark.
-  runFrame(0, 16);
-  runFrame(1, 4);
+  // Warmup every checkpoint/replay ring slot at the 16-hit high-water mark plus one 4-hit frame so all
+  // ring and witness scratch buffers reach steady-state capacity.
+  for (int w = 0; w < static_cast<int>(fe::kCheckpointRingCapacity); ++w) {
+    runFrame(w, 16);
+  }
+  runFrame(static_cast<int>(fe::kCheckpointRingCapacity), 4);
 
   std::size_t allocations = 0;
   anchor_allocations = &allocations;
+  const int baseFrame = static_cast<int>(fe::kCheckpointRingCapacity) + 1;
   for (int i = 0; i < 20; ++i) {
-    runFrame(i + 2, (i % 2 == 0) ? 16 : 4);
+    runFrame(baseFrame + i, (i % 2 == 0) ? 16 : 4);
   }
   anchor_allocations = nullptr;
 

@@ -1120,24 +1120,27 @@ TEST(SpatialKeyframeWitness, OpticalLeverUsesFixedDeskewRotationNotIterateRotati
   scan->body[0].y = 50.0f;
   scan->body[0].z = 50.0f;
   scan->body[0].curvature = 0.0f;
-  // Indices 1..15: R_i * (0, -1, 1) = (1, 0, 1), patch around x in [-0.3, 0.3], y in [-0.3, 0.3], z = 1.0 ->
-  // use patch center shifted by choosing q = (-1.0, -0.05*(i-8), 1.0) + Delta_p = (1, 0, 0) -> p' = (0, -0.05*(i-8),
-  // 1), R_i * p' = (0.05*(i-8), 0, 1) on the patch, and for i=1 with q=(-1, -0.2, 1): Let's also set R_0 = I, Delta_p =
-  // (1, 0, 0), p' = (0, -0.1, 1) -> q = p' - R_0^T Delta_p = (-1, -0.1, 1), R_i * p' = (0.1, 0, 1.0) on patch (n =
-  // +e_z, R_i^T n = e_z), exact opticalLever = q x e_z = (-0.1, +1.0, 0) (vs buggy p' - R_i^T Delta_p = (0, +0.9, 1) ->
-  // (0.9, 0, 0)!).
+  // Indices 1..15: p' = (0, -0.2, 1.0), world = R_i * p' + pos = (10.2, 0, 1.0) on the flat z = 1.0 patch,
+  // with Delta_p = (0.2, 0, 0) and fixed R_0 = I:
+  // - True fixed-R_0 lever: q = p' - R_0^T Delta_p = (-0.2, -0.2, 1.0) -> opticalLever = q x e_z = (-0.2, +0.2, 0)
+  //   (||opticalLever||^2 = 0.08 > 0 -> non-zero gyro deskew score noise!).
+  // - Buggy iterate-R_i lever: q_bug = p' - R_i^T Delta_p = (0, -0.2, 1.0) - (0, -0.2, 0) = (0, 0, 1.0) ->
+  //   opticalLever_bug = (0, 0, 1) x e_z = (0, 0, 0) (collapses gyro deskew score noise to zero!).
   for (int i = 1; i < kTotal; ++i) {
     scan->body[i].x = 0.0f;
-    scan->body[i].y = -0.1f;
+    scan->body[i].y = -0.2f;
     scan->body[i].z = 1.0f;
     scan->body[i].curvature = 50.0f;  // t = 0.5 of 0.1 s scan -> non-zero gyro deskew weight!
-    worldDisp[i] = Eigen::Vector3d(1.0, 0.0, 0.0);
+    worldDisp[i] = Eigen::Vector3d(0.2, 0.0, 0.0);
   }
 
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::CalibrationHistory zeroCal =
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::CalibrationHistory::Zero();
   lio_slam_core::LidarDeskewUpdate deskewUpdate;
   deskewUpdate.duration = 0.1;
   deskewUpdate.gyro_psd = 1.0;
   deskewUpdate.accel_psd = 0.0;
+  deskewUpdate.live_calibration = &zeroCal;
   deskewUpdate.point_world_displacement = &worldDisp;
   deskewUpdate.deskew_rot_end = Eigen::Matrix3d::Identity();
   deskewUpdate.has_deskew_rot_end = true;
@@ -1149,11 +1152,17 @@ TEST(SpatialKeyframeWitness, OpticalLeverUsesFixedDeskewRotationNotIterateRotati
   scan->evaluate(st, data);
   ASSERT_TRUE(data.valid);
   ASSERT_EQ(scan->effective, kTotal - 1);
-  // With fixed R_0 = I, q = (-1, -0.1, 1), n_body = R_i^T e_z = e_z, opticalLever = q x e_z = (-0.1, +1.0, 0).
-  // The gyro deskew score noise in shared(3..5, 3..5) MUST have dominant energy along the Y rotational axis
-  // (opticalLever_y^2 = 1.0 >> opticalLever_x^2 = 0.01), whereas buggy R_i^T Delta_p puts it on X!
-  const Eigen::Matrix3d gyroNoise = deskewUpdate.shared.block<3, 3>(3, 3);
-  EXPECT_GT(gyroNoise(1, 1), 10.0 * gyroNoise(0, 0));
+  const Eigen::Matrix3d gyroNoiseFixedR0 = deskewUpdate.shared.block<3, 3>(3, 3);
+  EXPECT_GT(gyroNoiseFixedR0(0, 0), 1000.0);
+
+  // Control check: passing iterate rotation R_i in place of fixed R_0 collapses opticalLever to zero.
+  lio_slam_core::LidarDeskewUpdate iterateRotDeskew = deskewUpdate;
+  iterateRotDeskew.deskew_rot_end = R_i;
+  scan->measurement.setDeskewUpdate(&iterateRotDeskew);
+  scan->evaluate(st, data);
+  ASSERT_TRUE(data.valid);
+  const Eigen::Matrix3d gyroNoiseIterateRi = iterateRotDeskew.shared.block<3, 3>(3, 3);
+  EXPECT_LT(gyroNoiseIterateRi.cwiseAbs().maxCoeff(), 1e-12);
   scan->measurement.setDeskewUpdate(nullptr);
 }
 
@@ -1204,7 +1213,7 @@ TEST(SpatialKeyframeWitness, ReconfiguringToNoLedgerZeroesStaleLidarThetaPrior)
   EXPECT_NEAR(kf.thetaCovariance()(6, 6), 0.05, 1e-15);
 
   kf.setLidarThetaCovariance(Filter::LidarThetaCovariance::Zero());
-  EXPECT_TRUE(kf.thetaCovariance().topLeftCorner<7, 7>().isZero(0.0));
+  EXPECT_TRUE((kf.thetaCovariance().topLeftCorner<7, 7>().isZero(0.0)));
   EXPECT_TRUE((kf.thetaCovariance().bottomRightCorner<6, 6>() - Eigen::Matrix<double, 6, 6>::Identity()).isZero(0.0));
 }
 
@@ -1383,6 +1392,11 @@ WITNESS_ORACLE_NOINLINE void runPostReset200ScanOracleRegime(bool wheelBeforeFir
     nextCol++;
     E_live.col(13) *= rho0;
     E_anchor1.col(13) *= rho0;
+    ASSERT_TRUE(companion.onLiveJosephStep(fe::LiveStateMatrix::Identity(18, 18),
+                                           fe::LiveStateMatrix::Zero(18, 18),
+                                           fe::LiveThetaMatrix::Zero(18, 13),
+                                           nullptr,
+                                           rho0));
     E_live.leftCols(nextCol) = wReacq.transition * E_live.leftCols(nextCol);
     E_live.col(7) -= wReacq.gain * sWheel(0) * thetaSqrt(7);
     E_live.col(10) -= wReacq.gain * sWheel(3) * thetaSqrt(10);
@@ -1532,23 +1546,25 @@ WITNESS_ORACLE_NOINLINE void runPostReset200ScanOracleRegime(bool wheelBeforeFir
     const bool decoupleLive = (decouplePre || lidarReacq) && deskew.reset_live_decouple_pending;
     prior.hasPreEpochAnchor = anyPreEpoch;
     prior.needsLivePreEpochDecoupling = decoupleLive;
-    if (anyPreEpoch || decoupleLive) {
+    if (decouplePre || decoupleLive) {
       for (Eigen::Index r = 0; r < hits; ++r) {
         const bool preR =
           companion.keyframeManager().anchorRecord(hitSlots[static_cast<std::size_t>(r)])->bornExportEpoch <
           companion.exportEpoch();
-        if (preR)
-          prior.liveAnchor.middleCols<6>(6 * r).setZero();
-        else if (decoupleLive)
+        if (preR) {
+          if (decouplePre)
+            prior.liveAnchor.middleCols<6>(6 * r).setZero();
+        } else if (decoupleLive)
           prior.liveAnchor.middleCols<6>(6 * r) *= 2.0;
         for (Eigen::Index c = r; c < hits; ++c) {
           const bool preC =
             companion.keyframeManager().anchorRecord(hitSlots[static_cast<std::size_t>(c)])->bornExportEpoch <
             companion.exportEpoch();
           auto blk = prior.anchor.block<6, 6>(6 * r, 6 * c);
-          if (preR != preC)
-            blk.setZero();
-          else if ((preR && decouplePre) || (!preR && decoupleLive))
+          if (preR != preC) {
+            if (decouplePre)
+              blk.setZero();
+          } else if ((preR && decouplePre) || (!preR && decoupleLive))
             blk *= 2.0;
         }
       }
@@ -1576,9 +1592,7 @@ WITNESS_ORACLE_NOINLINE void runPostReset200ScanOracleRegime(bool wheelBeforeFir
     for (int m = 0; m < 6; ++m)
       E_live.col(nextCol++) = -lu.gain.col(m);
 
-    // Mirror LiDAR witness into Companion (including post-reacquire scale sync).
-    companion.applyResetPartitionScales(
-      kf.effectiveLidarThetaScale(), kf.effectiveWheelThetaScale(), kf.effectiveXiScale());
+    // Mirror LiDAR witness into Companion.
     fe::LidarUpdateWitness lw;
     lw.aTop18 = exportLiveBlock(lu.aTop18);
     lw.aTop18(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
@@ -1604,8 +1618,6 @@ WITNESS_ORACLE_NOINLINE void runPostReset200ScanOracleRegime(bool wheelBeforeFir
       E_live.col(13) -= wStep.gain * sWheel(6);
       E_live.col(nextCol++) = -wStep.gain * std::sqrt(rWheel(0, 0));
 
-      companion.applyResetPartitionScales(
-        kf.effectiveLidarThetaScale(), kf.effectiveWheelThetaScale(), kf.effectiveXiScale());
       Cov preT, preQ, postT, postQ;
       Filter::CalibrationHistory preTh, postTh;
       Filter::XiCross preXi, postXi;

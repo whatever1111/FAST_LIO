@@ -2443,7 +2443,7 @@ TEST(ImuSpecificForceWindow, SixtyScanSharedFeedbackAndFusedStaticClosureStayTig
 
     E_dep.leftCols(cols) = disc.phi * E_dep.leftCols(cols);
     const Eigen::MatrixXd qRoot = squareRoot(disc.qd);
-    E_dep.middleCols(cols, kStateDim) = qRoot;
+    E_dep.middleCols<kStateDim>(cols) = qRoot.leftCols<kStateDim>();
     cols += kStateDim;
 
     // LiDAR deskew shared feedback on pose/rot (no direct ba feedback) + contracting pose transition.
@@ -2520,9 +2520,21 @@ TEST(ImuSpecificForceWindow, SixtyScanSharedFeedbackAndFusedStaticClosureStayTig
   // Fused 5-row closure keeps P_ba tight (< 4.2e-5 vs sequential double-split > 1.5e-4!).
   EXPECT_LT(fused.get_P()(kAccelBias, kAccelBias), 4.2e-5);
 
+  const auto psdRoot2 = [](const Eigen::Matrix2d & m) {
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(0.5 * (m + m.transpose()));
+    return (eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.0).cwiseSqrt().asDiagonal() *
+            eig.eigenvectors().transpose())
+      .eval();
+  };
+  const auto psdRoot3 = [](const Eigen::Matrix3d & m) {
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(0.5 * (m + m.transpose()));
+    return (eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.0).cwiseSqrt().asDiagonal() *
+            eig.eigenvectors().transpose())
+      .eval();
+  };
   const Eigen::MatrixXd depRoot = squareRoot(G_true);
-  const Eigen::MatrixXd gravRoot = squareRoot(closure.shared_noise).leftCols<2>();
-  const Eigen::MatrixXd rateRoot = squareRoot(closure.rate_noise).leftCols<3>();
+  const Eigen::Matrix2d gravRoot = psdRoot2(closure.shared_noise);
+  const Eigen::Matrix3d rateRoot = psdRoot3(closure.rate_noise);
   const std::array<Correlation, 4> correlations{
     Correlation::kNone, Correlation::kAlong, Correlation::kAgainst, Correlation::kOblique};
   for (const Correlation gc : correlations) {

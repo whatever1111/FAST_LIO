@@ -355,8 +355,9 @@ TEST(VelocityAssignment, ALegReleaseIsTheLegsVelocityAsAStepOfTheError)
 // The legs' lever term reads gyro samples the filter's prediction took too: the new velocity's error F e + E c, c of
 // covariance C_c, is correlated with the filter's error e through its IMU-driven part d, Cov(d) <= G, alone. The
 // assignment takes the split covariance intersection's step, P+ = F (P + G) F^T + Q + S S^T + 2 E C_c E^T, and G the
-// bound 2 F G F^T + 2 E C_c E^T: whatever the correlation of c with d, as much along it as it can be, against it or
-// none, the claim and the bound are no smaller than the error's covariance and its driven part's.
+// Hilbert Cauchy-Schwarz bound (1 + b/a) F G F^T + (1 + a/b) E C_c E^T under the physical unit metric W_unit: whatever
+// the correlation of c with d, as much along it as it can be, against it or none, the claim and the bound are no
+// smaller than the error's covariance and its driven part's.
 TEST(VelocityAssignment, ALegReleaseWhoseGyroTheFilterTookIsBoundedThroughG)
 {
   const SpecificForceEdge leg = legEdge();
@@ -381,7 +382,23 @@ TEST(VelocityAssignment, ALegReleaseWhoseGyroTheFilterTookIsBoundedThroughG)
   const Cov claimed_stochastic = F * (prior + G) * F.transpose() + Q + S.rightCols<3>() * S.rightCols<3>().transpose() +
                                  2.0 * E * a.shared * E.transpose();
   const Cov claimed_total = claimed_stochastic + S.leftCols<6>() * S.leftCols<6>().transpose();
-  const Cov bound = 2.0 * F * G * F.transpose() + 2.0 * E * a.shared * E.transpose();
+  const auto unitMetricNorm = [](const Cov & m) {
+    double sum = 0.0;
+    for (int i = 0; i < 23; ++i) {
+      if (m(i, i) > 0.0) {
+        const double w = ((i >= 3 && i < 9) || (i >= 15 && i < 18) || i >= 21) ? 100.0 : 1.0;
+        sum += w * m(i, i);
+      }
+    }
+    return std::sqrt(sum);
+  };
+  const Cov carried_pred = 0.5 * (F * G * F.transpose() + (F * G * F.transpose()).transpose());
+  const Cov shared_meas = 0.5 * (E * a.shared * E.transpose() + (E * a.shared * E.transpose()).transpose());
+  const double norm_pred = unitMetricNorm(carried_pred);
+  const double norm_meas = unitMetricNorm(shared_meas);
+  const Cov bound =
+    0.5 * (((1.0 + norm_meas / norm_pred) * carried_pred + (1.0 + norm_pred / norm_meas) * shared_meas) +
+           ((1.0 + norm_meas / norm_pred) * carried_pred + (1.0 + norm_pred / norm_meas) * shared_meas).transpose());
   const double scale = claimed_total.cwiseAbs().maxCoeff();
   ASSERT_NE(filter.calibrationHistory(), nullptr);
   EXPECT_TRUE(filter.calibrationHistory()->leftCols<7>().isZero(0.0));
@@ -487,17 +504,18 @@ TEST(VelocityAssignment, ScanHoleClampPropagatesReferenceVelocityRigidErrorAndSt
   ref_j(0, 7) = 1.0;
   const Eigen::Matrix3d ref_cov = 0.04 * Eigen::Matrix3d::Identity();
 
-  const VelocityAssignment clamp =
-    fast_lio::clampedVelocityAssignment(vel, ref, kDvMax, kSigma, &ref_j, &ref_cov);
+  const VelocityAssignment clamp = fast_lio::clampedVelocityAssignment(vel, ref, kDvMax, kSigma, &ref_j, &ref_cov);
   ASSERT_EQ(clamp.kind, VelocityAssignment::Kind::kLinear);
-  EXPECT_NEAR(clamp.rows(0, kVel), 0.0, 1e-15);  // radial direction is saturated (D_xx == 0)
-  EXPECT_NEAR(clamp.ref_theta(0, 7), 1.0, 1e-15);     // (I - D) * ref_j carries full radial rigid sensitivity
+  EXPECT_NEAR(clamp.rows(0, kVel), 0.0, 1e-15);    // radial direction is saturated (D_xx == 0)
+  EXPECT_NEAR(clamp.ref_theta(0, 7), 1.0, 1e-15);  // (I - D) * ref_j carries full radial rigid sensitivity
 
   // Numerical directional derivative when both v and r shift by common perturbation eps * e_x.
   constexpr double kEps = 1e-6;
   const Eigen::Vector3d d_common(kEps, 0.0, 0.0);
-  const Eigen::Vector3d v_plus = fast_lio::clampedVelocityAssignment(vel + d_common, ref + d_common, kDvMax, kSigma).velocity;
-  const Eigen::Vector3d v_minus = fast_lio::clampedVelocityAssignment(vel - d_common, ref - d_common, kDvMax, kSigma).velocity;
+  const Eigen::Vector3d v_plus =
+    fast_lio::clampedVelocityAssignment(vel + d_common, ref + d_common, kDvMax, kSigma).velocity;
+  const Eigen::Vector3d v_minus =
+    fast_lio::clampedVelocityAssignment(vel - d_common, ref - d_common, kDvMax, kSigma).velocity;
   const double num_deriv_x = (v_plus.x() - v_minus.x()) / (2.0 * kEps);
   EXPECT_NEAR(num_deriv_x, 1.0, 1e-10);
 

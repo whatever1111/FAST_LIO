@@ -335,13 +335,14 @@ public:
         mB_.middleRows<kPoseTangentDim>(poseOffset(sB)) *= xiDecay;
       }
     }
-    pLlPredictScratch_.noalias() = fL * pLl_;
-    pLl_.noalias() = pLlPredictScratch_ * fL.transpose() + qL;
-    mLPredictScratch_.noalias() = fL * mL_;
+    pLlPredictScratch_.noalias() = fL.lazyProduct(pLl_);
+    pLl_.noalias() = pLlPredictScratch_.lazyProduct(fL.transpose());
+    pLl_ += qL;
+    mLPredictScratch_.noalias() = fL.lazyProduct(mL_);
     if (hasBXi) {
-      pLl_.noalias() += mLPredictScratch_ * bXi->transpose();
-      pLl_.noalias() += (*bXi) * mLPredictScratch_.transpose();
-      pLl_.noalias() += (*bXi) * bXi->transpose();
+      pLl_.noalias() += mLPredictScratch_.lazyProduct(bXi->transpose());
+      pLl_.noalias() += bXi->lazyProduct(mLPredictScratch_.transpose());
+      pLl_.noalias() += bXi->lazyProduct(bXi->transpose());
     }
     pLlPredictScratch_ = 0.5 * (pLl_ + pLl_.transpose());
     pLl_ = pLlPredictScratch_;
@@ -355,14 +356,14 @@ public:
         activeIn.middleCols<kPoseTangentDim>(poseOffset(c)) =
           pLb_.middleCols<kPoseTangentDim>(poseOffset(activeSlots_[c]));
       }
-      activeOut.noalias() = fL * activeIn;
+      activeOut.noalias() = fL.lazyProduct(activeIn);
       if (hasBXi) {
         auto mBAct = mBActScratch_.leftCols(actDim);
         for (int c = 0; c < mAct; ++c) {
           mBAct.middleCols<kPoseTangentDim>(poseOffset(c)) =
             mB_.middleRows<kPoseTangentDim>(poseOffset(activeSlots_[c])).transpose();
         }
-        activeOut.noalias() += (*bXi) * mBAct;
+        activeOut.noalias() += bXi->lazyProduct(mBAct);
       }
       for (int c = 0; c < mAct; ++c) {
         pLb_.middleCols<kPoseTangentDim>(poseOffset(activeSlots_[c])) =
@@ -376,7 +377,7 @@ public:
     mL_ = mLPredictScratch_;
 
     if (dTheta_ > 0) {
-      jLPredictScratch_.noalias() = fL * jL_;
+      jLPredictScratch_.noalias() = fL.lazyProduct(jL_);
       jL_.noalias() = jLPredictScratch_ + bTheta;
     }
     return true;
@@ -434,9 +435,9 @@ public:
         pLActIn.middleCols<kPoseTangentDim>(poseOffset(c)) =
           pLb_.block<kLiveUpdateDim, kPoseTangentDim>(0, poseOffset(activeSlots_[c]));
       }
-      pLActOut.noalias() = aTop18 * pLActIn;
+      pLActOut.noalias() = aTop18.lazyProduct(pLActIn);
 
-      // 3. Strip-mined gather of P_{H, active} in tiles of B_hit = 32 + single Eigen FP64 dgemm per tile.
+      // 3. Strip-mined gather of P_{H, active} in tiles of B_hit = 32 + zero-allocation lazy product per tile.
       for (int rBase = 0; rBase < kHit; rBase += kGatherTileAnchors) {
         const int bCnt = std::min(kGatherTileAnchors, kHit - rBase);
         const Eigen::Index tileRows = poseOffset(bCnt);
@@ -449,7 +450,7 @@ public:
           }
         }
         const auto wTile = wTop18.middleCols(poseOffset(rBase), tileRows);
-        pLActOut.noalias() -= wTile * gTile;
+        pLActOut.noalias() -= wTile.lazyProduct(gTile);
       }
 
       // 4. Scatter updated top-18 rows back to P_LB; rows 18..dX_ untouched (K_tilt == 0).

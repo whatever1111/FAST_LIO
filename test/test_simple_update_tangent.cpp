@@ -2949,7 +2949,9 @@ TEST(StartupAndReacquireOracles, StartupSeedToScan0AndWheelReacquireAvoidFalseBi
   EXPECT_FALSE(model.filter.isResetLiveDecouplePending());
   EXPECT_TRUE(model.filter.linearStepsUntouched());
 
-  // Scan 0 [1.0, 1.1]: continuous boundary -> credible == true -> P_ba stays at init + 2 * step (no 2x/5.5x jump!).
+  // Scan 0 [1.0, 1.1]: continuous boundary -> credible == true -> P_ba only takes step-sized boundary overlap
+  // (process + (4 - 1) * head = 4 * step on a single-substep scan -> init + 2 * predict + 4 * split = init + 6 * step,
+  // zero 2x/5.5x init_P jump!).
   boundary.observe(1050000000LL);
   boundary.observe(1100000000LL);
   model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
@@ -2961,13 +2963,13 @@ TEST(StartupAndReacquireOracles, StartupSeedToScan0AndWheelReacquireAvoidFalseBi
   model.scan = lio_slam_core::LidarDeskewUpdate{};
   model.prior.deskew = &model.scan;
   model.scan.process = model.filter.beginLidarImuSources(seedStepQ, seedStepQ, seedStepQ, true, credible0);
-  EXPECT_NEAR(model.scan.process(kBaZ, kBaZ), 2.0 * kStepBaVar, 1e-16);
+  EXPECT_NEAR(model.scan.process(kBaZ, kBaZ), 4.0 * kStepBaVar, 1e-16);
   model.equations.G(0, 0) = 100.0;
   model.scan.shared(0, 0) = 1e-3;
   model.scan.tail_shared(0, 0) = 1e-3;
   model.scan.has_shared = true;
   model.close();
-  EXPECT_NEAR(model.filter.get_P()(kBaZ, kBaZ), kInitBaVar + 4.0 * kStepBaVar, 1e-13);
+  EXPECT_NEAR(model.filter.get_P()(kBaZ, kBaZ), kInitBaVar + 6.0 * kStepBaVar, 1e-13);
 
   // Scan 0 wheel update: earliest = 1.05 > seed boundary 1.00 -> selects fresh newer window, NOT init_P!
   Eigen::Matrix<double, 1, 23> hWheel = Eigen::Matrix<double, 1, 23>::Zero();

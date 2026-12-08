@@ -2151,8 +2151,10 @@ private:
     if (data.keyframes && data.keyframes->thetaCov.cols() == kConsiderThetaCols) {
       // J+ = reset (J_iter - K Delta). Delta includes the hit anchors' signed
       // responses as well as the direct extrinsic, time-offset, and wheel columns.
-      calibration_history_.noalias() =
-        reset * (update_transport_ * data.keyframes->liveTheta - update.gain * update.deltaTheta);
+      CalibrationHistory carried_cal;
+      carried_cal.noalias() = update_transport_ * data.keyframes->liveTheta;
+      carried_cal.noalias() -= update.gain * update.deltaTheta;
+      calibration_history_.noalias() = reset * carried_cal;
       calibration_active_ = !calibration_history_.isZero(scalar_type(0));
       calibration_known_ = true;
       calibration_started_ = true;
@@ -3025,9 +3027,10 @@ private:
 public:
   // Non-iterated EKF update with full-width H matrix (for velocity/external observations).
   // H: (m x n) Jacobian over full state, r: (m x 1) residual, R_diag: (m x 1) diagonal noise variances.
-  void update_simple(const Eigen::Matrix<scalar_type, Eigen::Dynamic, n> & H,
-                     const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & r,
-                     const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & R_diag,
+  template<typename DerivedH, typename DerivedR, typename DerivedDiag>
+  void update_simple(const Eigen::MatrixBase<DerivedH> & H,
+                     const Eigen::MatrixBase<DerivedR> & r,
+                     const Eigen::MatrixBase<DerivedDiag> & R_diag,
                      UpdateDiagnostics * diagnostics = nullptr)
   {
     update_simple_consider(H, r, R_diag, vectorized_state::Ones(), diagnostics);
@@ -3037,13 +3040,14 @@ public:
   // a state the measurement corrects, 0 for one whose uncertainty it only takes into account. The innovation
   // covariance is the full H P H^T + R either way, and the covariance takes the Joseph step of the gain that was
   // applied, so a considered state keeps its estimate and its variance while its correlations follow the others.
-  void update_simple_consider(const Eigen::Matrix<scalar_type, Eigen::Dynamic, n> & H,
-                              const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & r,
-                              const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1> & R_diag,
+  template<typename DerivedH, typename DerivedR, typename DerivedDiag>
+  void update_simple_consider(const Eigen::MatrixBase<DerivedH> & H,
+                              const Eigen::MatrixBase<DerivedR> & r,
+                              const Eigen::MatrixBase<DerivedDiag> & R_diag,
                               const vectorized_state & gain_rows,
                               UpdateDiagnostics * diagnostics = nullptr)
   {
-    int m = H.rows();
+    const int m = static_cast<int>(H.rows());
     if (diagnostics != nullptr) {
       *diagnostics = UpdateDiagnostics();
       diagnostics->valid = true;
@@ -3051,7 +3055,7 @@ public:
       diagnostics->iterations = 1;
       diagnostics->measurement_dim = m;
       diagnostics->residual_norm = r.norm();
-      diagnostics->weighted_residual_squared = (r.array().square() / R_diag.array()).sum();
+      diagnostics->weighted_residual_squared = (r.derived().array().square() / R_diag.derived().array()).sum();
       diagnostics->covariance_diag_before = P_.diagonal();
     }
     const cov prior_total = totalCovariance();
@@ -3060,14 +3064,21 @@ public:
     cov step_transition;
     cov step_q;
     if (m <= n) {
+      using StackRows = Eigen::Matrix<scalar_type, Eigen::Dynamic, n, 0, n, n>;
       using StackSquare = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, n, n>;
       using StackGain = Eigen::Matrix<scalar_type, n, Eigen::Dynamic, 0, n, n>;
+      StackRows hp(m, n);
+      hp.noalias() = H * prior_total;
       StackSquare S(m, m);
-      S.noalias() = H * prior_total * H.transpose();
+      S.noalias() = hp * H.transpose();
       for (int i = 0; i < m; i++)
         S(i, i) += R_diag(i);
+      const StackSquare S_inv = S.inverse();
+      StackGain K_raw(n, m);
+      K_raw.noalias() = hp.transpose() * S_inv;
       StackGain K(n, m);
-      K.noalias() = gain_rows.asDiagonal() * (prior_total * H.transpose() * S.inverse());
+      for (int col = 0; col < m; ++col)
+        K.col(col) = gain_rows.cwiseProduct(K_raw.col(col));
       dx.noalias() = K * r;
       if (diagnostics != nullptr) {
         diagnostics->last_dx = dx;
@@ -3083,7 +3094,10 @@ public:
       reset_gain.noalias() = reset * K;
       step_transition = reset;
       step_transition.noalias() -= reset_gain * H;
-      step_q.noalias() = reset_gain * R_diag.asDiagonal() * reset_gain.transpose();
+      StackGain weighted_gain(n, m);
+      for (int col = 0; col < m; ++col)
+        weighted_gain.col(col) = reset_gain.col(col) * R_diag(col);
+      step_q.noalias() = weighted_gain * reset_gain.transpose();
     } else {
       Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> S = H * prior_total * H.transpose();
       for (int i = 0; i < m; i++)

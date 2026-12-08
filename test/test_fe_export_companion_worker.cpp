@@ -1131,7 +1131,7 @@ CompanionConfig routeA13Config(bool ledgerPresent)
   wheelRigid.colOffset = kWheelThetaOffset;
   wheelRigid.colDim = kWheelThetaCols;
   wheelRigid.calibrationRef = makeUnitWheelCalibrationRef();
-  wheelRigid.relationship = SourceRelationship::kKnown;
+  wheelRigid.relationship = SourceRelationship::kProvenIndependent;
   cfg.thetaLayout.push_back(wheelRigid);
 
   cfg.thetaCols = kRouteA13Cols;
@@ -1753,6 +1753,324 @@ TEST(CompanionWorkerRouteATest, Oracle5ThirteenColumnPairwiseCsvMatchesSynthesiz
     const Eigen::MatrixXd attitude = given.jTheta.bottomRows<3>();
     EXPECT_LT(relativeError(row.upper(kScal), attitude * (*prior) * attitude.transpose()), 1e-13);
   }
+}
+
+// Astra P2-02 regression: same prior e_2^- = w_0 + eta_2 (phiSign = +1) with flipped wheel direct term (wheelS = +1),
+// giving D = 2, K = (q + 2)/(q + 4), and Frame 2 relative variance 4 K^2 + q (1 - K)^2 (= 1.60 at q = 1.0), plus
+// exact Frame 3 posterior match under finite LiDAR noise R_L = 0.25.
+TEST(CompanionWorkerRouteATest, P2_02_Oracle1SamePriorFlippedWheelSignMatchesExactPosterior)
+{
+  constexpr double kQ = 1.0;
+  constexpr double kSigma3Sq = 0.5;
+  constexpr double kFiniteLidarVar = 0.25;
+  constexpr double kFiniteInfo = 1.0 / kFiniteLidarVar;
+  const Eigen::Matrix<double, kRouteA13Cols, kRouteA13Cols> thetaCov = routeAThetaPrior13(false);
+  const lio_slam_core::ThetaLedgerProvider ledgerProvider{lio_slam_core::ThetaLedgerConfig{}};
+
+  // Independent disturbances [w_0, eta_2, eta_3, n_L].
+  Eigen::Matrix4d disturbanceCov = Eigen::Matrix4d::Zero();
+  disturbanceCov(0, 0) = 1.0;
+  disturbanceCov(1, 1) = kQ;
+  disturbanceCov(2, 2) = kSigma3Sq;
+  disturbanceCov(3, 3) = kFiniteLidarVar;
+
+  Producer producer(false, routeA13Config(false));
+  Eigen::RowVector4d eLiveTrue(1.0, 0.0, 0.0, 0.0);
+  const Eigen::RowVector4d eAnchorTrue = eLiveTrue;
+  {
+    auto seed = producer.worker.acquireFeed(CompanionFeedKind::kSeed);
+    fillRestScan(*seed, 1, 0);
+    seed->livePLl.setZero(kDim, kDim);
+    seed->resetJL.setZero(kDim, kRouteA13Cols);
+    seed->resetJL(0, kWheelThetaOffset) = 1.0;
+    seed->prepareWriteTheta(kRouteA13Cols);
+    producer.worker.submit(std::move(seed));
+  }
+  const CompanionRequest pin1 = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(1));
+  ASSERT_EQ(pin1.pin.error, PinError::kNone);
+  const auto * batch = producer.worker.companion().keyframeManager().lookupWriteBatchShortCov({1, 1, 2});
+  ASSERT_NE(batch, nullptr);
+  const std::uint16_t anchorSlot = batch->anchorSlot;
+
+  // Frame 2: same prior e_2^- = +w_0 + eta_2 (phiSign = +1), flipped wheel sign S = +1 -> D = 2, K = (q+2)/(q+4) = 0.6.
+  const Eigen::RowVector4d e2MinusTrue = eLiveTrue + Eigen::RowVector4d(0.0, 1.0, 0.0, 0.0);
+  constexpr double kWheelS = 1.0;
+  constexpr double kD = 1.0 + kWheelS;
+  constexpr double kWheel = (kQ + 1.0 * kD) / (kQ + kD * kD);
+  ASSERT_NEAR(kWheel, 0.6, 1e-15);
+  {
+    auto feed = producer.worker.acquireFeed(CompanionFeedKind::kScan);
+    fillRestScan(*feed, 2, 0);
+    feed->mapWrite = false;
+    for (auto & sub : feed->imu.substeps) {
+      sub.phiStep.setIdentity(kDim, kDim);
+      sub.qStep.setZero(kDim, kDim);
+      sub.qStep(0, 0) = kQ / static_cast<double>(feed->imu.substeps.size());
+      sub.bThetaStep.setZero(kDim, kRouteA13Cols);
+    }
+    feed->hasPostStep = true;
+    feed->postTransition = LiveStateMatrix::Identity(kDim, kDim);
+    feed->postTransition(0, 0) = 1.0 - kWheel;
+    feed->postNoise = LiveStateMatrix::Zero(kDim, kDim);
+    feed->postTheta = LiveThetaMatrix::Zero(kDim, kRouteA13Cols);
+    feed->postTheta(0, kWheelThetaOffset) = -kWheel * kWheelS;
+    producer.worker.submit(std::move(feed));
+    eLiveTrue = (1.0 - kWheel) * e2MinusTrue - kWheel * Eigen::RowVector4d(kWheelS, 0.0, 0.0, 0.0);
+  }
+  {
+    const RelativeEvidenceV2 rel12 = producer.toCurrent(pin1.pin.receipt.pinHandleId).evidence;
+    ASSERT_EQ(rel12.availability, Availability::kAvailable);
+    const auto prior12 = ledgerProvider.priorFor(rel12);
+    ASSERT_TRUE(prior12.has_value());
+    const SynthesizedRelativeCovariance synth12 = synthesizeRelativeCovariance(rel12, *prior12);
+    ASSERT_TRUE(synth12.admissible);
+    const Eigen::RowVector4d eRelTrue = eLiveTrue - eAnchorTrue;
+    const double varRelTrue = (eRelTrue * disturbanceCov * eRelTrue.transpose())(0, 0);
+    EXPECT_NEAR(varRelTrue, 1.60, 1e-15);
+    EXPECT_NEAR(synth12.sigmaTotalUpper(0, 0), 1.60, 1e-14);
+  }
+
+  // Frame 3: finite LiDAR noise R_L = 0.25 against kappa_a -> exact match to true posterior.
+  const Eigen::RowVector4d e3MinusTrue = eLiveTrue + Eigen::RowVector4d(0.0, 0.0, 1.0, 0.0);
+  lio_slam_core::CollectiveSkfUpdate<6, kDim> lidarSolve;
+  {
+    fast_lio::ScanBorrowLease lease = producer.worker.acquireScanBorrow();
+    ASSERT_NE(lease.companion(), nullptr);
+    const auto & st = lease.companion()->storage();
+    const Eigen::Index aOff = SkfPackedUpperStorage::poseOffset(anchorSlot);
+    SkfPackedUpperStorage::Matrix18d p3Minus = st.pLl();
+    p3Minus(0, 0) += kSigma3Sq;
+
+    lio_slam_core::HitKeyframePrior prior;
+    prior.gamma.assign(1, Matrix6d::Identity());
+    prior.liveAnchor = st.pLb().middleCols<kPoseTangentDim>(aOff);
+    prior.anchor = st.getBbBlock(anchorSlot, anchorSlot);
+    prior.thetaCov = thetaCov;
+    prior.liveTheta = st.jL();
+    prior.poseTheta = Eigen::MatrixXd::Zero(kPoseTangentDim, kRouteA13Cols);
+    prior.anchorTheta = st.jB().middleRows<kPoseTangentDim>(aOff);
+
+    lio_slam_core::SaturatedLidarNormalEquations<6> eq;
+    eq.G.setZero();
+    eq.G(0, 0) = kFiniteInfo;
+    eq.b.setZero();
+    eq.hit_slots.assign(1, anchorSlot);
+    eq.slot_G.assign(1, eq.G);
+
+    const SkfPackedUpperStorage::Matrix18d identity = SkfPackedUpperStorage::Matrix18d::Identity();
+    lio_slam_core::solveCollectiveGain(p3Minus, prior, eq, identity, nullptr, lidarSolve);
+    lio_slam_core::closeCollectiveWitness(identity, lidarSolve);
+    lease.release();
+
+    auto feed = producer.worker.acquireFeed(CompanionFeedKind::kScan);
+    fillRestScan(*feed, 3, 0);
+    feed->mapWrite = false;
+    for (auto & sub : feed->imu.substeps) {
+      sub.phiStep.setIdentity(kDim, kDim);
+      sub.qStep.setZero(kDim, kDim);
+      sub.qStep(0, 0) = kSigma3Sq / static_cast<double>(feed->imu.substeps.size());
+      sub.bThetaStep.setZero(kDim, kRouteA13Cols);
+    }
+    feed->hasLidarUpdate = true;
+    feed->lidarUpdate.aTop18 = lidarSolve.aTop18;
+    feed->lidarUpdate.qKTop18 = lidarSolve.qKTop18;
+    feed->lidarUpdate.hitSlots.assign(1, anchorSlot);
+    feed->prepareWitnessGain(1);
+    feed->lidarUpdate.wTop18 = lidarSolve.wTop18.leftCols<kPoseTangentDim>();
+    feed->prepareWitnessTheta(kRouteA13Cols);
+    producer.worker.submit(std::move(feed));
+
+    const double kX = lidarSolve.kActive(0, 0);
+    eLiveTrue = (1.0 - kX) * e3MinusTrue + kX * eAnchorTrue - kX * Eigen::RowVector4d(0.0, 0.0, 0.0, 1.0);
+  }
+  const auto & st3 = producer.worker.companion().storage();
+  const double p3RepTotal = st3.pLl()(0, 0) + (st3.jL().row(0) * thetaCov * st3.jL().row(0).transpose())(0, 0);
+  const double p3True = (eLiveTrue * disturbanceCov * eLiveTrue.transpose())(0, 0);
+  EXPECT_LT(std::abs(p3RepTotal - p3True), 1e-14);
+}
+
+// Astra P0-01 regression: young anchor sharing a 3D Gauss-Markov (OU) gait bias xi with the live state.
+// Covers: (1) dt = 0 with suboptimal gain K = 0.5 (Astra's exact counterexample: P_LL=P_LB=P_BB=M_L=M_B=1 ->
+// P_LB == 1.00, minEig(P_rep - P_true) >= -1e-14, Frame 3 tight LiDAR == 1.00, M_L carries M_B back);
+// (2) dt = 2.0 s OU decay rho = exp(-2/5) with optimal K = 0.5 -> P_LL = P_LB = M_L = (1+rho)/2 exact,
+// Frame 3 tight LiDAR == 1.00 and M_L == rho exact;
+// (3) past-pin PassiveColumnReplay carrying mPin across the wheel step to < 1e-14.
+TEST(CompanionWorkerRouteATest, P0_01_YoungAnchorGaitCrossCovarianceAndPastPinReplayExact)
+{
+  constexpr double kTightLidarVar = 1e-12;
+  constexpr double kTightInfo = 1.0 / kTightLidarVar;
+  const Eigen::Matrix<double, kRouteA13Cols, kRouteA13Cols> thetaCov = routeAThetaPrior13(false);
+
+  for (const double dtSec : {0.0, 2.0}) {
+    SCOPED_TRACE(::testing::Message() << "dtSec=" << dtSec);
+    const double rho = gaitBiasDecay(dtSec);
+    const double innovStd = std::sqrt(std::max(0.0, 1.0 - rho * rho));
+
+    // Independent unit disturbances [xi_0, zeta_innov, n_L].
+    Eigen::Matrix3d distCov = Eigen::Matrix3d::Zero();
+    distCov(0, 0) = 1.0;
+    distCov(1, 1) = 1.0;
+    distCov(2, 2) = kTightLidarVar;
+
+    Producer producer(false, routeA13Config(false));
+    Eigen::RowVector3d eLiveTrue(1.0, 0.0, 0.0);
+    const Eigen::RowVector3d eAnchorTrue = eLiveTrue;
+    {
+      auto seed = producer.worker.acquireFeed(CompanionFeedKind::kSeed);
+      fillRestScan(*seed, 1, 0);
+      seed->livePLl.setZero(kDim, kDim);
+      seed->livePLl(0, 0) = 1.0;
+      seed->resetJL.setZero(kDim, kRouteA13Cols);
+      seed->hasResetML = true;
+      seed->resetML = LiveXiMatrix::Zero(kDim, kGaitBiasDim);
+      seed->resetML(0, 0) = 1.0;
+      seed->prepareWriteTheta(kRouteA13Cols);
+      producer.worker.submit(std::move(seed));
+    }
+    const auto * batch = producer.worker.companion().keyframeManager().lookupWriteBatchShortCov({1, 1, 2});
+    ASSERT_NE(batch, nullptr);
+    const std::uint16_t anchorSlot = batch->anchorSlot;
+    const Eigen::Index aOff = SkfPackedUpperStorage::poseOffset(anchorSlot);
+    ASSERT_DOUBLE_EQ(producer.worker.companion().storage().mB()(aOff, 0), 1.0);
+
+    // Frame 2: wheel update r = e_L - xi_2 (H = 1, S_xi = -1) with K = 0.5 -> A = 0.5, B_xi = +0.5.
+    const Eigen::RowVector3d xi2(rho, innovStd, 0.0);
+    constexpr double kGain = 0.5;
+    {
+      auto feed = producer.worker.acquireFeed(CompanionFeedKind::kScan);
+      fillRestScan(*feed, 2, 0);
+      feed->mapWrite = false;
+      // Put zero IMU dt so all OU decay enters cleanly via postXiDecay = rho.
+      feed->imu.substeps.clear();
+      feed->hasPostStep = true;
+      feed->postTransition = LiveStateMatrix::Identity(kDim, kDim);
+      feed->postTransition(0, 0) = 1.0 - kGain;
+      feed->postNoise = LiveStateMatrix::Zero(kDim, kDim);
+      feed->postTheta = LiveThetaMatrix::Zero(kDim, kRouteA13Cols);
+      feed->hasPostXi = true;
+      feed->postXi = LiveXiMatrix::Zero(kDim, kGaitBiasDim);
+      feed->postXi(0, 0) = kGain;  // -K * S_xi = -0.5 * (-1) = +0.5
+      feed->postXiDecay = rho;
+      producer.worker.submit(std::move(feed));
+      eLiveTrue = (1.0 - kGain) * eLiveTrue + kGain * xi2;
+    }
+
+    // Check Frame 2 exact joint covariance (P_LL, P_LB, P_BB) and gait cross-cov (M_L, M_B).
+    {
+      const auto & st = producer.worker.companion().storage();
+      Eigen::Matrix2d jointRep;
+      jointRep(0, 0) = st.pLl()(0, 0);
+      jointRep(0, 1) = st.pLb()(0, aOff);
+      jointRep(1, 0) = st.pLb()(0, aOff);
+      jointRep(1, 1) = st.getBbBlock(anchorSlot, anchorSlot)(0, 0);
+
+      Eigen::Matrix<double, 2, 3> eJoint;
+      eJoint.row(0) = eLiveTrue;
+      eJoint.row(1) = eAnchorTrue;
+      const Eigen::Matrix2d jointTrue = eJoint * distCov * eJoint.transpose();
+      const double expectedHalf = 0.5 * (1.0 + rho);
+      EXPECT_NEAR(jointRep(0, 0), expectedHalf, 1e-14);
+      EXPECT_NEAR(jointRep(0, 1), expectedHalf, 1e-14);
+      EXPECT_NEAR(jointRep(1, 1), 1.0, 1e-14);
+      EXPECT_NEAR(st.mL()(0, 0), expectedHalf, 1e-14);
+      EXPECT_NEAR(st.mB()(aOff, 0), rho, 1e-14);
+      const Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(jointRep - jointTrue);
+      EXPECT_GE(eig.eigenvalues().minCoeff(), -1e-14);
+      EXPECT_LT((jointRep - jointTrue).cwiseAbs().maxCoeff(), 1e-14);
+    }
+
+    // Past-pin at Frame 1 AFTER Frame 2 must replay mPin across Frame 2's postXi step and match live-pin exactly!
+    const CompanionRequest pastPin1 = producer.pin(kBackendConsumer, ConsumerRole::kGraphBackend, scanStampNs(1));
+    ASSERT_EQ(pastPin1.pin.error, PinError::kNone);
+    const RelativeEvidenceV2 rel12 = producer.toCurrent(pastPin1.pin.receipt.pinHandleId).evidence;
+    ASSERT_EQ(rel12.availability, Availability::kAvailable);
+    const Eigen::RowVector3d eRel12 = eLiveTrue - eAnchorTrue;
+    const double varRel12True = (eRel12 * distCov * eRel12.transpose())(0, 0);
+    EXPECT_NEAR(rel12.sigmaStoch(0, 0), varRel12True, 1e-14);
+
+    // Frame 3: tight LiDAR registration against anchorSlot -> variance MUST stay 1.00 (never 0.75) and M_L -> rho!
+    lio_slam_core::CollectiveSkfUpdate<6, kDim> lidarSolve;
+    {
+      fast_lio::ScanBorrowLease lease = producer.worker.acquireScanBorrow();
+      ASSERT_NE(lease.companion(), nullptr);
+      const auto & st = lease.companion()->storage();
+      lio_slam_core::HitKeyframePrior prior;
+      prior.gamma.assign(1, Matrix6d::Identity());
+      prior.liveAnchor = st.pLb().middleCols<kPoseTangentDim>(aOff);
+      prior.anchor = st.getBbBlock(anchorSlot, anchorSlot);
+      prior.thetaCov = thetaCov;
+      prior.liveTheta = st.jL();
+      prior.poseTheta = Eigen::MatrixXd::Zero(kPoseTangentDim, kRouteA13Cols);
+      prior.anchorTheta = st.jB().middleRows<kPoseTangentDim>(aOff);
+      prior.anchorXi = st.mB().middleRows<kPoseTangentDim>(aOff);
+
+      lio_slam_core::SaturatedLidarNormalEquations<6> eq;
+      eq.G.setZero();
+      eq.G(0, 0) = kTightInfo;
+      eq.b.setZero();
+      eq.hit_slots.assign(1, anchorSlot);
+      eq.slot_G.assign(1, eq.G);
+
+      const SkfPackedUpperStorage::Matrix18d identity = SkfPackedUpperStorage::Matrix18d::Identity();
+      lio_slam_core::solveCollectiveGain(st.pLl(), prior, eq, identity, nullptr, lidarSolve);
+      lio_slam_core::closeCollectiveWitness(identity, lidarSolve);
+      lease.release();
+
+      auto feed = producer.worker.acquireFeed(CompanionFeedKind::kScan);
+      fillRestScan(*feed, 3, 0);
+      feed->mapWrite = false;
+      feed->imu.substeps.clear();
+      feed->hasLidarUpdate = true;
+      feed->lidarUpdate.aTop18 = lidarSolve.aTop18;
+      feed->lidarUpdate.qKTop18 = lidarSolve.qKTop18;
+      feed->lidarUpdate.hitSlots.assign(1, anchorSlot);
+      feed->prepareWitnessGain(1);
+      feed->lidarUpdate.wTop18 = lidarSolve.wTop18.leftCols<kPoseTangentDim>();
+      feed->prepareWitnessTheta(kRouteA13Cols);
+      producer.worker.submit(std::move(feed));
+
+      const double kX = lidarSolve.kActive(0, 0);
+      eLiveTrue = (1.0 - kX) * eLiveTrue + kX * eAnchorTrue - kX * Eigen::RowVector3d(0.0, 0.0, 1.0);
+    }
+    const auto & st3 = producer.worker.companion().storage();
+    const double p3True = (eLiveTrue * distCov * eLiveTrue.transpose())(0, 0);
+    EXPECT_NEAR(p3True, 1.0, 1e-10);
+    EXPECT_NEAR(st3.pLl()(0, 0), p3True, 1e-12);
+    EXPECT_NEAR(st3.mL()(0, 0), (eLiveTrue * distCov * xi2.transpose())(0, 0), 1e-12);
+  }
+}
+
+// Astra P1-07 & Carbon P2-2A-1 regression: with all 3 Route A groups active (LiDAR extrinsic + tau as kKnown,
+// wheel rigid as kProvenIndependent), ThetaLedgerProvider::priorFor weighs the 2 coupled LiDAR groups at 2x
+// and the independent wheel rigid group at exact 1.0x (I_6) — zero variance drift on cols 7..12.
+TEST(CompanionWorkerRouteATest, P1_07_ThreeActiveGroupsGiveExact2xLidarAnd1xWheelPrior)
+{
+  const CompanionConfig cfg = routeA13Config(true);
+  const auto ledger = calibrationLedger();
+  const lio_slam_core::ThetaLedgerProvider provider(ledger);
+
+  RelativeEvidenceV2 ev{};
+  ev.availability = Availability::kAvailable;
+  ev.thetaCols = cfg.thetaCols;
+  ev.thetaLayout = cfg.thetaLayout;
+  ev.jTheta = Eigen::MatrixXd::Constant(kPoseTangentDim, cfg.thetaCols, 0.25);
+
+  const std::optional<Eigen::MatrixXd> prior = provider.priorFor(ev);
+  ASSERT_TRUE(prior.has_value());
+  ASSERT_EQ(prior->rows(), kRouteA13Cols);
+  ASSERT_EQ(prior->cols(), kRouteA13Cols);
+
+  const double transVar = ledger.transSigmaM * ledger.transSigmaM;
+  const double rotRad = ledger.rotSigmaDeg * (M_PI / 180.0);
+  const double rotVar = rotRad * rotRad;
+  const double tauVar = ledger.tauSigmaS * ledger.tauSigmaS;
+
+  Eigen::Matrix<double, kRouteA13Cols, 1> expectedDiag;
+  expectedDiag << 2.0 * transVar, 2.0 * transVar, 2.0 * transVar, 2.0 * rotVar, 2.0 * rotVar, 2.0 * rotVar,
+    2.0 * tauVar, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0;
+
+  EXPECT_LT((prior->diagonal() - expectedDiag).cwiseAbs().maxCoeff(), 1e-18);
+  EXPECT_EQ((*prior - Eigen::MatrixXd(prior->diagonal().asDiagonal())).cwiseAbs().maxCoeff(), 0.0);
 }
 
 }  // namespace

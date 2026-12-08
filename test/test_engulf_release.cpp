@@ -378,10 +378,16 @@ TEST(VelocityAssignment, ALegReleaseWhoseGyroTheFilterTookIsBoundedThroughG)
   fast_lio::velocityStateTransform(a, F, Q, S);
   Eigen::Matrix<double, 23, 3> E = Eigen::Matrix<double, 23, 3>::Zero();
   E.middleRows<3>(kVel).setIdentity();
-  const Cov claimed = F * (prior + G) * F.transpose() + Q + S * S.transpose() + 2.0 * E * a.shared * E.transpose();
+  const Cov claimed_stochastic = F * (prior + G) * F.transpose() + Q + S.rightCols<3>() * S.rightCols<3>().transpose() +
+                                 2.0 * E * a.shared * E.transpose();
+  const Cov claimed_total = claimed_stochastic + S.leftCols<6>() * S.leftCols<6>().transpose();
   const Cov bound = 2.0 * F * G * F.transpose() + 2.0 * E * a.shared * E.transpose();
-  const double scale = claimed.cwiseAbs().maxCoeff();
-  EXPECT_LT((filter.get_P() - claimed).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  const double scale = claimed_total.cwiseAbs().maxCoeff();
+  ASSERT_NE(filter.calibrationHistory(), nullptr);
+  EXPECT_TRUE(filter.calibrationHistory()->leftCols<7>().isZero(0.0));
+  EXPECT_LT((filter.calibrationHistory()->rightCols<6>() - S.leftCols<6>()).cwiseAbs().maxCoeff(), 1e-15);
+  EXPECT_LT((filter.get_P() - claimed_stochastic).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  EXPECT_LT((filter.totalCovariance() - claimed_total).cwiseAbs().maxCoeff(), 1e-12 * scale);
   EXPECT_LT((window.dependentCovariance() - bound).cwiseAbs().maxCoeff(), 1e-12 * scale);
   EXPECT_TRUE(Eigen::Vector3d(filter.get_x().vel) == a.velocity);
 
@@ -399,8 +405,108 @@ TEST(VelocityAssignment, ALegReleaseWhoseGyroTheFilterTookIsBoundedThroughG)
     else
       driven.rightCols<3>() = E * shared_root;
     const Cov driven_cov = driven * driven.transpose();
-    const Cov truth = F * independent * F.transpose() + Q + S * S.transpose() + driven_cov;
-    EXPECT_GE(leastEigenvalue(filter.get_P() - truth), -1e-12 * scale) << sign;
+    const Cov truth_stochastic =
+      F * independent * F.transpose() + Q + S.rightCols<3>() * S.rightCols<3>().transpose() + driven_cov;
+    const Cov truth_total = truth_stochastic + S.leftCols<6>() * S.leftCols<6>().transpose();
+    EXPECT_GE(leastEigenvalue(filter.get_P() - truth_stochastic), -1e-12 * scale) << sign;
+    EXPECT_GE(leastEigenvalue(filter.totalCovariance() - truth_total), -1e-12 * scale) << sign;
     EXPECT_GE(leastEigenvalue(window.dependentCovariance() - driven_cov), -1e-12 * scale) << sign;
   }
+}
+
+TEST(VelocityAssignment, PreLidarClampAndLegReleaseRecordExact13DWitnessAndComposeRigidSensitivity)
+{
+  const Cov prior = correlatedCovariance(1e-3);
+  Filter filter = filterAt(Eigen::Vector3d(1.2, -0.4, 0.2), prior);
+  filter.restartLinearSteps();
+  ImuSpecificForceWindow window = windowWithNoise();
+
+  // Pre-LiDAR scan-hole clamp is recorded in the pre-LiDAR witness segment without breaking exactness.
+  const VelocityAssignment clamp =
+    fast_lio::clampedVelocityAssignment(Eigen::Vector3d(1.2, -0.4, 0.2), Eigen::Vector3d(0.1, 0.0, 0.0), 0.4, 0.15);
+  ASSERT_EQ(clamp.kind, VelocityAssignment::Kind::kLinear);
+  fast_lio::applyVelocityAssignment(filter, window, clamp, 1.0);
+  EXPECT_TRUE(filter.preLidarStepsExact());
+  EXPECT_TRUE(filter.hasPreLidarStep());
+  EXPECT_TRUE(filter.preLidarTheta().isZero(0.0));
+
+  // Follow with a kLeg velocity release and verify 13D calibration_history_ and totalCovariance() composition.
+  const SpecificForceEdge leg = legEdge();
+  const Eigen::Matrix3d R1 = yawRotation(25.0 * kDeg);
+  const auto dec1 = fast_lio::releaseVelocity(Eigen::Vector3d::Zero(), R1, leg, 0.05, true, legParams());
+  const VelocityAssignment rel1 = fast_lio::releaseVelocityAssignment(dec1, R1, leg);
+  fast_lio::applyVelocityAssignment(filter, window, rel1, 1.1);
+  ASSERT_NE(filter.calibrationHistory(), nullptr);
+  EXPECT_TRUE(filter.calibrationHistory()->leftCols<7>().isZero(0.0));
+  EXPECT_LT((filter.calibrationHistory()->block<3, 6>(kVel, 7) - rel1.persistent.leftCols<6>()).cwiseAbs().maxCoeff(),
+            1e-15);
+
+  // Carry velocity sensitivity into position via an exact prediction step, then release again after a 180 deg turn.
+  Cov phi = Cov::Identity();
+  phi.block<3, 3>(0, kVel) = 0.5 * Eigen::Matrix3d::Identity();
+  filter.predict_exact_step(filter.get_x(), phi, Cov::Zero());
+  const Eigen::Matrix<double, 3, 6> expected_pos_j = 0.5 * rel1.persistent.leftCols<6>();
+  EXPECT_LT((filter.calibrationHistory()->block<3, 6>(0, 7) - expected_pos_j).cwiseAbs().maxCoeff(), 1e-15);
+
+  const Eigen::Matrix3d R2 = R1 * yawRotation(M_PI);
+  const auto dec2 = fast_lio::releaseVelocity(Eigen::Vector3d::Zero(), R2, leg, 0.05, true, legParams());
+  const VelocityAssignment rel2 = fast_lio::releaseVelocityAssignment(dec2, R2, leg);
+  fast_lio::applyVelocityAssignment(filter, window, rel2, 10.0);
+  EXPECT_LT((filter.calibrationHistory()->block<3, 6>(0, 7) - expected_pos_j).cwiseAbs().maxCoeff(), 1e-15);
+  EXPECT_LT((filter.calibrationHistory()->block<3, 6>(kVel, 7) - rel2.persistent.leftCols<6>()).cwiseAbs().maxCoeff(),
+            1e-15);
+  const Cov expected_total = filter.get_P() + (*filter.calibrationHistory()) * filter.thetaCovariance() *
+                                                filter.calibrationHistory()->transpose();
+  EXPECT_LT((filter.totalCovariance() - expected_total).cwiseAbs().maxCoeff(), 1e-15);
+}
+
+// Astra P1-01 regression: when both current velocity v and previous-scan reference velocity r carry a common
+// unit wheel rigid error along the radial clamp direction (where D = dv+/dv has radial eigenvalue 0),
+// dv+ = D dv + (I - D) dr still carries (I - D) J_ref = 1.0 along the radial axis, plus reference stochastic cov.
+TEST(VelocityAssignment, ScanHoleClampPropagatesReferenceVelocityRigidErrorAndStochasticCov)
+{
+  const Eigen::Vector3d vel(1.0, 0.0, 0.0);
+  const Eigen::Vector3d ref(0.0, 0.0, 0.0);
+  constexpr double kDvMax = 0.2;
+  constexpr double kSigma = 0.1;
+
+  Filter filter = filterAt(vel, Cov::Zero());
+  filter.restartLinearSteps();
+  ImuSpecificForceWindow window;
+  window.reset();
+
+  // Seed a unit rigid wheel error on v_x (col 7) via an exact linear step so calibrationHistory()(kVel, 7) == 1.0.
+  Filter::CalibrationHistory b_seed = Filter::CalibrationHistory::Zero();
+  b_seed(kVel, 7) = 1.0;
+  filter.applyLinearStep(Cov::Identity(), Cov::Zero(), &b_seed);
+  ASSERT_NE(filter.calibrationHistory(), nullptr);
+  ASSERT_NEAR((*filter.calibrationHistory())(kVel, 7), 1.0, 1e-15);
+
+  // Reference velocity from the previous scan also carries the same unit rigid wheel error and stochastic cov.
+  Eigen::Matrix<double, 3, 13> ref_j = Eigen::Matrix<double, 3, 13>::Zero();
+  ref_j(0, 7) = 1.0;
+  const Eigen::Matrix3d ref_cov = 0.04 * Eigen::Matrix3d::Identity();
+
+  const VelocityAssignment clamp =
+    fast_lio::clampedVelocityAssignment(vel, ref, kDvMax, kSigma, &ref_j, &ref_cov);
+  ASSERT_EQ(clamp.kind, VelocityAssignment::Kind::kLinear);
+  EXPECT_NEAR(clamp.rows(0, kVel), 0.0, 1e-15);  // radial direction is saturated (D_xx == 0)
+  EXPECT_NEAR(clamp.ref_theta(0, 7), 1.0, 1e-15);     // (I - D) * ref_j carries full radial rigid sensitivity
+
+  // Numerical directional derivative when both v and r shift by common perturbation eps * e_x.
+  constexpr double kEps = 1e-6;
+  const Eigen::Vector3d d_common(kEps, 0.0, 0.0);
+  const Eigen::Vector3d v_plus = fast_lio::clampedVelocityAssignment(vel + d_common, ref + d_common, kDvMax, kSigma).velocity;
+  const Eigen::Vector3d v_minus = fast_lio::clampedVelocityAssignment(vel - d_common, ref - d_common, kDvMax, kSigma).velocity;
+  const double num_deriv_x = (v_plus.x() - v_minus.x()) / (2.0 * kEps);
+  EXPECT_NEAR(num_deriv_x, 1.0, 1e-10);
+
+  fast_lio::applyVelocityAssignment(filter, window, clamp, 1.0);
+  ASSERT_NE(filter.calibrationHistory(), nullptr);
+  EXPECT_NEAR((*filter.calibrationHistory())(kVel, 7), 1.0, 1e-14);
+  const double total_var_x = filter.totalCovariance()(kVel, kVel);
+  // Radial total variance must dominate unit wheel error (1.0) + reference stochastic (0.04) + clamp protection.
+  EXPECT_GE(total_var_x, 1.04 + kSigma * kSigma * 0.5);
+  EXPECT_TRUE(filter.preLidarStepsExact());
+  EXPECT_NEAR(filter.preLidarTheta()(kVel, 7), 1.0, 1e-14);
 }

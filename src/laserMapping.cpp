@@ -270,6 +270,15 @@ int rp_consider_indefinite = 0;   // considered scans whose prior P had a negati
 // Scan-hole guard state (FrontendParams::guard_hole_en describes the guard).
 double hole_last_scan_end = -1.0;
 V3D hole_vel_pre = V3D::Zero();
+Eigen::Matrix<double, 3, fast_lio::kConsiderThetaCols> hole_vel_pre_j =
+  Eigen::Matrix<double, 3, fast_lio::kConsiderThetaCols>::Zero();
+Eigen::Matrix3d hole_vel_pre_cov = Eigen::Matrix3d::Zero();
+bool hole_vel_pre_has_err = false;
+// Pre-allocated state scratch buffers to keep scan hotpaths free of state_ikfom vector allocations.
+state_ikfom state_before_update_scratch_;
+state_ikfom wheel_state_before_scratch_;
+state_ikfom hold_state_scratch_;
+state_ikfom planar_state_before_scratch_;
 // Static hold (ZUPT): while degraded there are no correspondences to bound the
 // iEKF, so it runs on IMU propagation alone. Measured on dog 2 (2026-09-04):
 // 9 s of effct=0 cost 3.9 m of Z and 1.4 m/s of phantom velocity, and the front
@@ -3405,7 +3414,7 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
   odomAftMapped.pose.pose.orientation.w = pose[6];
   // One verdict for every encoding of this scan: the covariance inflation, the flags and the typed observation.
   const auto & anchor_health = final.health;
-  auto P = kf.get_P();
+  const auto P = kf.totalCovariance();
   odomAftMapped.pose.covariance = fast_lio::makeOdomCovariance(P.block<6, 6>(0, 0), anchor_health.effective_degraded);
   // Front-end health side-channel (Plan C) — written BEFORE the publish so it is
   // same-scan. The twist covariance was always zero here and has no other
@@ -3640,10 +3649,11 @@ namespace
 /// translation unit's.
 void measurementModel(void * context, state_ikfom & state, esekfom::dyn_share_datastruct<double> & data)
 {
-  // inputs.prior_covariance binds to the filter's own matrix only while get_P() returns exactly that type.
+  // inputs.prior_covariance binds to the filter's own covariance type (including rigid calibration variance).
   static_assert(std::is_same<decltype(kf.get_P()), const fast_lio::PriorCovariance &>::value,
                 "PriorCovariance must be the filter's covariance type");
-  const fast_lio::MeasurementInputs inputs{kf.get_P(),
+  const fast_lio::PriorCovariance total_prior = kf.totalCovariance();
+  const fast_lio::MeasurementInputs inputs{total_prior,
                                            ikdtree,
                                            *feats_down_body,
                                            *feats_down_world,
@@ -3791,6 +3801,10 @@ public:
 
     fill(epsi, epsi + 23, 0.001);
     kf.init_dyn_share_context(get_f, df_dx, df_dw, measurementModel, &measurement_, startup.num_max_iterations, epsi);
+    state_before_update_scratch_ = kf.get_x();
+    wheel_state_before_scratch_ = kf.get_x();
+    hold_state_scratch_ = kf.get_x();
+    planar_state_before_scratch_ = kf.get_x();
 #ifdef FASTLIO_TEST_HOOKS
     effective_locals_for_test.matrix("derived:extrinsic_and_noise:Lidar_T_wrt_IMU", Lidar_T_wrt_IMU);
     effective_locals_for_test.matrix("derived:extrinsic_and_noise:Lidar_R_wrt_IMU", Lidar_R_wrt_IMU);
@@ -4130,6 +4144,7 @@ private:
   }
 
   fast_lio::ScanImuBoundary lidar_imu_boundary_;
+  std::vector<Eigen::Vector3d> point_world_displacement_;
   static std::optional<std::int64_t> laterImuStamp(std::optional<std::int64_t> a, std::optional<std::int64_t> b)
   {
     return a && b ? std::optional<std::int64_t>(std::max(*a, *b)) : (a ? a : b);
@@ -4182,7 +4197,7 @@ private:
     // accumulated before a filter correction changed the bias estimate.
     model.slip_phi0 = p.wheel_slip_phi0 + model.forward_imu.dot(kf.get_x().ba) / fast_lio::kSlipGravity;
     model.forward_bias_psd = model.forward_imu.cwiseAbs2().dot(p_imu->cov_bias_acc);
-    model.sigma_mount = fast_lio::LegEdgeModel{}.mount_sigma;
+    model.sigma_mount = p.wheel_mount_sigma;
     model.slip_window_s = p.wheel_slip_fx_window_s;
     model.sigma_vx_floor = p.wheel_vel_noise_vx;
     model.sigma_vz = p.wheel_vel_noise_vz;
@@ -4190,7 +4205,9 @@ private:
     model.edge_sigma = p.gravity_align_leg_vel_sigma;
     model.sigma_vy = p.wheel_vel_noise_vy;
     model.lever_arm = p.wheel_lever_arm;
-    const state_ikfom st = kf.get_x();
+    const state_ikfom & st = kf.get_x();
+    if (p.kalman_channel_diag_en)
+      wheel_state_before_scratch_ = st;
     fast_lio::WheelStep step = wheel_speed_.step(ring,
                                                  lidar_end_time,
                                                  angular,
@@ -4199,7 +4216,7 @@ private:
                                                  st.bg,
                                                  p.R_robot_to_imu,
                                                  model,
-                                                 kf.get_P(),
+                                                 kf.totalCovariance(),
                                                  edge_samples_.imu_ns,
                                                  true);
     if (step.measurement) {
@@ -4207,7 +4224,7 @@ private:
       EkfUpdateDiagnostics wheelDiagnostics;
       Eigen::Matrix<double, 23, 23> wheelCovarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
       if (p.kalman_channel_diag_en)
-        wheelCovarianceBefore = kf.get_P();
+        wheelCovarianceBefore = kf.totalCovariance();
       const auto rows =
         fast_lio::wheelSplitRows(*step.measurement, *ring.fit, model, step.phi.value_or(0.0), step.phi_variance);
       using Filter = std::decay_t<decltype(kf)>;
@@ -4231,7 +4248,8 @@ private:
                                                correction,
                                                &wheelDiagnostics,
                                                &rows.persistent,
-                                               &rows.shared);
+                                               &rows.shared,
+                                               lidar_end_time);
       wheel_speed_.finishNativeStep(step, accepted);
       if (!accepted) {
         RCLCPP_INFO(get_logger(), "%s", fast_lio::wheelLine(lidar_end_time, step, wheel_speed_.counts()).c_str());
@@ -4251,7 +4269,7 @@ private:
       state_point = kf.get_x();  // re-read corrected state
       if (p.kalman_channel_diag_en) {
         writeKalmanChannel("wheel",
-                           st,
+                           wheel_state_before_scratch_,
                            state_point,
                            wheelCovarianceBefore,
                            wheelDiagnostics,
@@ -4720,6 +4738,7 @@ private:
     record.value("wheel_slip_phi0", params_.values().wheel_slip_phi0);
     record.value("wheel_slip_fx_window_s", params_.values().wheel_slip_fx_window_s);
     record.value("wheel_lever_sigma", params_.values().wheel_lever_sigma);
+    record.value("wheel_mount_sigma", params_.values().wheel_mount_sigma);
   }
   void effectiveDiagnosticsForTest(fast_lio_test::EffectiveRecorder & record)
   {
@@ -5758,8 +5777,19 @@ private:
     setup.clockDomain = frontend_clock_domain;
     setup.offlineStep = fast_lio::offlineStepRequested();
     const fast_lio::FrontendParams::CalibrationLedger & ledger = p.fe_calibration_ledger;
-    if (ledger.present && !p.extrinsic_est_en)
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::LidarThetaCovariance lidar_cov =
+      esekfom::esekf<state_ikfom, 12, input_ikfom>::LidarThetaCovariance::Zero();
+    if (ledger.present && !p.extrinsic_est_en) {
       setup.fixedExtrinsicLedger = {true, ledger.ref_tag, ledger.trans_m, ledger.rot_deg, ledger.tau_s};
+      constexpr double kDegToRad = M_PI / 180.0;
+      const double trans_var = ledger.trans_m * ledger.trans_m;
+      const double rot_rad = ledger.rot_deg * kDegToRad;
+      const double rot_var = rot_rad * rot_rad;
+      lidar_cov.block<3, 3>(0, 0).diagonal().setConstant(trans_var);
+      lidar_cov.block<3, 3>(3, 3).diagonal().setConstant(rot_var);
+      lidar_cov(6, 6) = ledger.tau_s * ledger.tau_s;
+    }
+    kf.setLidarThetaCovariance(lidar_cov);
     setup.extrinsicEstimated = p.extrinsic_est_en;
     if (p.kalman_channel_diag_en)
       setup.pairwiseDiagnosticsFile = kalmanDiagnosticFile("pairwise_1s_cov.csv");
@@ -5773,6 +5803,7 @@ private:
     fast_lio::PublishedFilterState filter;
     filter.covariance = &kf.get_P();
     filter.calibrationHistory = kf.calibrationHistory();
+    filter.gaitBiasCross = &kf.gaitBiasCross();
     filter.rotationOdom = state_point.rot;
     filter.velocityOdom = state_point.vel;
     filter.angularVelocityBody = p_imu->lastDeskewAngularVelocity();
@@ -5865,17 +5896,34 @@ private:
     scan.reanchorDegraded = reanchorDegraded;
     scan.odomFlags = final.reference.legacyFlags;
     // The filter's record of the scan's covariance steps goes with the scan; the next record starts here.
+    fast_lio::PublishedCovarianceSteps::Covariance preTransition;
+    fast_lio::PublishedCovarianceSteps::Covariance preNoise;
+    fast_lio::PublishedCovarianceSteps::Sensitivity preTheta;
+    fast_lio::PublishedCovarianceSteps::XiCross preXi;
     fast_lio::PublishedCovarianceSteps::Covariance postTransition;
     fast_lio::PublishedCovarianceSteps::Covariance postNoise;
-    const auto record = kf.takeLinearSteps(postTransition, postNoise);
+    fast_lio::PublishedCovarianceSteps::Sensitivity postTheta;
+    fast_lio::PublishedCovarianceSteps::XiCross postXi;
+    const auto record = kf.takeLinearSteps(
+      preTransition, preNoise, preTheta, postTransition, postNoise, postTheta, &preXi, &postXi);
     scan.filter = exportFilterState();
     scan.filter.imuSteps = &p_imu->exportSubsteps();
     scan.filter.steps.exact = record.exact;
+    if (record.pre_stepped) {
+      scan.filter.steps.preTransition = &preTransition;
+      scan.filter.steps.preNoise = &preNoise;
+      scan.filter.steps.preTheta = &preTheta;
+      scan.filter.steps.preXi = record.pre_has_xi ? &preXi : nullptr;
+      scan.filter.steps.preXiDecay = record.pre_xi_decay;
+    }
     if (record.lidar_closed)
       scan.filter.steps.lidarUpdate = &kf.clusteredPoseUpdate();
     if (record.stepped) {
       scan.filter.steps.postTransition = &postTransition;
       scan.filter.steps.postNoise = &postNoise;
+      scan.filter.steps.postTheta = &postTheta;
+      scan.filter.steps.postXi = record.post_has_xi ? &postXi : nullptr;
+      scan.filter.steps.postXiDecay = record.post_xi_decay;
     }
     scan.filter.lost = final.health.lost;
     scan.filter.degraded = final.health.effective_degraded;
@@ -6008,6 +6056,7 @@ private:
     model.robot_to_imu = p.R_robot_to_imu;
     model.lever_arm = p.gravity_align_leg_lever_arm;
     model.lever_sigma = p.wheel_lever_sigma;
+    model.mount_sigma = p.wheel_mount_sigma;
     model.variances_from_topic = wheel_speed_.variancesFromTopic();
     model.edge_vel_sigma = p.gravity_align_leg_vel_sigma;
     model.wheel_vel_sigma = V3D(p.wheel_vel_noise_vx, p.wheel_vel_noise_vy, p.wheel_vel_noise_vz);
@@ -6272,7 +6321,13 @@ private:
           const double spd_imu = vel_imu.norm();
           const double dv_max = p.guard_hole_max_accel * gap;
           p_imu->applyVelocityAssignment(
-            kf, fast_lio::clampedVelocityAssignment(vel_imu, hole_vel_pre, dv_max, p.guard_vel_reset_sigma));
+            kf,
+            fast_lio::clampedVelocityAssignment(vel_imu,
+                                                hole_vel_pre,
+                                                dv_max,
+                                                p.guard_vel_reset_sigma,
+                                                hole_vel_pre_has_err ? &hole_vel_pre_j : nullptr,
+                                                hole_vel_pre_has_err ? &hole_vel_pre_cov : nullptr));
           state_point = kf.get_x();
           // With the IMU-gap prior the part of the hole without IMU samples was already crossed at the held
           // velocity, so |dv| here is what the samples that do exist integrated and the clamp rarely engages.
@@ -6625,7 +6680,8 @@ private:
       double t_pre_icp = omp_get_wtime();
 
       /*** iterated state estimation ***/
-      const auto state_before_update = state_point;
+      state_before_update_scratch_ = state_point;
+      const auto & state_before_update = state_before_update_scratch_;
       if (p.kalman_channel_diag_en && kalman_last_final_valid) {
         // the IMU propagation from the previous scan's final state to this scan's prior, as its own channel
         EkfUpdateDiagnostics propagationDiagnostics;
@@ -6657,7 +6713,7 @@ private:
       }
       EkfUpdateDiagnostics lidarDiagnostics;
       // The update's prior covariance: the diagnostics write it, and a recovery's entry-view match takes it.
-      const Eigen::Matrix<double, 23, 23> lidarCovarianceBefore = kf.get_P();
+      const Eigen::Matrix<double, 23, 23> lidarCovarianceBefore = kf.totalCovariance();
       // The IMU's verdict on this scan, which the stationary gravity alignment further down reads.
       const bool body_static_scan = body_is_static(Measures, lidar_end_time);
       {
@@ -6715,7 +6771,14 @@ private:
       }
       // The update reads the keyframes behind the map from the export companion, which carries out nothing
       // meanwhile.
-      exportWitness_.beginScanUpdate(measurement_, p_imu->exportSubsteps(), kf.linearStepsUntouched());
+      const bool has_pre_step = kf.hasPreLidarStep();
+      exportWitness_.beginScanUpdate(measurement_,
+                                     p_imu->exportSubsteps(),
+                                     kf.preLidarStepsExact(),
+                                     has_pre_step ? &kf.preLidarTransition() : nullptr,
+                                     has_pre_step ? &kf.preLidarTheta() : nullptr,
+                                     has_pre_step ? &kf.preLidarXi() : nullptr,
+                                     has_pre_step ? kf.preLidarXiDecay() : 1.0);
       p_imu->followFilterUpdates(kf);
       lio_slam_core::LidarDeskewUpdate deskew_update;
       const auto & steps = p_imu->exportSubsteps();
@@ -6737,9 +6800,27 @@ private:
       deskew_update.duration = lidar_end_time - Measures.lidar_beg_time;
       deskew_update.gyro_psd = p_imu->cov_gyr.maxCoeff();
       deskew_update.accel_psd = p_imu->cov_acc.maxCoeff();
+      deskew_update.raiseEffectiveSamplePsd(p_imu->scanEffectiveGyrPsd(), p_imu->scanEffectiveAccPsd());
+      const std::size_t n_down = feats_down_body->points.size();
+      if (point_world_displacement_.size() < n_down)
+        point_world_displacement_.resize(n_down);
+      bool any_world_disp = false;
+      for (std::size_t i = 0; i < n_down; ++i) {
+        Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+        const double t_off_s = static_cast<double>(feats_down_body->points[i].curvature) * 1e-3;
+        if (p_imu->sampleWorldDisplacementFromScanStartOffset(t_off_s, dp)) {
+          point_world_displacement_[i] = dp;
+          any_world_disp = true;
+        } else {
+          const double clamped_t = deskew_update.duration > 0.0 ? std::clamp(t_off_s, 0.0, deskew_update.duration) : 0.0;
+          point_world_displacement_[i] = (clamped_t - deskew_update.duration) * V3D(state_before_update.vel);
+        }
+      }
+      deskew_update.point_world_displacement = any_world_disp ? &point_world_displacement_ : nullptr;
+      deskew_update.deskew_rot_end = state_before_update.rot.toRotationMatrix();
+      deskew_update.has_deskew_rot_end = true;
       deskew_update.live_calibration = kf.calibrationHistory();
       measurement_.setDeskewUpdate(&deskew_update);
-      measurement_.setPostCalibration(&kf.postCalibration());
       kf.updateLidarScan(LASER_POINT_COV,
                          solve_H_time,
                          p.kalman_channel_diag_en ? &lidarDiagnostics : nullptr,
@@ -6864,10 +6945,11 @@ private:
           const state_ikfom & st = kf.get_x();
           const M3D attitude = st.rot.toRotationMatrix();
           fast_lio::SpecificForceEdge leg;
+          std::optional<std::int64_t> last_slip_ns;
           double leg_age = -1.0;
           bool leg_bounded = false;
           if (release_vel_params.source == fast_lio::ReleaseVelocitySource::kLeg) {
-            leg = legEdgeAtScanEnd(p);
+            leg = legEdgeAtScanEnd(p, last_slip_ns);
             if (leg.valid)
               leg_age = lidar_end_time - 1e-9 * static_cast<double>(leg.last_wheel_stamp_ns);
             p_imu->followFilterUpdates(kf);
@@ -6878,7 +6960,8 @@ private:
           const auto rel = fast_lio::releaseVelocity(st.vel, attitude, leg, leg_age, leg_bounded, release_vel_params);
           p_imu->applyVelocityAssignment(kf, fast_lio::releaseVelocityAssignment(rel, attitude, leg));
           if (rel.used == fast_lio::ReleaseVelocitySource::kLeg) {
-            edge_samples_ = {leg.last_wheel_stamp_ns, leg.last_imu_stamp_ns};
+            edge_samples_ = {leg.last_wheel_stamp_ns,
+                             std::max(leg.last_imu_stamp_ns, last_slip_ns.value_or(leg.last_imu_stamp_ns))};
             edge_took_scan_samples_ = true;
           }
           const double blind_s = engulf_latch_time > 0.0 ? lidar_end_time - engulf_latch_time : 0.0;
@@ -6915,7 +6998,7 @@ private:
        *   the missing vertical information that the degenerate iEKF otherwise
        *   dumps into the accel bias, flying the state off (bag2 km-runaway). ***/
       if (p.planar_constraint_en && (measured.pos_obs_z_weak > p.planar_constraint_z_weak_thresh || flio_in_degraded)) {
-        state_ikfom st = kf.get_x();
+        const state_ikfom & st = kf.get_x();
         M3D Rw = st.rot.toRotationMatrix();
         V3D v_body = Rw.transpose() * st.vel;  // velocity in IMU/body frame
         // Measurement: body velocity = 0, but only the vertical (z) row is
@@ -6927,12 +7010,15 @@ private:
         Eigen::Vector3d R_diag(1e6, 1e6, p.planar_constraint_noise * p.planar_constraint_noise);
         EkfUpdateDiagnostics planarDiagnostics;
         Eigen::Matrix<double, 23, 23> planarCovarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
-        if (p.kalman_channel_diag_en)
+        if (p.kalman_channel_diag_en) {
+          planar_state_before_scratch_ = st;
           planarCovarianceBefore = kf.get_P();
+        }
         kf.update_simple(H, residual, R_diag, p.kalman_channel_diag_en ? &planarDiagnostics : nullptr);
         state_point = kf.get_x();
         if (p.kalman_channel_diag_en) {
-          writeKalmanChannel("planar", st, state_point, planarCovarianceBefore, planarDiagnostics, Zero3d, v_body);
+          writeKalmanChannel(
+            "planar", planar_state_before_scratch_, state_point, planarCovarianceBefore, planarDiagnostics, Zero3d, v_body);
         }
       }
 
@@ -7109,7 +7195,6 @@ private:
           fast_lio::AnchorTraceEvent::kParkedPriorReleased, fast_lio::AnchorTraceReason::kNone, lidar_end_time);
       }
       if (reanchor.degraded) {
-        state_ikfom st = kf.get_x();
         // Static hold takes precedence over the speed reset: with independent
         // proof that the platform is parked, and an anchor taken in this same
         // stationary episode, the blind stretch has nothing to integrate, while
@@ -7117,9 +7202,11 @@ private:
         // wherever propagation put them.
         if (zupt_verdict.hold) {
           noteAnchorWrite(AnchorWrite::Writer::kPin);
-          st.pos = zupt_anchor_pos;
-          st.rot = zupt_anchor_rot;
-          kf.change_x(st);
+          hold_state_scratch_ = kf.get_x();
+    planar_state_before_scratch_ = kf.get_x();
+          hold_state_scratch_.pos = zupt_anchor_pos;
+          hold_state_scratch_.rot = zupt_anchor_rot;
+          kf.change_x(hold_state_scratch_);
           kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
           state_point = kf.get_x();
           ++zupt_hold_scans;
@@ -7245,12 +7332,13 @@ private:
          *   anchor it pulls toward must be usable on this scan, the same test
          *   the blind-stretch pin uses. ***/
         if (fast_lio::parkedHoldPriorApplies(parked, anchor_step.usable)) {
-          const state_ikfom stp = kf.get_x();
+          const state_ikfom & stp = kf.get_x();
+          const V3D stp_pos = stp.pos;
           const M3D est_rot = stp.rot.toRotationMatrix();
           const M3D anchor_rot = zupt_anchor_rot.toRotationMatrix();
-          if (fast_lio::parkedHoldShouldApply(zupt_anchor_pos, anchor_rot, stp.pos, est_rot, p.parked_hold)) {
+          if (fast_lio::parkedHoldShouldApply(zupt_anchor_pos, anchor_rot, stp_pos, est_rot, p.parked_hold)) {
             const auto hold =
-              fast_lio::parkedHoldMeasurement(zupt_anchor_pos, anchor_rot, stp.pos, est_rot, stp.vel, p.parked_hold);
+              fast_lio::parkedHoldMeasurement(zupt_anchor_pos, anchor_rot, stp_pos, est_rot, stp.vel, p.parked_hold);
             if (anchor_scan_record_open) {
               anchor_scan_record.parked_applied = true;
               anchorTraceAction(anchor_scan_record.action, stationary_anchor.id);
@@ -7267,7 +7355,7 @@ private:
                                  "back to the anchor [%.2f %.2f %.2f]",
                                  effct_feat_num,
                                  res_mean_last,
-                                 (zupt_anchor_pos - stp.pos).norm(),
+                                 (zupt_anchor_pos - stp_pos).norm(),
                                  zupt_anchor_pos[0],
                                  zupt_anchor_pos[1],
                                  zupt_anchor_pos[2]);
@@ -7409,6 +7497,13 @@ private:
       kalman_last_final_state = state_point;
       kalman_last_final_valid = true;
       hole_vel_pre = state_point.vel;
+      if (const auto * cal = kf.calibrationHistory()) {
+        hole_vel_pre_j = cal->middleRows<3>(state_point.vel.IDX);
+      } else {
+        hole_vel_pre_j.setZero();
+      }
+      hole_vel_pre_cov = kf.get_P().block<3, 3>(state_point.vel.IDX, state_point.vel.IDX);
+      hole_vel_pre_has_err = true;
 
       /*** Front-end health for the PGO between-factor gate (Plan C): along-motion
            observability of this scan's final (post-update) state ***/

@@ -51,11 +51,10 @@
 // state. A lidar update over the map's keyframes also moves the live error by the keyframes' own pose errors
 // (cluster_woodbury_solver.hpp); a keyframe written while the window ran carries part of the window's IMU noise in
 // its pose, and what of it the update brings back into the live state is outside G and outside the closure's bound.
-// The persistent sensitivity J has the same boundary: a keyframe written while J was not zero carries J w in its pose,
-// and the export companion's keyframe sensitivities (seven columns, frozen: no w among them) do not hold it, so a
-// lidar update over that keyframe brings w back into the live state outside J. Both are the stated limit of the
-// frozen companion (Option B): against a map whose keyframes carry no live noise (a fixed, independent map) the
-// bounds hold; over keyframes the filter wrote itself the joint bound of live state and keyframes is not claimed.
+// By contrast, the six time-invariant rigid wheel extrinsic errors (lever arm and mounting rotation, columns 7..12 of
+// the 13-column Schmidt-Consider parameter vector) are tracked in both live sensitivity J_L and cloned keyframe
+// sensitivities J_B, so self-map anchor return closes their correlation exactly; the remaining 3D gait bias uses a
+// 5 s rolling envelope G_xi that decorrelates before the 10 s spatial-keyframe revisit age gate.
 //
 // Two windows in a row share no edge: with an edge window, the next one starts once the samples of the last edge
 // are behind it (edge_gap_s), and an edge that cannot be measured leaves the window running to the next one, up to
@@ -86,11 +85,17 @@ namespace fast_lio
 /// The covariance of one raw IMU reading's own error, in the units of `fallback`. A sensor_msgs/Imu covariance (3x3,
 /// row major, in the message's units; scale_sq takes them into the caller's) states it where it is a symmetric
 /// positive semidefinite matrix, off-diagonal terms and all; a first entry of -1, zeros or anything else say it is not
-/// known, and the nominal one stands (nominalReadingCovariance()). The test is the wheel update's
-/// (wheel_measurement.hpp: imuSampleCovariance), so that both read a sample's statement alike.
-inline Eigen::Matrix3d
-imuReadingCovariance(const std::array<double, 9> & declared, const Eigen::Matrix3d & fallback, double scale_sq = 1.0)
+/// known, and the nominal one stands (nominalReadingCovariance()). Where a stationary initialisation measured the
+/// sensor's actual reading scatter (`measured_init_var`, in `fallback`'s units), each axis diagonal is floored by it.
+template<typename Array = std::array<double, 9>>
+Eigen::Matrix3d imuReadingCovariance(const Array & declared,
+                                     Eigen::Matrix3d fallback,
+                                     double scale_sq = 1.0,
+                                     const Eigen::Vector3d & measured_init_var = Eigen::Vector3d::Zero())
 {
+  if (measured_init_var.allFinite()) {
+    fallback.diagonal() = fallback.diagonal().cwiseMax(measured_init_var);
+  }
   const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> c(declared.data());
   if (!(c(0, 0) >= 0.0) || !c.allFinite() || c.isZero(0.0) || !c.isApprox(c.transpose()) || !std::isfinite(scale_sq) ||
       !(scale_sq > 0.0)) {
@@ -98,7 +103,14 @@ imuReadingCovariance(const std::array<double, 9> & declared, const Eigen::Matrix
   }
   const Eigen::Matrix3d symmetric = 0.5 * (c + c.transpose());
   const Eigen::LDLT<Eigen::Matrix3d> ldlt(symmetric);
-  return ldlt.info() == Eigen::Success && ldlt.isPositive() ? Eigen::Matrix3d(scale_sq * symmetric) : fallback;
+  if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) {
+    return fallback;
+  }
+  Eigen::Matrix3d result = scale_sq * symmetric;
+  if (measured_init_var.allFinite()) {
+    result.diagonal() = result.diagonal().cwiseMax(measured_init_var);
+  }
+  return result;
 }
 
 /// The covariance of one reading of an IMU of white-noise density psd that samples every `period` seconds by its

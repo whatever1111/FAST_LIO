@@ -212,6 +212,7 @@ struct FrontendParams
   double wheel_slip_fx_window_s = 1.0;
   Eigen::Vector3d wheel_lever_arm = Eigen::Vector3d::Zero();
   double wheel_lever_sigma = 0.0;
+  double wheel_mount_sigma = 0.0;
 
   double prior_map_voxel = 0.0;   // leaf the prior map is downsampled to (0 = filter_size_map)
   bool prior_map_freeze = false;  // stop growing the map once a prior map is installed

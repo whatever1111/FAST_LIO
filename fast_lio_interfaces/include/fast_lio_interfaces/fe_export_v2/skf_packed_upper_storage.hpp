@@ -172,6 +172,8 @@ public:
     pBbPacked_.assign(numUpperBlocks * kPoseBlockElements, 0.0);
     jL_.setZero(dX_, dTheta_);
     jB_.setZero(staticDim, dTheta_);
+    mL_.setZero(dX_, kGaitBiasDim);
+    mB_.setZero(staticDim, kGaitBiasDim);
 
     // Pre-allocate all runtime scratch buffers once so steady-state updates perform zero heap allocations.
     const int tileAnchors = std::min(kGatherTileAnchors, std::max(1, mCap_));
@@ -181,15 +183,19 @@ public:
     pLHMinusScratch_.setZero(dX_, staticDim);
     pLHPlusScratch_.setZero(kLiveUpdateDim, staticDim);
     jHScratch_.setZero(staticDim, dTheta_);
+    mHScratch_.setZero(staticDim, kGaitBiasDim);
+    mBActScratch_.setZero(kGaitBiasDim, staticDim);
     pLbPredictScratch_.setZero(dX_, staticDim);
     pLlPredictScratch_.setZero(dX_, dX_);
     jLPredictScratch_.setZero(dX_, dTheta_);
+    mLPredictScratch_.setZero(dX_, kGaitBiasDim);
     if (dX_ > kLiveUpdateDim) {
       p0tScratch_.setZero(kLiveUpdateDim, dX_ - kLiveUpdateDim);
     } else {
       p0tScratch_.resize(kLiveUpdateDim, 0);
     }
     jTopScratch_.setZero(kLiveUpdateDim, dTheta_);
+    mTopScratch_.setZero();
 
     freeList_.clear();
     freeList_.reserve(capSz);
@@ -212,10 +218,14 @@ public:
   }
 
   bool resetAll(const Eigen::Ref<const Eigen::MatrixXd> & initPLl,
-                const Eigen::Ref<const Eigen::MatrixXd> & initJL) noexcept
+                const Eigen::Ref<const Eigen::MatrixXd> & initJL,
+                const LiveXiMatrix * initML = nullptr) noexcept
   {
     if (!configured_ || initPLl.rows() != dX_ || initPLl.cols() != dX_ || initJL.rows() != dX_ ||
         initJL.cols() != dTheta_ || !initPLl.allFinite() || !initJL.allFinite()) {
+      return false;
+    }
+    if (initML != nullptr && (initML->rows() != dX_ || !initML->allFinite())) {
       return false;
     }
     pLlPredictScratch_ = 0.5 * (initPLl + initPLl.transpose());
@@ -223,6 +233,12 @@ public:
     pLb_.setZero();
     jL_ = initJL;
     jB_.setZero();
+    if (initML != nullptr) {
+      mL_ = *initML;
+    } else {
+      mL_.setZero(dX_, kGaitBiasDim);
+    }
+    mB_.setZero();
 
     freeList_.clear();
     for (int s = mCap_ - 1; s >= 0; --s) {
@@ -241,16 +257,25 @@ public:
   }
 
   bool resetLiveOnly(const Eigen::Ref<const Eigen::MatrixXd> & newPLl,
-                     const Eigen::Ref<const Eigen::MatrixXd> & newJL) noexcept
+                     const Eigen::Ref<const Eigen::MatrixXd> & newJL,
+                     const LiveXiMatrix * newML = nullptr) noexcept
   {
     if (!configured_ || newPLl.rows() != dX_ || newPLl.cols() != dX_ || newJL.rows() != dX_ ||
         newJL.cols() != dTheta_ || !newPLl.allFinite() || !newJL.allFinite()) {
+      return false;
+    }
+    if (newML != nullptr && (newML->rows() != dX_ || !newML->allFinite())) {
       return false;
     }
     pLlPredictScratch_ = 0.5 * (newPLl + newPLl.transpose());
     pLl_ = pLlPredictScratch_;
     pLb_.setZero();
     jL_ = newJL;
+    if (newML != nullptr) {
+      mL_ = *newML;
+    } else {
+      mL_.setZero(dX_, kGaitBiasDim);
+    }
     return true;
   }
 
@@ -284,17 +309,36 @@ public:
 
   bool predict(const Eigen::Ref<const Eigen::MatrixXd> & fL,
                const Eigen::Ref<const Eigen::MatrixXd> & qL,
-               const Eigen::Ref<const Eigen::MatrixXd> & bTheta) noexcept
+               const Eigen::Ref<const Eigen::MatrixXd> & bTheta,
+               const LiveXiMatrix * bXi = nullptr,
+               double xiDecay = 1.0) noexcept
   {
     if (!configured_ || overflowLatched_) {
       return false;
     }
     if (fL.rows() != dX_ || fL.cols() != dX_ || qL.rows() != dX_ || qL.cols() != dX_ || bTheta.rows() != dX_ ||
-        bTheta.cols() != dTheta_ || !fL.allFinite() || !qL.allFinite() || !bTheta.allFinite()) {
+        bTheta.cols() != dTheta_ || !fL.allFinite() || !qL.allFinite() || !bTheta.allFinite() ||
+        !std::isfinite(xiDecay) || xiDecay < 0.0 || xiDecay > 1.0) {
       return false;
+    }
+    const bool hasBXi = bXi != nullptr && bXi->rows() == dX_ && !bXi->isZero(0.0);
+    if (bXi != nullptr && (bXi->rows() != dX_ || !bXi->allFinite())) {
+      return false;
+    }
+    if (xiDecay != 1.0) {
+      mL_ *= xiDecay;
+      for (const std::uint16_t sB : activeSlots_) {
+        mB_.middleRows<kPoseTangentDim>(poseOffset(sB)) *= xiDecay;
+      }
     }
     pLlPredictScratch_.noalias() = fL * pLl_;
     pLl_.noalias() = pLlPredictScratch_ * fL.transpose() + qL;
+    mLPredictScratch_.noalias() = fL * mL_;
+    if (hasBXi) {
+      pLl_.noalias() += mLPredictScratch_ * bXi->transpose();
+      pLl_.noalias() += (*bXi) * mLPredictScratch_.transpose();
+      pLl_.noalias() += (*bXi) * bXi->transpose();
+    }
     pLlPredictScratch_ = 0.5 * (pLl_ + pLl_.transpose());
     pLl_ = pLlPredictScratch_;
 
@@ -308,11 +352,24 @@ public:
           pLb_.middleCols<kPoseTangentDim>(poseOffset(activeSlots_[c]));
       }
       activeOut.noalias() = fL * activeIn;
+      if (hasBXi) {
+        auto mBAct = mBActScratch_.leftCols(actDim);
+        for (int c = 0; c < mAct; ++c) {
+          mBAct.middleCols<kPoseTangentDim>(poseOffset(c)) =
+            mB_.middleRows<kPoseTangentDim>(poseOffset(activeSlots_[c])).transpose();
+        }
+        activeOut.noalias() += (*bXi) * mBAct;
+      }
       for (int c = 0; c < mAct; ++c) {
         pLb_.middleCols<kPoseTangentDim>(poseOffset(activeSlots_[c])) =
           activeOut.middleCols<kPoseTangentDim>(poseOffset(c));
       }
     }
+
+    if (hasBXi) {
+      mLPredictScratch_ += *bXi;
+    }
+    mL_ = mLPredictScratch_;
 
     if (dTheta_ > 0) {
       jLPredictScratch_.noalias() = fL * jL_;
@@ -349,16 +406,18 @@ public:
     const auto mAct = static_cast<int>(activeSlots_.size());
     const Eigen::Index hitDim = poseOffset(kHit);
 
-    // 1. Gather P_{L, H}^- (d_x x 6*kHit) and J_H (6*kHit x d_theta) BEFORE updating P_LB.
+    // 1. Gather P_{L, H}^- (d_x x 6*kHit), J_H (6*kHit x d_theta), and M_H (6*kHit x 3) BEFORE updating P_LB.
     if (kHit > 0) {
       auto pLHMinus = pLHMinusScratch_.leftCols(hitDim);
       auto jH = jHScratch_.topRows(hitDim);
+      auto mH = mHScratch_.topRows(hitDim);
       for (int r = 0; r < kHit; ++r) {
         const std::uint16_t sH = hitSlots[r];
         pLHMinus.middleCols<kPoseTangentDim>(poseOffset(r)) = pLb_.middleCols<kPoseTangentDim>(poseOffset(sH));
         if (dTheta_ > 0) {
           jH.middleRows<kPoseTangentDim>(poseOffset(r)) = jB_.middleRows<kPoseTangentDim>(poseOffset(sH));
         }
+        mH.middleRows<kPoseTangentDim>(poseOffset(r)) = mB_.middleRows<kPoseTangentDim>(poseOffset(sH));
       }
     }
 
@@ -430,7 +489,7 @@ public:
       pLl_.block(kLiveUpdateDim, 0, dTilt, kLiveUpdateDim) = p0tScratch_.transpose();
     }
 
-    // 6. Sensitivity update (rows 18..dX_ unchanged).
+    // 6. Sensitivity & 3D gait-bias cross-covariance updates (rows 18..dX_ unchanged).
     if (dTheta_ > 0) {
       jTopScratch_.noalias() = aTop18 * jL_.topRows<kLiveUpdateDim>() - cThetaTop18;
       if (kHit > 0) {
@@ -438,6 +497,11 @@ public:
       }
       jL_.topRows<kLiveUpdateDim>() = jTopScratch_;
     }
+    mTopScratch_.noalias() = aTop18 * mL_.topRows<kLiveUpdateDim>();
+    if (kHit > 0) {
+      mTopScratch_.noalias() -= wTop18 * mHScratch_.topRows(hitDim);
+    }
+    mL_.topRows<kLiveUpdateDim>() = mTopScratch_;
     return true;
   }
 
@@ -500,6 +564,7 @@ public:
     if (dTheta_ > 0) {
       jB_.middleRows<kPoseTangentDim>(slotCol).noalias() = fClone * jL_ + lTheta;
     }
+    mB_.middleRows<kPoseTangentDim>(slotCol).noalias() = fClone * mL_;
 
     slotToActivePos_[slot] = static_cast<std::int32_t>(activeSlots_.size());
     activeSlots_.push_back(slot);
@@ -558,10 +623,14 @@ public:
                            const Matrix6d & pSelf,
                            const Eigen::Ref<const Eigen::MatrixXd> & jSelf,
                            const Eigen::Ref<const Eigen::MatrixXd> & pLSlot,
-                           CrossWithActive && crossWithActive) noexcept
+                           CrossWithActive && crossWithActive,
+                           const SlotXiMatrix * mSelf = nullptr) noexcept
   {
     if (!isSlotActive(slot) || jSelf.rows() != kPoseTangentDim || jSelf.cols() != dTheta_ || pLSlot.rows() != dX_ ||
         pLSlot.cols() != kPoseTangentDim || !pSelf.allFinite() || !jSelf.allFinite() || !pLSlot.allFinite()) {
+      return false;
+    }
+    if (mSelf != nullptr && !mSelf->allFinite()) {
       return false;
     }
     pLb_.middleCols<kPoseTangentDim>(poseOffset(slot)) = pLSlot;
@@ -573,6 +642,11 @@ public:
     setBbBlock(slot, slot, pSelf);
     if (dTheta_ > 0) {
       jB_.middleRows<kPoseTangentDim>(poseOffset(slot)) = jSelf;
+    }
+    if (mSelf != nullptr) {
+      mB_.middleRows<kPoseTangentDim>(poseOffset(slot)) = *mSelf;
+    } else {
+      mB_.middleRows<kPoseTangentDim>(poseOffset(slot)).setZero();
     }
     return true;
   }
@@ -675,6 +749,7 @@ public:
     if (dTheta_ > 0) {
       jL_.topRows<kPoseTangentDim>() = jB_.middleRows<kPoseTangentDim>(ancCol);
     }
+    mL_.topRows<kPoseTangentDim>() = mB_.middleRows<kPoseTangentDim>(ancCol);
 
     // Reset velocity rows 6..8 to diag(velSigma^2), zero cross-covariance & sensitivity.
     pLl_.middleRows<kVelDim>(kVelOffset).setZero();
@@ -686,6 +761,7 @@ public:
     if (dTheta_ > 0) {
       jL_.middleRows<kVelDim>(kVelOffset).setZero();
     }
+    mL_.middleRows<kVelDim>(kVelOffset).setZero();
     return true;
   }
 
@@ -824,6 +900,8 @@ public:
   const Eigen::MatrixXd & pLb() const noexcept { return pLb_; }
   const LiveThetaMatrix & jL() const noexcept { return jL_; }
   const Eigen::MatrixXd & jB() const noexcept { return jB_; }
+  const LiveXiMatrix & mL() const noexcept { return mL_; }
+  const Eigen::Matrix<double, Eigen::Dynamic, kGaitBiasDim> & mB() const noexcept { return mB_; }
   const std::vector<double> & pBbPacked() const noexcept { return pBbPacked_; }
 
   StorageMemoryFootprint actualMemoryFootprint() const noexcept
@@ -880,6 +958,8 @@ private:
   std::vector<double> pBbPacked_;
   LiveThetaMatrix jL_;
   Eigen::MatrixXd jB_;
+  LiveXiMatrix mL_;
+  Eigen::Matrix<double, Eigen::Dynamic, kGaitBiasDim> mB_;
 
   // Pre-allocated runtime scratch buffers (zero steady-state heap allocation).
   Eigen::MatrixXd gatherTile_;
@@ -888,11 +968,15 @@ private:
   Eigen::MatrixXd pLHMinusScratch_;
   Eigen::MatrixXd pLHPlusScratch_;
   Eigen::MatrixXd jHScratch_;
+  Eigen::Matrix<double, Eigen::Dynamic, kGaitBiasDim> mHScratch_;
+  Eigen::Matrix<double, kGaitBiasDim, Eigen::Dynamic> mBActScratch_;
   Eigen::MatrixXd pLbPredictScratch_;
   LiveStateMatrix pLlPredictScratch_;
   LiveThetaMatrix jLPredictScratch_;
+  LiveXiMatrix mLPredictScratch_;
   Eigen::Matrix<double, kLiveUpdateDim, Eigen::Dynamic, Eigen::ColMajor, kLiveUpdateDim, kTiltStateDim> p0tScratch_;
   Eigen::Matrix<double, kLiveUpdateDim, Eigen::Dynamic, Eigen::ColMajor, kLiveUpdateDim, kMaxThetaCols> jTopScratch_;
+  Eigen::Matrix<double, kLiveUpdateDim, kGaitBiasDim> mTopScratch_;
 
   std::vector<std::uint16_t> freeList_;
   std::vector<std::uint16_t> activeSlots_;

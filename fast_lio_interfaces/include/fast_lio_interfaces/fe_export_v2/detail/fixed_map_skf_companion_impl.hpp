@@ -899,6 +899,7 @@ inline void FixedMapSkfCompanion::pushCurrentCheckpoint()
   ckpt.lBaseTheta = latestLBaseTheta_;
   ckpt.pLl = storage_.pLl();
   ckpt.jL = storage_.jL();
+  ckpt.mL = storage_.mL();
   ckpt.bodyFrameAttitudeError = cfg_.bodyFrameAttitudeError;
 
   LiveBy6Matrix pLPin;
@@ -919,7 +920,8 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
                                              const Eigen::Ref<const Eigen::MatrixXd> & initJL,
                                              const EndpointSummary & initEndpoint,
                                              const Eigen::Ref<const Eigen::MatrixXd> & initFBaseLive,
-                                             const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta)
+                                             const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta,
+                                             const LiveXiMatrix * initML)
 {
   cfg_ = cfg;
   initialized_ = false;
@@ -957,7 +959,7 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
   if (!storage_.configure(dX, dTheta, cfg.keyframeConfig.mMaxSpatialKeyframes)) {
     return false;
   }
-  if (!storage_.resetAll(initPLl, initJL)) {
+  if (!storage_.resetAll(initPLl, initJL, initML)) {
     return false;
   }
   if (!kfMgr_.configure(cfg.keyframeConfig, storage_.totalSlotCapacity())) {
@@ -1084,11 +1086,13 @@ inline bool FixedMapSkfCompanion::predictImu(const ScanImuCompound & compound)
   LiveStateMatrix phi;
   LiveStateMatrix q;
   LiveThetaMatrix bTheta;
+  const double xiDecay = gaitBiasDecay(1e-9 * static_cast<double>(cursorNs - compound.tStartNs));
   if (!ckptRing_.integrateImuInterval(compound.tStartNs, cursorNs, dX, dTheta, phi, q, bTheta) ||
-      !storage_.predict(phi, q, bTheta)) {
+      !storage_.predict(phi, q, bTheta, nullptr, xiDecay)) {
     return false;
   }
-  foldSharedNoiseIntoVirtualPins(replayLog_.current()->recordPredict(compound.tStartNs, cursorNs, true, phi, q));
+  foldSharedNoiseIntoVirtualPins(
+    replayLog_.current()->recordPredict(compound.tStartNs, cursorNs, true, phi, q, nullptr, xiDecay));
 
   ++liveRevision_;
   liveStateStampNs_ = cursorNs;
@@ -1107,12 +1111,13 @@ inline bool FixedMapSkfCompanion::onImuStep(const ImuStepWitness & witness)
       !witness.timeJacobianEndOdom.allFinite()) {
     return false;
   }
-  if (!storage_.predict(witness.fStep, witness.qStep, witness.bThetaStep)) {
+  const double xiDecay = gaitBiasDecay(1e-9 * static_cast<double>(witness.tEndNs - witness.tStartNs));
+  if (!storage_.predict(witness.fStep, witness.qStep, witness.bThetaStep, nullptr, xiDecay)) {
     return false;
   }
 
-  foldSharedNoiseIntoVirtualPins(
-    replayLog_.current()->recordPredict(witness.tStartNs, witness.tEndNs, false, witness.fStep, witness.qStep));
+  foldSharedNoiseIntoVirtualPins(replayLog_.current()->recordPredict(
+    witness.tStartNs, witness.tEndNs, false, witness.fStep, witness.qStep, nullptr, xiDecay));
 
   ++liveRevision_;
   liveStateStampNs_ = witness.tEndNs;
@@ -1254,14 +1259,16 @@ inline void FixedMapSkfCompanion::onUnwitnessedSource() noexcept
 
 inline bool FixedMapSkfCompanion::onLiveJosephStep(const LiveStateMatrix & aPost,
                                                    const LiveStateMatrix & qPost,
-                                                   const LiveThetaMatrix & bThetaPost)
+                                                   const LiveThetaMatrix & bThetaPost,
+                                                   const LiveXiMatrix * bXiPost,
+                                                   double xiDecay)
 {
   if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched() ||
-      !storage_.predict(aPost, qPost, bThetaPost)) {
+      !storage_.predict(aPost, qPost, bThetaPost, bXiPost, xiDecay)) {
     return false;
   }
   // A base pinned at a past stamp runs through this step as it does through a prediction of no duration.
-  replayLog_.current()->recordPredict(liveStateStampNs_, liveStateStampNs_, false, aPost, qPost);
+  replayLog_.current()->recordPredict(liveStateStampNs_, liveStateStampNs_, false, aPost, qPost, bXiPost, xiDecay);
   ++liveRevision_;
   return true;
 }
@@ -1541,7 +1548,9 @@ inline bool FixedMapSkfCompanion::applyRecoveryEpochTransition(const EpochTransi
   if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
     touchedPreEpochAnchor_ = false;
     // Explicit non-continuous live reset: do NOT retag old anchors to new exportEpoch.
-    if (!storage_.resetLiveOnly(*transition.resetPLl, *transition.resetJL)) {
+    if (!storage_.resetLiveOnly(*transition.resetPLl,
+                                *transition.resetJL,
+                                transition.resetML.has_value() ? &(*transition.resetML) : nullptr)) {
       return false;
     }
   } else {
@@ -1568,7 +1577,9 @@ inline bool FixedMapSkfCompanion::applyResetFilterOnlyTransition(const EpochTran
   storage_.retireAllOfKind(SlotKind::kInternalAnchor);
   kfMgr_.breakFirstPassChain();
   if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
-    if (!storage_.resetLiveOnly(*transition.resetPLl, *transition.resetJL)) {
+    if (!storage_.resetLiveOnly(*transition.resetPLl,
+                                *transition.resetJL,
+                                transition.resetML.has_value() ? &(*transition.resetML) : nullptr)) {
       return false;
     }
   } else {
@@ -1596,7 +1607,9 @@ inline bool FixedMapSkfCompanion::applyResetMapAndFilterTransition(const EpochTr
   kfMgr_.clear();
   clearUnknownStochasticAnchors();
   if (transition.resetPLl.has_value() && transition.resetJL.has_value()) {
-    if (!storage_.resetAll(*transition.resetPLl, *transition.resetJL)) {
+    if (!storage_.resetAll(*transition.resetPLl,
+                           *transition.resetJL,
+                           transition.resetML.has_value() ? &(*transition.resetML) : nullptr)) {
       return false;
     }
   } else {
@@ -1840,6 +1853,7 @@ inline bool FixedMapSkfCompanion::preparePastPin(const ClockStamp & targetStamp,
   pNewL.noalias() = plan.fClone * ckpt->pLl;
   plan.pSelf.noalias() = plan.fClone * pNewL.transpose();
   plan.pSelf = (0.5 * (plan.pSelf + plan.pSelf.transpose())).eval();
+  plan.mSelf.noalias() = plan.fClone * ckpt->mL;
   plan.column = pNewL.transpose();
   return true;
 }
@@ -1870,7 +1884,7 @@ inline bool FixedMapSkfCompanion::replayPastPin(const ClockStamp & targetStamp, 
   };
   for (std::uint64_t seq = firstSeq; seq <= scanSequence_; ++seq) {
     const PassiveReplayFrame * frame = replayLog_.find(exportEpoch_, seq);
-    if (frame == nullptr || !replay_.applyFrame(*frame, plan.column, addSharedNoise)) {
+    if (frame == nullptr || !replay_.applyFrame(*frame, plan.column, addSharedNoise, &plan.mSelf)) {
       return false;
     }
     if (seq < scanSequence_) {
@@ -1905,10 +1919,16 @@ inline PinOutcome FixedMapSkfCompanion::commitPastPin(const ConsumerId & consume
   }
   const auto slot = static_cast<std::uint16_t>(alloc.slot);
   // The clone just made is of the present live state; the base is of the checkpoint's.
-  storage_.overwriteSlotBlocks(slot, plan.pSelf, plan.jSelf, plan.column, [this](std::uint16_t other) {
-    return storage_.slotKind(other) == SlotKind::kPinnedBase ? *replay_.pin(pins_.pinInstanceAtSlot(other))
-                                                             : *replay_.anchor(other);
-  });
+  storage_.overwriteSlotBlocks(
+    slot,
+    plan.pSelf,
+    plan.jSelf,
+    plan.column,
+    [this](std::uint16_t other) {
+      return storage_.slotKind(other) == SlotKind::kPinnedBase ? *replay_.pin(pins_.pinInstanceAtSlot(other))
+                                                               : *replay_.anchor(other);
+    },
+    &plan.mSelf);
   accumulateVirtualPinSharedNoise(slot, targetStamp, plan.qExtra, plan.recon);
 
   out = pins_.registerNewPhysicalPin(consumer, role, callerObsId, slot, exportEpoch_, plan.recon.endpoint);
@@ -2356,11 +2376,13 @@ inline bool FixedMapSkfCompanion::replayCheckpointColumn(const ScanCheckpoint & 
   replay.seedAnchors(*first, ckpt.fBaseLive);
   column.resize(storage_.liveDim(), kPoseTangentDim);
   column.noalias() = ckpt.pLl * ckpt.fBaseLive.transpose();
+  SlotXiMatrix mCkpt;
+  mCkpt.noalias() = ckpt.fBaseLive * ckpt.mL;
   const auto noSharedNoise = [](const PassivePredictOp &, LiveBy6Matrix &) {
   };
   for (std::uint64_t seq = ckpt.scanSequence; seq <= scanSequence_; ++seq) {
     const PassiveReplayFrame * frame = replayLog_.find(exportEpoch_, seq);
-    if (frame == nullptr || !replay.applyFrame(*frame, column, noSharedNoise)) {
+    if (frame == nullptr || !replay.applyFrame(*frame, column, noSharedNoise, &mCkpt)) {
       return false;
     }
   }

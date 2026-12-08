@@ -130,6 +130,7 @@ struct MeasurementScratch
   std::vector<float> res_last;
   std::vector<std::uint8_t> point_selected_surf;
   std::vector<double> gate_var, gate_nn0;   // the gate's inputs
+  std::vector<double> gate_res_scratch;     // reusable scratch for MAD residual scale (zero steady-state alloc)
   double total_residual = 0.0;              // the effective rows' residual sum on this evaluation
   std::vector<PointVector> Nearest_Points;  // each point's neighbours from its last search
   std::vector<std::vector<fast_lio::MapPointIdentity>> Nearest_Identities;
@@ -221,6 +222,9 @@ struct MeasurementClusters
   lio_slam_core::fe_export_v2::LiveStateMatrix scan_transition;
   lio_slam_core::fe_export_v2::LiveThetaMatrix pre_theta;
   bool has_pre_theta = false;
+  lio_slam_core::fe_export_v2::LiveXiMatrix pre_xi;
+  bool has_pre_xi = false;
+  double scan_xi_decay = 1.0;
   // The attitude the last evaluation's rows were linearised at.
   Eigen::Quaterniond linearization_rot = Eigen::Quaterniond::Identity();
 };
@@ -266,13 +270,19 @@ public:
   /// and no row has a keyframe. Nothing read from an earlier loan is kept.
   void lendKeyframes(const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion,
                      const lio_slam_core::fe_export_v2::LiveStateMatrix & scanTransition,
-                     const lio_slam_core::fe_export_v2::LiveThetaMatrix * preTheta = nullptr)
+                     const lio_slam_core::fe_export_v2::LiveThetaMatrix * preTheta = nullptr,
+                     double scanXiDecay = 1.0,
+                     const lio_slam_core::fe_export_v2::LiveXiMatrix * preXi = nullptr)
   {
     clusters_.companion = companion;
     clusters_.scan_transition = scanTransition;
     clusters_.has_pre_theta = preTheta != nullptr && preTheta->size() > 0;
     if (clusters_.has_pre_theta)
       clusters_.pre_theta = *preTheta;
+    clusters_.scan_xi_decay = scanXiDecay;
+    clusters_.has_pre_xi = preXi != nullptr && preXi->rows() > 0 && !preXi->isZero(0.0);
+    if (clusters_.has_pre_xi)
+      clusters_.pre_xi = *preXi;
     forgetKeyframeReads();
   }
 

@@ -84,6 +84,258 @@ TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnes
   EXPECT_TRUE(shapes);
   EXPECT_EQ(allocations, 0U);
 }
+
+// Astra P1-08 & Route A Oracle 7: full 13D steady-state loop (esekf predict + 13D clustered LiDAR update alternating
+// 4 <-> 16 hit keyframes + update_simple_consider + update_split + apply_linear_state_transform + Companion replay)
+// performs strictly 0 heap allocations (malloc/calloc/realloc) after warmup and keeps Companion (P_LL, J_L, M_L)
+// synchronized with esekf to < 1e-14.
+TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesAndMatchesCompanion)
+{
+  namespace fe = lio_slam_core::fe_export_v2;
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+
+  auto kf = std::make_unique<Filter>();
+  double eps[23];
+  std::fill(std::begin(eps), std::end(eps), 1e-3);
+
+  fe::CompanionConfig cfg;
+  cfg.mapInsertionMode = fe::MapInsertionPoseMode::kMainFilterPose;
+  cfg.keyframeConfig = fe::B2CappedConfig::schemeBeta();
+  cfg.clockDomain = "steady";
+  cfg.clockEpoch = 1;
+  cfg.thetaCols = Filter::kConsiderThetaCols;
+  cfg.bodyFrameAttitudeError = true;
+  cfg.liveSourcesWitnessed = true;
+  fe::ThetaColumnGroup extGrp;
+  extGrp.kind = fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic;
+  extGrp.headIndex = 1;
+  extGrp.colOffset = 0;
+  extGrp.colDim = 6;
+  extGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(extGrp.kind);
+  extGrp.relationship = fe::SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(extGrp);
+  fe::ThetaColumnGroup tauGrp;
+  tauGrp.kind = fe::ThetaGroupKind::kHeadTimeOffset;
+  tauGrp.headIndex = 1;
+  tauGrp.colOffset = 6;
+  tauGrp.colDim = 1;
+  tauGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(tauGrp.kind);
+  tauGrp.relationship = fe::SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(tauGrp);
+  fe::ThetaColumnGroup wheelGrp;
+  wheelGrp.kind = fe::ThetaGroupKind::kWheelRigidExtrinsic;
+  wheelGrp.headIndex = 0;
+  wheelGrp.colOffset = 7;
+  wheelGrp.colDim = 6;
+  wheelGrp.calibrationRef = fe::makeUnitWheelCalibrationRef();
+  wheelGrp.relationship = fe::SourceRelationship::kProvenIndependent;
+  cfg.thetaLayout.push_back(wheelGrp);
+  fe::FixedMapSkfCompanion companion;
+
+  Cov p0 = 0.05 * Cov::Identity();
+  kf->change_P(p0);
+  kf->resetCalibration();
+  fe::EndpointSummary ep{};
+  ep.stamp = fe::ClockStamp{"steady", 1, 100000000LL};
+  ep.pOdomBase = Eigen::Vector3d::Zero();
+  ep.qOdomBase = Eigen::Quaterniond::Identity();
+  ep.construction = fe::EndpointConstruction::kCommittedFeScan;
+  const fe::Row6xLiveMatrix fBase = fast_lio::exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
+  ASSERT_TRUE(companion.initialize(cfg,
+                                   fast_lio::exportLiveBlock(kf->get_P()),
+                                   fast_lio::exportLiveTheta(*kf->calibrationHistory()),
+                                   ep,
+                                   fBase,
+                                   lBase));
+
+  // Pre-seed 16 active spatial keyframes so 4 <-> 16 hits exercise full scratch reuse.
+  std::vector<std::uint16_t> allSlots;
+  allSlots.reserve(16);
+  for (int k = 0; k < 16; ++k) {
+    fe::MapWriteWitness commit;
+    commit.writeKey = {static_cast<std::uint64_t>(k + 1), 1, 2};
+    commit.scanTimeSec = 0.1 * (k + 1);
+    commit.positionOdom = Eigen::Vector3d(4.0 * k, 0.0, 0.0);
+    commit.rotationOdom = Eigen::Quaterniond::Identity();
+    commit.fWriteClone = fBase;
+    commit.lWriteTheta = lBase;
+    const fe::MapWriteResult res = companion.onMapWriteCommitted(commit);
+    ASSERT_EQ(res.decision.action, fe::AnchorAction::kCreateNewAnchor);
+    allSlots.push_back(res.decision.anchorSlot);
+  }
+
+  // Reusable per-scan workspaces (zero allocation once warmed to max 16 hits).
+  lio_slam_core::SaturatedLidarNormalEquations<6> eq;
+  eq.hit_slots.reserve(16);
+  eq.slot_G.reserve(16);
+  lio_slam_core::HitKeyframePrior prior;
+  prior.gamma.reserve(16);
+  prior.prepareAnchorBlocks(23, 6 * 16);
+  prior.prepareAnchorSensitivity(6 * 16, 13);
+  prior.prepareAnchorXi(6 * 16);
+  prior.thetaCov = kf->thetaCovariance();
+  prior.liveTheta.setZero(23, 13);
+  prior.poseTheta.setZero(6, 13);
+  fast_lio::CompanionFeed feed;
+  feed.prepareWitnessGain(16);
+  feed.prepareWitnessTheta(13);
+  feed.lidarUpdate.hitSlots.reserve(16);
+
+  struct EvalCtx
+  {
+    lio_slam_core::SaturatedLidarNormalEquations<6> * eq;
+    lio_slam_core::HitKeyframePrior * prior;
+  } evalCtx{&eq, &prior};
+
+  kf->init_dyn_share_context(
+    nullptr,
+    nullptr,
+    nullptr,
+    [](void * ctx, state_ikfom &, esekfom::dyn_share_datastruct<double> & data) {
+      auto * c = static_cast<EvalCtx *>(ctx);
+      data.valid = true;
+      data.pose_equations = c->eq;
+      data.keyframes = c->prior;
+    },
+    &evalCtx,
+    2,
+    eps);
+
+  const Cov phi = Cov::Identity();
+  const Cov qStep = 1e-4 * Cov::Identity();
+  Eigen::Matrix<double, 3, 23> hSimple = Eigen::Matrix<double, 3, 23>::Zero();
+  hSimple.block<3, 3>(0, 12).setIdentity();
+  const Eigen::Vector3d rSimple = Eigen::Vector3d::Zero();
+  const Eigen::Vector3d rDiag = Eigen::Vector3d::Constant(0.05);
+  const Eigen::Matrix<double, 23, 1> gainRows = Eigen::Matrix<double, 23, 1>::Ones();
+
+  Eigen::Matrix<double, 3, 9> sWheel = Eigen::Matrix<double, 3, 9>::Zero();
+  sWheel(0, 0) = 0.05;
+  sWheel(0, 6) = 0.04;
+  const Eigen::Matrix3d rWheel = 0.02 * Eigen::Matrix3d::Identity();
+
+  Cov clampF = Cov::Identity();
+  clampF(12, 12) = 0.0;
+  Cov clampQ = Cov::Zero();
+  clampQ(12, 12) = 0.01;
+
+  fe::LiveStateMatrix liveA(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  fe::LiveStateMatrix liveQ(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  fe::LiveThetaMatrix liveB(fe::kLiveUpdateDim, 13);
+  fe::LiveXiMatrix liveXi(fe::kLiveUpdateDim, fe::kGaitBiasDim);
+  fe::LiveThetaMatrix zeroCTheta = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
+
+  auto runFrame = [&](int frameIdx, int hits) {
+    kf->restartLinearSteps();
+    // 1. Predict
+    kf->predict_exact_step(kf->get_x(), phi, qStep, 0.1);
+    liveA = fast_lio::exportLiveBlock(phi);
+    liveA(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+    liveQ = fast_lio::exportLiveBlock(qStep);
+    liveB.setZero();
+    ASSERT_TRUE(companion.onLiveJosephStep(liveA, liveQ, liveB, nullptr, Filter::gaitBiasDecay(0.1)));
+
+    // 2. Pre-LiDAR linear transform (clamp)
+    kf->apply_linear_state_transform(clampF, clampQ);
+
+    // 3. Clustered LiDAR update with `hits` active keyframes
+    const auto & st = companion.storage();
+    const fe::LiveStateMatrix preA18 = fast_lio::exportLiveBlock(kf->preLidarTransition());
+    eq.hit_slots.clear();
+    eq.slot_G.clear();
+    eq.G.setZero();
+    eq.b.setZero();
+    prior.gamma.clear();
+    prior.prepareAnchorBlocks(23, 6 * hits);
+    prior.prepareAnchorSensitivity(6 * hits, 13);
+    prior.prepareAnchorXi(6 * hits);
+    prior.hasPreEpochAnchor = false;
+    prior.preEpochAnchorMask.clear();
+    for (int r = 0; r < hits; ++r) {
+      const std::uint16_t slot = allSlots[static_cast<std::size_t>(r)];
+      eq.hit_slots.push_back(slot);
+      fe::Matrix6d gSlot = fe::Matrix6d::Zero();
+      gSlot.diagonal().setConstant(5.0);
+      eq.slot_G.push_back(gSlot);
+      eq.G += gSlot;
+      prior.gamma.push_back(fe::Matrix6d::Identity());
+      const Eigen::Index sOff = fe::SkfPackedUpperStorage::poseOffset(slot);
+      const Eigen::Matrix<double, fe::kLiveUpdateDim, fe::kPoseTangentDim> liveBlk =
+        preA18 * st.pLb().block<fe::kLiveUpdateDim, fe::kPoseTangentDim>(0, sOff);
+      for (std::size_t row = 0; row < fast_lio::kExportLiveFromFilter.size(); ++row) {
+        prior.liveAnchor.block<1, 6>(fast_lio::kExportLiveFromFilter[row], 6 * r) =
+          liveBlk.row(static_cast<Eigen::Index>(row));
+      }
+      for (int c = r; c < hits; ++c) {
+        prior.anchor.block<6, 6>(6 * r, 6 * c) = st.getBbBlock(slot, allSlots[static_cast<std::size_t>(c)]);
+      }
+      prior.anchorTheta.middleRows<6>(6 * r) = st.jB().middleRows<6>(sOff);
+      prior.anchorXi.middleRows<6>(6 * r) = st.mB().middleRows<6>(sOff);
+    }
+    prior.liveTheta = *kf->calibrationHistory();
+    double solveTime = 0.0;
+    kf->update_iterated_dyn_share_modified(1e-3, solveTime);
+
+    // 4. Post-LiDAR update_simple_consider + wheel update_split
+    kf->update_simple_consider(hSimple, rSimple, rDiag, gainRows);
+    Filter::LinearUpdateStep<3> wStep;
+    ASSERT_TRUE(kf->update_split<3>(
+      3, hSimple, rSimple, rWheel, Cov::Zero(), wStep, nullptr, &sWheel, nullptr, 0.1 * (frameIdx + 1)));
+
+    // 5. Take pre/post steps & replay into Companion
+    Cov preA, preQ, postA, postQ;
+    Filter::CalibrationHistory preB, postB;
+    Filter::XiCross preXi, postXi;
+    const auto rec = kf->takeLinearSteps(preA, preQ, preB, postA, postQ, postB, &preXi, &postXi);
+    ASSERT_TRUE(rec.exact && rec.pre_stepped && rec.lidar_closed && rec.stepped);
+
+    liveA = fast_lio::exportLiveBlock(preA);
+    liveA(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+    liveQ = fast_lio::exportLiveBlock(preQ);
+    liveB = fast_lio::exportLiveTheta(preB);
+    liveXi = fast_lio::exportLiveXi(preXi);
+    ASSERT_TRUE(companion.onLiveJosephStep(liveA, liveQ, liveB, &liveXi, rec.pre_xi_decay));
+
+    const auto & lu = kf->clusteredPoseUpdate();
+    feed.lidarUpdate.aTop18 = fast_lio::exportLiveBlock(lu.aTop18);
+    feed.lidarUpdate.aTop18(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+    feed.lidarUpdate.hitSlots.assign(eq.hit_slots.begin(), eq.hit_slots.end());
+    feed.prepareWitnessGain(hits);
+    for (std::size_t row = 0; row < fast_lio::kExportLiveFromFilter.size(); ++row) {
+      feed.lidarUpdate.wTop18.row(static_cast<Eigen::Index>(row)) =
+        lu.wTop18.row(fast_lio::kExportLiveFromFilter[row]).leftCols(6 * hits);
+    }
+    feed.lidarUpdate.cThetaTop18 = zeroCTheta;
+    feed.lidarUpdate.qKTop18 = fast_lio::exportLiveBlock(lu.qKTop18);
+    ASSERT_TRUE(companion.onLidarClusterUpdate(feed.lidarUpdate));
+
+    liveA = fast_lio::exportLiveBlock(postA);
+    liveA(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+    liveQ = fast_lio::exportLiveBlock(postQ);
+    liveB = fast_lio::exportLiveTheta(postB);
+    liveXi = fast_lio::exportLiveXi(postXi);
+    ASSERT_TRUE(companion.onLiveJosephStep(liveA, liveQ, liveB, &liveXi, rec.post_xi_decay));
+  };
+
+  // Warmup at both 16 and 4 hits so every scratch reaches its high-water mark.
+  runFrame(0, 16);
+  runFrame(1, 4);
+
+  std::size_t allocations = 0;
+  anchor_allocations = &allocations;
+  for (int i = 0; i < 20; ++i) {
+    runFrame(i + 2, (i % 2 == 0) ? 16 : 4);
+  }
+  anchor_allocations = nullptr;
+
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_LT((companion.storage().pLl() - fast_lio::exportLiveBlock(kf->get_P())).cwiseAbs().maxCoeff(), 1e-14);
+  EXPECT_LT((companion.storage().jL() - fast_lio::exportLiveTheta(*kf->calibrationHistory())).cwiseAbs().maxCoeff(),
+            1e-14);
+  EXPECT_LT((companion.storage().mL() - fast_lio::exportLiveXi(kf->gaitBiasCross())).cwiseAbs().maxCoeff(), 1e-14);
+}
 #endif
 
 namespace fastlio::lidar_joint

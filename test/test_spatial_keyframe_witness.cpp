@@ -730,32 +730,51 @@ TEST(ExportProducerSetup, AFixedExtrinsicIsExportedAgainstTheLedgerItIsHeldAt)
   ExportProducerSetup setup;
   setup.clockDomain = "m20_fe_sensor";
 
-  // Without a ledger the export names no parameter. While the filter estimates the lidar extrinsic the
-  // companion is not handed its measurement updates, and its configuration says so.
+  // While the filter estimates the lidar extrinsic the companion is not handed its measurement updates.
   setup.extrinsicEstimated = true;
   EXPECT_FALSE(exportCompanionConfig(setup, keyframes).liveSourcesWitnessed);
   setup.extrinsicEstimated = false;
+
+  // Route A (dTheta = 13): fixed extrinsic always exposes 3 groups (6 extrinsic + 1 tau + 6 unit wheel rigid).
+  // Without a ledger, columns 0..6 carry unconfigured sentinel refs while columns 7..12 carry the unit wheel ref
+  // marked kProvenIndependent (independent of the lidar housing calibration ledger).
   const fe::CompanionConfig bare = exportCompanionConfig(setup, keyframes);
   EXPECT_EQ(bare.clockDomain, setup.clockDomain);
-  EXPECT_EQ(bare.thetaCols, 0U);
-  EXPECT_TRUE(bare.thetaLayout.empty());
+  EXPECT_EQ(bare.thetaCols, 13U);
+  ASSERT_EQ(bare.thetaLayout.size(), 3U);
+  EXPECT_EQ(fe::validateThetaLayout(bare.thetaCols, bare.thetaLayout), fe::ValidateStatus::kOk);
+  EXPECT_EQ(bare.thetaLayout[0].kind, fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
+  EXPECT_EQ(bare.thetaLayout[0].colOffset, 0U);
+  EXPECT_EQ(bare.thetaLayout[0].colDim, fe::kPoseTangentDim);
+  EXPECT_EQ(bare.thetaLayout[0].calibrationRef,
+            fe::makeUnconfiguredLidarCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic));
+  EXPECT_EQ(bare.thetaLayout[1].kind, fe::ThetaGroupKind::kHeadTimeOffset);
+  EXPECT_EQ(bare.thetaLayout[1].colOffset, fe::kPoseTangentDim);
+  EXPECT_EQ(bare.thetaLayout[1].colDim, 1U);
+  EXPECT_EQ(bare.thetaLayout[1].calibrationRef,
+            fe::makeUnconfiguredLidarCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset));
+  EXPECT_EQ(bare.thetaLayout[2].kind, fe::ThetaGroupKind::kWheelRigidExtrinsic);
+  EXPECT_EQ(bare.thetaLayout[2].headIndex, 0U);
+  EXPECT_EQ(bare.thetaLayout[2].colOffset, fe::kPoseTangentDim + 1);
+  EXPECT_EQ(bare.thetaLayout[2].colDim, fe::kPoseTangentDim);
+  EXPECT_EQ(bare.thetaLayout[2].relationship, fe::SourceRelationship::kProvenIndependent);
+  EXPECT_EQ(bare.thetaLayout[2].calibrationRef, fe::makeUnitWheelCalibrationRef());
   EXPECT_TRUE(bare.liveSourcesWitnessed);
   EXPECT_EQ(bare.mapInsertionMode, fe::MapInsertionPoseMode::kMainFilterPose);
-  // The pose Jacobian the scan thread hands over turns the filter's body-frame attitude error with the
-  // scan's own rotation.
   EXPECT_TRUE(bare.bodyFrameAttitudeError);
 
-  // With the ledger: the extrinsic's six columns, then the head's time offset, both known at that calibration.
+  // With the ledger: extrinsic (0..5) and time offset (6) reference the ledger digest as kKnown,
+  // and wheel rigid (7..12) references the unit prior as kProvenIndependent.
   constexpr std::size_t kDigestHexDigits = 64;
   setup.fixedExtrinsicLedger.present = true;
   setup.fixedExtrinsicLedger.refTag = std::string(kDigestHexDigits, 'a');
   fe::Hash256 digest{};
   ASSERT_TRUE(fe::parseHash256Hex(setup.fixedExtrinsicLedger.refTag, digest));
   const fe::CompanionConfig fixed = exportCompanionConfig(setup, keyframes);
-  ASSERT_EQ(fixed.thetaLayout.size(), 2U);
-  EXPECT_EQ(fixed.thetaCols, fe::kPoseTangentDim + 1);
+  ASSERT_EQ(fixed.thetaLayout.size(), 3U);
+  EXPECT_EQ(fixed.thetaCols, 13U);
   EXPECT_EQ(fe::validateThetaLayout(fixed.thetaCols, fixed.thetaLayout), fe::ValidateStatus::kOk);
-  const fe::ThetaColumnGroup & extrinsic = fixed.thetaLayout.front();
+  const fe::ThetaColumnGroup & extrinsic = fixed.thetaLayout[0];
   EXPECT_EQ(extrinsic.kind, fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
   EXPECT_EQ(extrinsic.headIndex, 1U);
   EXPECT_EQ(extrinsic.colOffset, 0U);
@@ -763,15 +782,409 @@ TEST(ExportProducerSetup, AFixedExtrinsicIsExportedAgainstTheLedgerItIsHeldAt)
   EXPECT_EQ(extrinsic.relationship, fe::SourceRelationship::kKnown);
   EXPECT_EQ(extrinsic.calibrationRef,
             fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic, digest));
-  const fe::ThetaColumnGroup & timeOffset = fixed.thetaLayout.back();
+  const fe::ThetaColumnGroup & timeOffset = fixed.thetaLayout[1];
   EXPECT_EQ(timeOffset.kind, fe::ThetaGroupKind::kHeadTimeOffset);
   EXPECT_EQ(timeOffset.headIndex, 1U);
   EXPECT_EQ(timeOffset.colOffset, fe::kPoseTangentDim);
   EXPECT_EQ(timeOffset.colDim, 1U);
   EXPECT_EQ(timeOffset.relationship, fe::SourceRelationship::kKnown);
   EXPECT_EQ(timeOffset.calibrationRef, fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset, digest));
+  const fe::ThetaColumnGroup & wheelRigid = fixed.thetaLayout[2];
+  EXPECT_EQ(wheelRigid.kind, fe::ThetaGroupKind::kWheelRigidExtrinsic);
+  EXPECT_EQ(wheelRigid.headIndex, 0U);
+  EXPECT_EQ(wheelRigid.colOffset, fe::kPoseTangentDim + 1);
+  EXPECT_EQ(wheelRigid.colDim, fe::kPoseTangentDim);
+  EXPECT_EQ(wheelRigid.relationship, fe::SourceRelationship::kProvenIndependent);
+  EXPECT_EQ(wheelRigid.calibrationRef, fe::makeUnitWheelCalibrationRef());
 
   setup.fixedExtrinsicLedger.refTag = "not a digest";
   EXPECT_THROW(exportCompanionConfig(setup, keyframes), std::invalid_argument);
+}
+
+// Astra P0-02 regression: when a 13D Companion is borrowed, non-prior self-map rows whose write batch is missing
+// from the companion's keyframe manager must be dropped BEFORE the solver runs (never treated as exact zero-anchor
+// geometry that crushes J_L and variance to 0). Anchored rows in the same scan survive and preserve J_L = 1.00.
+TEST(SpatialKeyframeWitness, BorrowedCompanionDropsUnanchoredSelfMapRowsBeforeSolver)
+{
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->params.extrinsic_est_en = false;
+  scan->start(true, false);
+  const std::uint32_t gen = *mapGeneration(scan->map);
+
+  // Add a second self-map patch at z = 5.0 written under scan seq 99 that is NOT registered in companion's kfMgr_.
+  PointVector orphanPatch;
+  for (int x = -3; x <= 3; ++x) {
+    for (int y = -3; y <= 3; ++y) {
+      PointType p{};
+      p.x = 0.1f * x;
+      p.y = 0.1f * y;
+      p.z = 5.0f;
+      orphanPatch.push_back(p);
+    }
+  }
+  addScanSeed(scan->map, orphanPatch, 99);
+
+  // Initialize a 13D FixedMapSkfCompanion with P_stoch = 0 and J_L(2, 7) = 1.0, and clone anchor for scan 1 (patch A).
+  ExportProducerSetup setup;
+  setup.clockDomain = "test_p0_02";
+  setup.extrinsicEstimated = false;
+  fe::FixedMapSkfCompanion companion;
+  const fe::LiveStateMatrix pZero = fe::LiveStateMatrix::Zero(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  fe::LiveThetaMatrix jSeed = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
+  jSeed(2, 7) = 1.0;
+  fe::EndpointSummary ep{};
+  ep.stamp = fe::ClockStamp{setup.clockDomain, 1, 100000000LL};
+  ep.pOdomBase = Eigen::Vector3d::Zero();
+  ep.qOdomBase = Eigen::Quaterniond::Identity();
+  ep.construction = fe::EndpointConstruction::kCommittedFeScan;
+  const fe::Row6xLiveMatrix fBase = exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
+  ASSERT_TRUE(companion.initialize(exportCompanionConfig(setup, fe::B2CappedConfig::schemeBeta()),
+                                   pZero,
+                                   jSeed,
+                                   ep,
+                                   fBase,
+                                   lBase));
+  fe::MapWriteWitness commit;
+  commit.writeKey = {1, gen, static_cast<std::uint8_t>(MapPointOrigin::kScanSeed)};
+  commit.scanTimeSec = 0.1;
+  commit.positionOdom = Eigen::Vector3d::Zero();
+  commit.rotationOdom = Eigen::Quaterniond::Identity();
+  commit.fWriteClone = fBase;
+  commit.lWriteTheta = lBase;
+  const fe::MapWriteResult res = companion.onMapWriteCommitted(commit);
+  ASSERT_EQ(res.decision.action, fe::AnchorAction::kCreateNewAnchor);
+  ASSERT_NE(companion.keyframeManager().lookupWriteBatchShortCov(commit.writeKey), nullptr);
+  ASSERT_EQ(companion.keyframeManager().lookupWriteBatchShortCov({99, gen, 2}), nullptr);
+
+  // Put the exact same state into esekf: P_stoch = 0, J_L(2, 7) = 1.0.
+  scan->filter.change_P(esekfom::esekf<state_ikfom, 12, input_ikfom>::cov::Zero());
+  scan->filter.resetCalibration();
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::CalibrationHistory bSeed =
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::CalibrationHistory::Zero();
+  bSeed(2, 7) = 1.0;
+  scan->filter.applyLinearStep(esekfom::esekf<state_ikfom, 12, input_ikfom>::cov::Identity(),
+                               esekfom::esekf<state_ikfom, 12, input_ikfom>::cov::Zero(),
+                               &bSeed);
+  ASSERT_NEAR((*scan->filter.calibrationHistory())(2, 7), 1.0, 1e-15);
+
+  const fe::LiveStateMatrix id18 = fe::LiveStateMatrix::Identity(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  scan->measurement.lendKeyframes(&companion, id18);
+
+  // Case 1: Mixed scan hitting both anchored patch A (z=1) and unanchored orphan patch B (z=5).
+  scan->measurement.beginScan();
+  const std::size_t mixedCount = 32;
+  ASSERT_TRUE(scan->measurement.prepareScan(mixedCount, scan->count));
+  scan->measurement.resizeNormals(mixedCount);
+  scan->measurement.resizeNeighbours(mixedCount);
+  scan->body.resize(mixedCount);
+  scan->world.resize(mixedCount);
+  for (std::size_t i = 0; i < 16; ++i) {
+    scan->body[i] = scan->patch[i];
+    scan->body[i].z += 0.005f;
+  }
+  for (std::size_t i = 0; i < 16; ++i) {
+    scan->body[16 + i] = orphanPatch[i];
+    scan->body[16 + i].z += 0.005f;
+  }
+  double solveTime = 0.0;
+  scan->filter.update_iterated_dyn_share_modified(0.001, solveTime);
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+  EXPECT_NEAR((*scan->filter.calibrationHistory())(2, 7), 1.0, 1e-12);
+  EXPECT_GE(scan->filter.totalCovariance()(2, 2), 1.0 - 1e-11);
+  EXPECT_FALSE(scan->measurement.unanchoredRows());
+
+  // Case 2: Scan hitting ONLY unanchored orphan patch B (z=5) -> deferred cleanly, J_L & variance preserved at 1.00.
+  scan->measurement.beginScan();
+  const std::size_t orphanOnlyCount = 16;
+  ASSERT_TRUE(scan->measurement.prepareScan(orphanOnlyCount, scan->count));
+  scan->measurement.resizeNormals(orphanOnlyCount);
+  scan->measurement.resizeNeighbours(orphanOnlyCount);
+  scan->body.resize(orphanOnlyCount);
+  scan->world.resize(orphanOnlyCount);
+  for (std::size_t i = 0; i < orphanOnlyCount; ++i) {
+    scan->body[i] = orphanPatch[i];
+    scan->body[i].z += 0.005f;
+  }
+  scan->filter.update_iterated_dyn_share_modified(0.001, solveTime);
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+  EXPECT_NEAR((*scan->filter.calibrationHistory())(2, 7), 1.0, 1e-12);
+  EXPECT_GE(scan->filter.totalCovariance()(2, 2), 1.0 - 1e-11);
+  scan->measurement.lendKeyframes(nullptr, id18);
+}
+
+// Carbon P0-2A-1 & Astra P1-02 regression:
+// (1) Standstill zero-sigma assign_velocity_with_covariance(0, 0.0) after calibration_started_ == true uses an
+//     exact linear velocity projection (zeroing velocity rows of P and J, preserving preLidarStepsExact() and
+//     calibrationHistory() != nullptr — never locking out future LiDAR registration).
+// (2) Unwitnessed change_x -> wheel update (sqrt(2) reacquire) -> Companion kResetFilterOnly (Epoch 2 retaining
+//     Epoch 1 anchors) -> next-scan borrow & real LiDAR update hitting pre-epoch Anchor 1:
+//     update succeeds (data.valid == true), totalCovariance() >= P_true (Split-CI protects against unknown
+//     correlation with pre-epoch anchor), Companion (P_LL, J_L, M_L) matches esekf to < 1e-13, AND
+//     Companion::touchedPreEpochAnchor() latches true.
+TEST(SpatialKeyframeWitness, StandstillZeroSigmaAndChangeXRecoverWithPreEpochSplitCi)
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->params.extrinsic_est_en = false;
+  scan->start(true, false);
+  const std::uint32_t gen = *mapGeneration(scan->map);
+
+  ExportProducerSetup setup;
+  setup.clockDomain = "test_p0_2a_1";
+  setup.extrinsicEstimated = false;
+  const fe::CompanionConfig cfg = exportCompanionConfig(setup, fe::B2CappedConfig::schemeBeta());
+  fe::FixedMapSkfCompanion companion;
+
+  // Seed Epoch 1: live state and cloned Anchor 1 both carry unit wheel error e_z = w_0 (P_stoch = 0, J(2, 7) = 1).
+  Cov pSeed = Cov::Zero();
+  pSeed(12, 12) = 0.25;  // non-zero velocity variance to exercise standstill projection
+  scan->filter.change_P(pSeed);
+  scan->filter.resetCalibration();
+  Filter::CalibrationHistory bSeed = Filter::CalibrationHistory::Zero();
+  bSeed(2, 7) = 1.0;
+  bSeed(12, 7) = 0.5;
+  scan->filter.applyLinearStep(Cov::Identity(), Cov::Zero(), &bSeed);
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+
+  fe::EndpointSummary ep1{};
+  ep1.stamp = fe::ClockStamp{setup.clockDomain, 1, 100000000LL};
+  ep1.pOdomBase = Eigen::Vector3d::Zero();
+  ep1.qOdomBase = Eigen::Quaterniond::Identity();
+  ep1.construction = fe::EndpointConstruction::kCommittedFeScan;
+  const fe::Row6xLiveMatrix fBase = exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
+  ASSERT_TRUE(companion.initialize(cfg,
+                                   exportLiveBlock(scan->filter.get_P()),
+                                   exportLiveTheta(*scan->filter.calibrationHistory()),
+                                   ep1,
+                                   fBase,
+                                   lBase));
+  fe::MapWriteWitness commit;
+  commit.writeKey = {1, gen, static_cast<std::uint8_t>(MapPointOrigin::kScanSeed)};
+  commit.scanTimeSec = 0.1;
+  commit.positionOdom = Eigen::Vector3d::Zero();
+  commit.rotationOdom = Eigen::Quaterniond::Identity();
+  commit.fWriteClone = fBase;
+  commit.lWriteTheta = lBase;
+  ASSERT_EQ(companion.onMapWriteCommitted(commit).decision.action, fe::AnchorAction::kCreateNewAnchor);
+  const auto * batch1 = companion.keyframeManager().lookupWriteBatchShortCov(commit.writeKey);
+  ASSERT_NE(batch1, nullptr);
+  const std::uint16_t preEpochSlot = batch1->anchorSlot;
+  ASSERT_EQ(companion.keyframeManager().anchorRecord(preEpochSlot)->bornExportEpoch, 1U);
+
+  // Part 1 (P0-2A-1 / NEW-P0-02): positive standstill sigma performs exact linear velocity projection preserving
+  // preLidarStepsExact() and calibrationHistory() != nullptr without collapsing P_vv -> 0.
+  scan->filter.restartLinearSteps();
+  scan->filter.assign_velocity_with_covariance(V3D::Zero(), 0.02);
+  EXPECT_TRUE(scan->filter.preLidarStepsExact());
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+  EXPECT_NEAR((*scan->filter.calibrationHistory())(12, 7), 0.0, 1e-15);
+  EXPECT_NEAR(scan->filter.get_P()(12, 12), 0.02 * 0.02, 1e-15);
+  EXPECT_NEAR((*scan->filter.calibrationHistory())(2, 7), 1.0, 1e-15);
+
+  // Part 2 (P0-2A-1 + P1-02): change_x folds J Sigma J^T into P_ (so P_(2,2) == 1.0, J == 0), sets
+  // wheel_theta_reacquire_ = true while keeping calibration_known_ == true.
+  state_ikfom st = scan->filter.get_x();
+  scan->filter.change_x(st);
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+  EXPECT_TRUE(scan->filter.calibrationHistory()->isZero(0.0));
+  EXPECT_NEAR(scan->filter.get_P()(2, 2), 1.0, 1e-14);
+
+  // Wheel update after change_x reacquires rigid wheel column with sqrt(2) scale.
+  Eigen::Matrix<double, 1, 23> hWheel = Eigen::Matrix<double, 1, 23>::Zero();
+  hWheel(12) = 1.0;
+  Eigen::Matrix<double, 1, 9> sWheel = Eigen::Matrix<double, 1, 9>::Zero();
+  sWheel(0) = 0.5;
+  Filter::LinearUpdateStep<1> wStep;
+  const Eigen::Matrix<double, 1, 1> rWheel = Eigen::Matrix<double, 1, 1>::Constant(0.05);
+  ASSERT_TRUE(scan->filter.update_split<1>(
+    1, hWheel, Eigen::Matrix<double, 1, 1>::Zero(), rWheel, Cov::Zero(), wStep, nullptr, &sWheel, nullptr, 0.2));
+  EXPECT_NEAR(scan->filter.wheelThetaScale(), std::sqrt(2.0), 1e-15);
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+
+  // Companion restarts with kResetFilterOnly -> Epoch 2, retaining Epoch 1 anchor in storage_ and kfMgr_.
+  fe::EndpointSummary ep2 = ep1;
+  ep2.stamp.ns = 200000000LL;
+  fe::EpochTransition tr;
+  tr.kind = fe::EpochTransitionKind::kResetFilterOnly;
+  tr.resetPLl = exportLiveBlock(scan->filter.get_P());
+  tr.resetJL = exportLiveTheta(*scan->filter.calibrationHistory());
+  tr.resetML = exportLiveXi(scan->filter.gaitBiasCross());
+  tr.resetEndpoint = ep2;
+  tr.resetFBaseLive = fBase;
+  tr.resetLBaseTheta = lBase;
+  ASSERT_TRUE(companion.onEpochTransition(tr));
+  ASSERT_EQ(companion.exportEpoch(), 2U);
+  ASSERT_NE(companion.keyframeManager().anchorRecord(preEpochSlot), nullptr);
+  ASSERT_EQ(companion.keyframeManager().anchorRecord(preEpochSlot)->bornExportEpoch, 1U);
+  ASSERT_EQ(companion.checkPinPreconditions(ep2.stamp), fe::PinError::kNone);
+
+  // Next scan borrows Companion and runs real LiDAR update against pre-epoch Anchor 1.
+  const fe::LiveStateMatrix id18 = fe::LiveStateMatrix::Identity(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  scan->measurement.lendKeyframes(&companion, id18);
+  scan->filter.restartLinearSteps();
+  scan->measurement.beginScan();
+  ASSERT_TRUE(scan->measurement.prepareScan(32, scan->count));
+  scan->measurement.resizeNormals(32);
+  scan->measurement.resizeNeighbours(32);
+  scan->body.resize(32);
+  scan->world.resize(32);
+  for (int i = 0; i < 32; ++i) {
+    scan->body[i] = scan->patch[static_cast<std::size_t>(i) % scan->patch.size()];
+    scan->body[i].z += 0.005f;
+  }
+  double solveTime = 0.0;
+  scan->filter.update_iterated_dyn_share_modified(0.001, solveTime);
+  EXPECT_EQ(scan->effective, 32);
+  ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
+  // True z error is still e_z = w_0 (variance 1.0) because both live state and pre-epoch Anchor 1 share w_0.
+  EXPECT_GE(scan->filter.totalCovariance()(2, 2), 1.0 - 1e-11);
+
+  // Replay the closed LiDAR witness into Companion and verify bit-exact match + pre-epoch contamination latch!
+  const auto & lu = scan->filter.clusteredPoseUpdate();
+  const auto * eq = scan->measurement.poseEquations();
+  ASSERT_NE(eq, nullptr);
+  ASSERT_EQ(eq->hit_slots.size(), 1U);
+  ASSERT_EQ(eq->hit_slots.front(), preEpochSlot);
+  fe::LidarUpdateWitness lw;
+  lw.aTop18 = exportLiveBlock(lu.aTop18);
+  lw.aTop18(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
+  lw.hitSlots = eq->hit_slots;
+  lw.wTop18 = Eigen::MatrixXd::Zero(fe::kLiveUpdateDim, fe::kPoseTangentDim);
+  for (std::size_t r = 0; r < kExportLiveFromFilter.size(); ++r) {
+    lw.wTop18.row(static_cast<Eigen::Index>(r)) = lu.wTop18.row(kExportLiveFromFilter[r]).leftCols<fe::kPoseTangentDim>();
+  }
+  lw.cThetaTop18 = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
+  lw.qKTop18 = exportLiveBlock(lu.qKTop18);
+  ASSERT_TRUE(companion.onLidarClusterUpdate(lw));
+  EXPECT_EQ(companion.checkPinPreconditions(ep2.stamp), fe::PinError::kTargetBeforeCheckpointHorizon);
+  EXPECT_LT((companion.storage().pLl() - exportLiveBlock(scan->filter.get_P())).cwiseAbs().maxCoeff(), 1e-13);
+  EXPECT_LT((companion.storage().jL() - exportLiveTheta(*scan->filter.calibrationHistory())).cwiseAbs().maxCoeff(),
+            1e-13);
+  EXPECT_LT((companion.storage().mL() - exportLiveXi(scan->filter.gaitBiasCross())).cwiseAbs().maxCoeff(), 1e-13);
+  scan->measurement.lendKeyframes(nullptr, id18);
+}
+
+// Astra P1-03 regression: opticalLever must subtract R_0^T * Delta_p using the fixed deskew-end rotation R_0
+// (not the current IEKF iterate R_i) and index point_world_displacement via compressed selected_raw_indices.
+// Astra's exact counterexample: R_0 = I, R_i = Rz(90 deg), Delta_p = e_x, n = e_z, q = (-1, -1, 1) ->
+// opticalLever = q x e_z = (-1, 1, 0) (non-zero, NOT zero!).
+TEST(SpatialKeyframeWitness, OpticalLeverUsesFixedDeskewRotationNotIterateRotation)
+{
+  auto scan = std::make_unique<WitnessScanFixture>();
+  scan->params.extrinsic_est_en = false;
+  scan->start(true, false);
+
+  // Put iterate state at R_i = Rz(90 deg), pos = (10, 0, 0) (patch centerX = 10.0), while deskew_rot_end is fixed R_0 = I.
+  const Eigen::Matrix3d R_i = Eigen::AngleAxisd(0.5 * M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  state_ikfom st = scan->filter.get_x();
+  st.pos = Eigen::Vector3d(10.0, 0.0, 0.0);
+  st.rot = SO3(R_i);
+  st.offset_R_L_I = SO3(Eigen::Matrix3d::Identity());
+  st.offset_T_L_I = Eigen::Vector3d::Zero();
+
+  // Build 16 points where raw index 0 is far away (rejected so selected_raw_indices is non-contiguous!),
+  // and raw indices 1..15 hit the z = 1.0 flat patch with body point p' = q + R_0^T Delta_p where
+  // q = (-1, -1, 1), Delta_p = (1, 0, 0) -> p' = (0, -1, 1), world = R_i * p' = (1, 0, 1) (right on the patch!).
+  scan->measurement.beginScan();
+  constexpr int kTotal = 16;
+  ASSERT_TRUE(scan->measurement.prepareScan(kTotal, scan->count));
+  scan->measurement.resizeNormals(kTotal);
+  scan->measurement.resizeNeighbours(kTotal);
+  scan->body.resize(kTotal);
+  scan->world.resize(kTotal);
+  std::vector<Eigen::Vector3d> worldDisp(kTotal, Eigen::Vector3d::Zero());
+  // Index 0: outlier far from patch so it gets rejected, shifting selected_raw_indices[0] == 1.
+  scan->body[0].x = 50.0f;
+  scan->body[0].y = 50.0f;
+  scan->body[0].z = 50.0f;
+  scan->body[0].curvature = 0.0f;
+  // Indices 1..15: R_i * (0, -1, 1) = (1, 0, 1), patch around x in [-0.3, 0.3], y in [-0.3, 0.3], z = 1.0 ->
+  // use patch center shifted by choosing q = (-1.0, -0.05*(i-8), 1.0) + Delta_p = (1, 0, 0) -> p' = (0, -0.05*(i-8), 1),
+  // R_i * p' = (0.05*(i-8), 0, 1) on the patch, and for i=1 with q=(-1, -0.2, 1):
+  // Let's also set R_0 = I, Delta_p = (1, 0, 0), p' = (0, -0.1, 1) -> q = p' - R_0^T Delta_p = (-1, -0.1, 1),
+  // R_i * p' = (0.1, 0, 1.0) on patch (n = +e_z, R_i^T n = e_z),
+  // exact opticalLever = q x e_z = (-0.1, +1.0, 0) (vs buggy p' - R_i^T Delta_p = (0, +0.9, 1) -> (0.9, 0, 0)!).
+  for (int i = 1; i < kTotal; ++i) {
+    scan->body[i].x = 0.0f;
+    scan->body[i].y = -0.1f;
+    scan->body[i].z = 1.0f;
+    scan->body[i].curvature = 50.0f;  // t = 0.5 of 0.1 s scan -> non-zero gyro deskew weight!
+    worldDisp[i] = Eigen::Vector3d(1.0, 0.0, 0.0);
+  }
+
+  lio_slam_core::LidarDeskewUpdate deskewUpdate;
+  deskewUpdate.duration = 0.1;
+  deskewUpdate.gyro_psd = 1.0;
+  deskewUpdate.accel_psd = 0.0;
+  deskewUpdate.point_world_displacement = &worldDisp;
+  deskewUpdate.deskew_rot_end = Eigen::Matrix3d::Identity();
+  deskewUpdate.has_deskew_rot_end = true;
+  scan->measurement.setDeskewUpdate(&deskewUpdate);
+
+  esekfom::dyn_share_datastruct<double> data;
+  data.valid = true;
+  data.converge = true;
+  scan->evaluate(st, data);
+  ASSERT_TRUE(data.valid);
+  ASSERT_EQ(scan->effective, kTotal - 1);
+  // With fixed R_0 = I, q = (-1, -0.1, 1), n_body = R_i^T e_z = e_z, opticalLever = q x e_z = (-0.1, +1.0, 0).
+  // The gyro deskew score noise in shared(3..5, 3..5) MUST have dominant energy along the Y rotational axis
+  // (opticalLever_y^2 = 1.0 >> opticalLever_x^2 = 0.01), whereas buggy R_i^T Delta_p puts it on X!
+  const Eigen::Matrix3d gyroNoise = deskewUpdate.shared.block<3, 3>(3, 3);
+  EXPECT_GT(gyroNoise(1, 1), 10.0 * gyroNoise(0, 0));
+  scan->measurement.setDeskewUpdate(nullptr);
+}
+
+// Astra P1-04 regression: wheel update_split must measure gait elapsed time against its explicit now_sec
+// rather than a later queued IMU sample stamp stored in noteMeasurementImuStamp().
+TEST(SpatialKeyframeWitness, WheelUpdateUsesExplicitNowSecNotFutureImuWatermark)
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+
+  Filter kf;
+  Cov p0 = Cov::Zero();
+  p0(12, 12) = 1.0;
+  kf.change_P(p0);
+
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(12) = 1.0;
+  Eigen::Matrix<double, 1, 9> s = Eigen::Matrix<double, 1, 9>::Zero();
+  s(6) = -1.0;
+  Filter::LinearUpdateStep<1> u1;
+  ASSERT_TRUE(kf.update_split<1>(1, h, Scalar::Zero(), Scalar::Constant(0.01), Cov::Zero(), u1, nullptr, &s, nullptr, 100.000));
+  const double m1 = kf.gaitBiasCross()(12, 0);
+  ASSERT_GT(std::abs(m1), 0.1);
+
+  // Set future IMU watermark past the 25 s cutoff (125.010 s), while actual wheel measurement is at 124.995 s
+  // (still inside the cutoff, rho = exp(-24.995 / 5.0) > 0).
+  kf.noteMeasurementImuStamp(125010000000LL);
+  Filter::LinearUpdateStep<1> u2;
+  ASSERT_TRUE(kf.update_split<1>(1, h, Scalar::Zero(), Scalar::Constant(0.01), Cov::Zero(), u2, nullptr, &s, nullptr, 124.995));
+  const double expectedRho = Filter::gaitBiasDecay(24.995);
+  ASSERT_GT(expectedRho, 0.0);
+  const double expectedM2 = u2.transition(12, 12) * (expectedRho * m1) - u2.gain(12, 0) * (-1.0);
+  EXPECT_NEAR(kf.gaitBiasCross()(12, 0), expectedM2, 1e-14);
+}
+
+// Astra P2-01 regression: reconfiguring the file-scope filter from a ledger-backed profile to a bare profile
+// clears columns 0..6 of thetaCovariance() to exact 0 while keeping wheel columns 7..12 at I_6.
+TEST(SpatialKeyframeWitness, ReconfiguringToNoLedgerZeroesStaleLidarThetaPrior)
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  Filter kf;
+  Filter::LidarThetaCovariance lidarCov = 0.05 * Filter::LidarThetaCovariance::Identity();
+  kf.setLidarThetaCovariance(lidarCov);
+  EXPECT_NEAR(kf.thetaCovariance()(0, 0), 0.05, 1e-15);
+  EXPECT_NEAR(kf.thetaCovariance()(6, 6), 0.05, 1e-15);
+
+  kf.setLidarThetaCovariance(Filter::LidarThetaCovariance::Zero());
+  EXPECT_TRUE(kf.thetaCovariance().topLeftCorner<7, 7>().isZero(0.0));
+  EXPECT_TRUE((kf.thetaCovariance().bottomRightCorner<6, 6>() - Eigen::Matrix<double, 6, 6>::Identity()).isZero(0.0));
 }
 }  // namespace

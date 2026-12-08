@@ -307,6 +307,7 @@ void FrontendParameters::declareImuGapToWheel(rclcpp::Node & node)
   declareOnly(node, constraints.wheel_slip_fx_window_s);
   declareOnly(node, constraints.wheel_lever_arm);
   declareOnly(node, constraints.wheel_lever_sigma);
+  declareOnly(node, constraints.wheel_mount_sigma);
 }
 
 void FrontendParameters::readOutputs(const rclcpp::Node & node,
@@ -924,6 +925,10 @@ void checkWheelModel(const rclcpp::Node & node, const FrontendParams & v)
           "wheel_lever_sigma",
           "finite and >= 0",
           v.wheel_lever_sigma);
+  require(std::isfinite(v.wheel_mount_sigma) && v.wheel_mount_sigma >= 0.0,
+          "wheel_mount_sigma",
+          "finite and >= 0",
+          v.wheel_mount_sigma);
   require(std::isfinite(v.wheel_vel_noise_vx) && v.wheel_vel_noise_vx >= 0.0,
           "wheel_vel_noise_vx",
           "finite and >= 0",
@@ -963,6 +968,7 @@ void FrontendParameters::readWheel(const rclcpp::Node & node, FrontendStartup & 
   std::vector<double> lever;
   readInto(node, constraints.wheel_lever_arm, lever);
   readInto(node, constraints.wheel_lever_sigma, values_.wheel_lever_sigma);
+  readInto(node, constraints.wheel_mount_sigma, values_.wheel_mount_sigma);
   if (lever.size() != 3u) {
     RCLCPP_FATAL(node.get_logger(), "wheel_lever_arm must have exactly 3 elements, got %zu", lever.size());
     throw std::invalid_argument("wheel_lever_arm size mismatch");

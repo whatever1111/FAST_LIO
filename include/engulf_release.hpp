@@ -134,6 +134,10 @@ struct VelocityAssignment
   Eigen::Matrix3d noise = Eigen::Matrix3d::Zero();
   Eigen::Matrix3d shared = Eigen::Matrix3d::Zero();
   Eigen::Matrix<double, 3, 9> persistent = Eigen::Matrix<double, 3, 9>::Zero();
+  // Reference-velocity sensitivity (I - D) J_ref_v (3 x 13) and stochastic covariance (I - D) P_ref_vv (I - D)^T
+  // carried through a scan-hole velocity clamp v+ = r + f(v - r).
+  Eigen::Matrix<double, 3, 13> ref_theta = Eigen::Matrix<double, 3, 13>::Zero();
+  Eigen::Matrix3d ref_vel_cov = Eigen::Matrix3d::Zero();
 };
 
 /// The assignment as a transform of the whole error: F the identity but for the velocity's rows, Q_ext the noise on
@@ -189,13 +193,15 @@ inline VelocityAssignment releaseVelocityAssignment(const ReleaseVelocityDecisio
 
 /// The scan-hole guard's clamp of the velocity change across a hole, v+ = v_ref + (dv_max / |d|) d, d = v - v_ref,
 /// v_ref the velocity before the hole: no clamp (kKeep) unless |d| > dv_max. The clamp's derivative takes the
-/// velocity's error by (dv_max / |d|)(I - d^ d^T): its part across d shrinks with the change, its part along d is
-/// gone, for the clamp puts the value at the cap whatever it was. How well that value is known is the cap itself
-/// along d (the change the guard admits, 1-sigma dv_max) and the guard's sigma on every axis.
+/// current velocity's error by D = (dv_max / |d|)(I - d^ d^T) and the reference velocity's error by (I - D), so
+/// delta v+ = D delta v + (I - D) delta v_ref + e_cap. When ref_j_vel / ref_p_vel are supplied, (I - D) J_ref_v
+/// and (I - D) P_ref_vv (I - D)^T are carried into the filter and export witness.
 inline VelocityAssignment clampedVelocityAssignment(const Eigen::Vector3d & velocity,
                                                     const Eigen::Vector3d & reference,
                                                     double dv_max,
-                                                    double sigma)
+                                                    double sigma,
+                                                    const Eigen::Matrix<double, 3, 13> * ref_j_vel = nullptr,
+                                                    const Eigen::Matrix3d * ref_p_vel = nullptr)
 {
   VelocityAssignment a;
   a.velocity = velocity;
@@ -207,12 +213,21 @@ inline VelocityAssignment clampedVelocityAssignment(const Eigen::Vector3d & velo
   const double ratio = dv_max / norm;
   const Eigen::Vector3d along = d / norm;
   const Eigen::Matrix3d radial = along * along.transpose();
+  const Eigen::Matrix3d D = ratio * (Eigen::Matrix3d::Identity() - radial);
+  const Eigen::Matrix3d keep_ref = Eigen::Matrix3d::Identity() - D;
   a.kind = VelocityAssignment::Kind::kLinear;
   a.velocity = reference + ratio * d;
-  a.rows.middleCols<3>(imu_step_detail::kVel) = ratio * (Eigen::Matrix3d::Identity() - radial);
+  a.rows.middleCols<3>(imu_step_detail::kVel) = D;
   a.noise = dv_max * dv_max * radial;
   if (std::isfinite(sigma) && sigma > 0.0) {
     a.noise.diagonal().array() += sigma * sigma;
+  }
+  if (ref_j_vel != nullptr && ref_j_vel->allFinite()) {
+    a.ref_theta.noalias() = keep_ref * (*ref_j_vel);
+  }
+  if (ref_p_vel != nullptr && ref_p_vel->allFinite()) {
+    const Eigen::Matrix3d cov_ref = keep_ref * (*ref_p_vel) * keep_ref.transpose();
+    a.ref_vel_cov = 0.5 * (cov_ref + cov_ref.transpose());
   }
   return a;
 }
@@ -220,16 +235,12 @@ inline VelocityAssignment clampedVelocityAssignment(const Eigen::Vector3d & velo
 /// Applies an assignment to the filter (esekf), with the window (ImuSpecificForceWindow) whose part G of the
 /// covariance bounds what the IMU noise the prediction took drives in the filter's error; the window has followed the
 /// filter's earlier updates. Kept: nothing. Overwritten: the legacy write with the covariance as it was. Linear: the
-/// velocity and its step, which the covariance, the export companion's record and, through the filter's update
-/// transition, G all take (assign_velocity_linear). With a shared part c the step is the split covariance
-/// intersection's with half weights (ImuProcess::dependentUpdate()): Cov(F e + c) <= F (P + G) F^T + 2 Cov(c), as
-/// e - d is independent of c for d the IMU-driven part, Cov(d) <= G; the covariance takes F (P + G) F^T + Q +
-/// 2 E Cov(c) E^T, E the velocity's columns, and G the bound 2 F G F^T + 2 E Cov(c) E^T (onDependentUpdate()) in place
-/// of the transition.
-// MERGE-HOOK(Bucket 1): the linear case becomes the velocity write and
-// kf.apply_linear_state_transform(transition, noise, &persistent), so the persistent sensitivity J takes S too.
+/// velocity mean (set_velocity) and its pure-congruence error transform (apply_linear_state_transform), which updates
+/// the stochastic covariance P_, the 13D persistent calibration sensitivity J (columns 7..12 for the six rigid leg
+/// parameters), the 5 s rolling gait-bias envelope xi_source_, and the pre/post linear-step witness record. With a
+/// shared gyro part c, G takes the Split-CI bound 2 F G F^T + 2 E Cov(c) E^T (onDependentUpdate()).
 template<typename Filter, typename Window>
-void applyVelocityAssignment(Filter & kf, Window & window, const VelocityAssignment & a)
+void applyVelocityAssignment(Filter & kf, Window & window, const VelocityAssignment & a, double now_sec = 0.0)
 {
   if (a.kind == VelocityAssignment::Kind::kKeep) {
     return;
@@ -242,20 +253,34 @@ void applyVelocityAssignment(Filter & kf, Window & window, const VelocityAssignm
   ExactImuStep23::Matrix noise;
   Eigen::Matrix<double, 23, 9> persistent;
   velocityStateTransform(a, transition, noise, persistent);
-  noise.noalias() += persistent * persistent.transpose();
-  if (a.shared.isZero(0.0)) {
-    kf.assign_velocity_linear(a.velocity, transition, noise);
-    return;
+  const bool has_shared = !a.shared.isZero(0.0);
+  const bool has_ref_theta = !a.ref_theta.isZero(0.0);
+  const bool has_ref_cov = !a.ref_vel_cov.isZero(0.0);
+  typename Filter::CalibrationHistory b_theta_ref = Filter::CalibrationHistory::Zero();
+  if (has_ref_theta) {
+    b_theta_ref.template middleRows<3>(imu_step_detail::kVel) = a.ref_theta;
   }
-  Eigen::Matrix<double, 23, 3> velocity_columns = Eigen::Matrix<double, 23, 3>::Zero();
-  velocity_columns.middleRows<3>(imu_step_detail::kVel).setIdentity();
-  const ExactImuStep23::Matrix carried = transition * window.dependentCovariance() * transition.transpose();
-  noise += 0.5 * (carried + carried.transpose());
-  noise.noalias() += velocity_columns * (2.0 * a.shared) * velocity_columns.transpose();
-  kf.assign_velocity_linear(a.velocity, transition, noise);
-  ExactImuStep23::Matrix taken;
-  kf.takeUpdateTransition(taken);
-  window.onDependentUpdate(transition, velocity_columns, a.shared);
+  ExactImuStep23::Matrix q_ref = ExactImuStep23::Matrix::Zero();
+  if (has_ref_cov) {
+    q_ref.template block<3, 3>(imu_step_detail::kVel, imu_step_detail::kVel) = a.ref_vel_cov;
+  }
+  const auto & g_imu = window.enabled() ? window.dependentCovariance() : kf.currentWheelImuPrior();
+  kf.set_velocity(a.velocity);
+  kf.apply_linear_state_transform(transition,
+                                  noise,
+                                  &persistent,
+                                  has_shared ? &a.shared : nullptr,
+                                  has_shared ? &g_imu : nullptr,
+                                  now_sec,
+                                  has_ref_theta ? &b_theta_ref : nullptr,
+                                  has_ref_cov ? &q_ref : nullptr);
+  if (has_shared) {
+    ExactImuStep23::Matrix taken;
+    kf.takeUpdateTransition(taken);
+    Eigen::Matrix<double, 23, 3> velocity_columns = Eigen::Matrix<double, 23, 3>::Zero();
+    velocity_columns.middleRows<3>(imu_step_detail::kVel).setIdentity();
+    window.onDependentUpdate(transition, velocity_columns, a.shared);
+  }
 }
 
 }  // namespace fast_lio

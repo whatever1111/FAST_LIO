@@ -88,13 +88,14 @@ fe::CompanionConfig exportCompanionConfig(const ExportProducerSetup & setup, con
   config.thetaLayout.push_back(timeOffset);
 
   // The wheel odometer's standardized rigid extrinsic (lever arm, then mounting rotation), weighed by unit I_6.
+  // Calibrated from leg kinematics independently of the LiDAR-to-IMU optical calibration ledger.
   fe::ThetaColumnGroup wheelRigid;
   wheelRigid.kind = fe::ThetaGroupKind::kWheelRigidExtrinsic;
   wheelRigid.headIndex = 0;
   wheelRigid.colOffset = static_cast<std::uint16_t>(kWheelRigidThetaOffset);
   wheelRigid.colDim = static_cast<std::uint16_t>(kWheelRigidThetaCols);
   wheelRigid.calibrationRef = fe::makeUnitWheelCalibrationRef();
-  wheelRigid.relationship = fe::SourceRelationship::kKnown;
+  wheelRigid.relationship = fe::SourceRelationship::kProvenIndependent;
   config.thetaLayout.push_back(wheelRigid);
 
   config.thetaCols = static_cast<std::uint16_t>(kConsiderThetaCols);
@@ -130,7 +131,9 @@ void FrontendExportCompanionHost::beginScanUpdate(FrontendMeasurement & measurem
                                                   const fe::ScanImuCompound & imuSteps,
                                                   bool preExact,
                                                   const PublishedCovarianceSteps::Covariance * preTrans,
-                                                  const PublishedCovarianceSteps::Sensitivity * preTheta)
+                                                  const PublishedCovarianceSteps::Sensitivity * preTheta,
+                                                  const PublishedCovarianceSteps::XiCross * preXi,
+                                                  double preXiDecay)
 {
   if (!worker_ || !worker_->config().liveSourcesWitnessed)
     return;
@@ -144,12 +147,26 @@ void FrontendExportCompanionHost::beginScanUpdate(FrontendMeasurement & measurem
     transition = (imuSteps.substeps[step].phiStep * transition).eval();
   if (preTrans != nullptr)
     transition = (liveTransition(*preTrans) * transition).eval();
-  if (preTheta != nullptr) {
-    const fe::LiveThetaMatrix preLiveTheta = exportLiveTheta(*preTheta);
-    measurement.lendKeyframes(companion, transition, &preLiveTheta);
-  } else {
-    measurement.lendKeyframes(companion, transition);
+  std::int64_t totalDtNs = 0;
+  for (const auto & sub : imuSteps.substeps) {
+    if (sub.dtNs > 0)
+      totalDtNs += sub.dtNs;
   }
+  const double dtImuSec = 1e-9 * static_cast<double>(totalDtNs);
+  const double scanXiDecay = fe::gaitBiasDecay(dtImuSec) * preXiDecay;
+  const bool hasPreTheta = preTheta != nullptr;
+  const bool hasPreXi = preXi != nullptr && !preXi->isZero(0.0);
+  fe::LiveThetaMatrix preLiveTheta;
+  fe::LiveXiMatrix preLiveXi;
+  if (hasPreTheta)
+    preLiveTheta = exportLiveTheta(*preTheta);
+  if (hasPreXi)
+    preLiveXi = exportLiveXi(*preXi);
+  measurement.lendKeyframes(companion,
+                            transition,
+                            hasPreTheta ? &preLiveTheta : nullptr,
+                            scanXiDecay,
+                            hasPreXi ? &preLiveXi : nullptr);
 }
 
 void FrontendExportCompanionHost::endScanUpdate(FrontendMeasurement & measurement)
@@ -222,6 +239,10 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
     if (filter.calibrationHistory != nullptr)
       feed.resetJL = exportLiveTheta(*filter.calibrationHistory);
   }
+  feed.hasResetML = filter.gaitBiasCross != nullptr;
+  if (feed.hasResetML) {
+    feed.resetML = exportLiveXi(*filter.gaitBiasCross);
+  }
   feed.endpoint.pOdomBase = posOdom;
   feed.endpoint.qOdomBase = filter.rotationOdom;
   feed.endpoint.timeJacobianOdom << filter.velocityOdom, filter.rotationOdom * filter.angularVelocityBody;
@@ -259,6 +280,10 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
       feed.preTheta = exportLiveTheta(*steps.preTheta);
     else
       feed.preTheta.setZero(fe::kLiveDimStage2MainPose, thetaCols);
+    feed.hasPreXi = steps.preXi != nullptr && !steps.preXi->isZero(0.0);
+    if (feed.hasPreXi)
+      feed.preXi = exportLiveXi(*steps.preXi);
+    feed.preXiDecay = steps.preXiDecay;
   }
   feed.hasPostStep = steps.postTransition != nullptr && steps.postNoise != nullptr;
   if (feed.hasPostStep) {
@@ -268,6 +293,10 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
       feed.postTheta = exportLiveTheta(*steps.postTheta);
     else
       feed.postTheta.setZero(fe::kLiveDimStage2MainPose, thetaCols);
+    feed.hasPostXi = steps.postXi != nullptr && !steps.postXi->isZero(0.0);
+    if (feed.hasPostXi)
+      feed.postXi = exportLiveXi(*steps.postXi);
+    feed.postXiDecay = steps.postXiDecay;
   }
   feed.hasLidarUpdate = steps.lidarUpdate != nullptr && !feed.afterSeed;
   if (!feed.hasLidarUpdate)
@@ -314,7 +343,9 @@ void FrontendExportCompanionHost::feedProducer(const FrontendMeasurement & measu
   feed->degraded = filter.degraded;
   feed->priorMapActive = filter.priorMapActive;
   feed->afterSeed = witnessed && std::exchange(seededScan_, false) && seededScanSeq_ == scan.scanSeq;
-  feed->forceRestart = witnessed ? !filter.steps.exact || (filter.gapInflated && !feed->afterSeed) : filter.gapInflated;
+  // When witnessed, IMU gap inflation is applied via applyLinearStep(I, Q_gap) and recorded inside preStep
+  // (filter.steps.exact == true), so it must NOT trigger a disruptive forceRestart.
+  feed->forceRestart = witnessed ? !filter.steps.exact : filter.gapInflated;
   if (witnessed && !feed->forceRestart)
     fillFilterSteps(*feed, measurement, filter);
   feed->unwitnessedSource = filter.unmodelledAnchor;

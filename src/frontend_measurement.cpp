@@ -278,8 +278,10 @@ void applyGate(fast_lio::MeasurementScratch & scratch,
     return;
   }
   if (params.corr_gate.mad_scale > 0.0) {
-    std::vector<double> res;
-    res.reserve(inputs.point_count);
+    std::vector<double> & res = scratch.gate_res_scratch;
+    res.clear();
+    if (res.capacity() < static_cast<std::size_t>(inputs.point_count))
+      res.reserve(static_cast<std::size_t>(inputs.point_count));
     for (int i = 0; i < inputs.point_count; i++) {
       if (scratch.point_selected_surf[i]) {
         res.push_back(scratch.normvec.points[i].intensity);
@@ -888,6 +890,7 @@ void fillClusterRows(const MeasurementScratch & scratch,
   const auto * deskew = clusters.keyframes.deskew;
   const double duration = (deskew != nullptr && deskew->duration > 0.0) ? deskew->duration : scan_duration;
   const auto * world_disp = deskew != nullptr ? deskew->point_world_displacement : nullptr;
+  const M3D disp_rot_T = (deskew != nullptr && deskew->has_deskew_rot_end) ? deskew->deskew_rot_end.transpose() : rot_T;
   // The sensor's angular noise turns the whole frame: the scan's shared pose error carries it once
   // (scanSharedPoseError), so a row's own variance leaves it out. The planes keep it.
   lio_slam_core::PhysicalPointNoiseParams ray_noise = noise;
@@ -922,7 +925,7 @@ void fillClusterRows(const MeasurementScratch & scratch,
     if (delta_p_world.isZero(0.0)) {
       row.opticalLever = Eigen::Vector3d(row.h.template segment<3>(3));
     } else {
-      row.opticalLever = Eigen::Vector3d(row.h.template segment<3>(3)) - (rot_T * delta_p_world).cross(rot_T * normal);
+      row.opticalLever = Eigen::Vector3d(row.h.template segment<3>(3)) - (disp_rot_T * delta_p_world).cross(rot_T * normal);
     }
     const double sin_incidence = range > 0.0 ? (rot * ray).cross(normal).norm() / range : 0.0;
     row.diagonalVariance = lio_slam_core::computePhysicalRayDiagonalVariance(range, sin_incidence, plane, ray_noise);
@@ -955,23 +958,104 @@ void readKeyframeTransforms(const fe::FixedMapSkfCompanion & companion,
 // are the filter's without the lidar extrinsic.
 void readKeyframeCovariance(const fe::FixedMapSkfCompanion & companion,
                             const fe::LiveStateMatrix & scan_transition,
+                            double scan_xi_decay,
+                            const fe::LiveXiMatrix * pre_xi,
                             const std::vector<std::uint16_t> & slots,
                             lio_slam_core::HitKeyframePrior & prior)
 {
   const auto & storage = companion.storage();
   const auto hits = static_cast<Eigen::Index>(slots.size());
   prior.prepareAnchorBlocks(state_ikfom::DOF, fe::kPoseTangentDim * hits);
+  prior.prepareAnchorXi(fe::kPoseTangentDim * hits);
+  prior.hasPreEpochAnchor = false;
   Eigen::Matrix<double, fe::kLiveUpdateDim, fe::kPoseTangentDim> live;
   for (Eigen::Index r = 0; r < hits; ++r) {
     const std::uint16_t slot = slots[static_cast<std::size_t>(r)];
+    const fe::SlotXiMatrix slot_xi =
+      scan_xi_decay * storage.mB().middleRows<fe::kPoseTangentDim>(fe::SkfPackedUpperStorage::poseOffset(slot));
+    prior.anchorXi.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * r) = slot_xi;
     live.noalias() = scan_transition * storage.pLb().block<fe::kLiveUpdateDim, fe::kPoseTangentDim>(
                                          0, fe::SkfPackedUpperStorage::poseOffset(slot));
+    if (pre_xi != nullptr) {
+      live.noalias() += pre_xi->topRows<fe::kLiveUpdateDim>() * slot_xi.transpose();
+    }
     for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
       prior.liveAnchor.block<1, fe::kPoseTangentDim>(kExportLiveFromFilter[row], fe::kPoseTangentDim * r) =
         live.row(static_cast<Eigen::Index>(row));
     for (Eigen::Index c = r; c < hits; ++c)
       prior.anchor.block<fe::kPoseTangentDim, fe::kPoseTangentDim>(fe::kPoseTangentDim * r, fe::kPoseTangentDim * c) =
         storage.getBbBlock(slot, slots[static_cast<std::size_t>(c)]);
+  }
+}
+
+// Protects against unknown correlation between post-reset live state and pre-epoch anchors retained across
+// a filter-only reset (kResetFilterOnly / change_x): folds pre-epoch anchor calibration covariance into
+// prior.anchor, scales pre-epoch anchor blocks by Split-CI factor 2 (matching gain_prior += P_ in esekf),
+// and zeroes pre-epoch anchorTheta/anchorXi so stale pre-reset sensitivities are never falsely cancelled.
+void applyPreEpochSplitCiProtection(const fe::FixedMapSkfCompanion & companion,
+                                    const std::vector<std::uint16_t> & slots,
+                                    bool has_calibration,
+                                    lio_slam_core::HitKeyframePrior & prior)
+{
+  const std::uint64_t cur_epoch = companion.exportEpoch();
+  const auto hits = static_cast<Eigen::Index>(slots.size());
+  prior.preEpochAnchorMask.assign(static_cast<std::size_t>(hits), 0);
+  bool any_pre_epoch = false;
+  for (Eigen::Index r = 0; r < hits; ++r) {
+    const auto * rec = companion.keyframeManager().anchorRecord(slots[static_cast<std::size_t>(r)]);
+    if (rec != nullptr && rec->bornExportEpoch < cur_epoch) {
+      prior.preEpochAnchorMask[static_cast<std::size_t>(r)] = 1;
+      any_pre_epoch = true;
+    }
+  }
+  if (!any_pre_epoch) {
+    prior.hasPreEpochAnchor = false;
+    prior.preEpochAnchorMask.clear();
+    return;
+  }
+  prior.hasPreEpochAnchor = true;
+  const bool fold_theta = has_calibration && prior.thetaCov.cols() == kConsiderThetaCols &&
+                          prior.anchorTheta.rows() >= fe::kPoseTangentDim * hits;
+  // Split-CI partition between current-epoch (L, C) and pre-epoch anchors E:
+  //   - decouple (L, C) from E (zero liveAnchor[:, e], zero anchor(e, c) / (c, e))
+  //   - fold pre-epoch calibration sensitivity J_e Sigma J_e'^T into anchor(e, e')
+  //   - double all retained blocks: 2*(P_LL, P_LC, P_CC) and 2*(P_EE + J_E Sigma J_E^T)
+  //   - zero pre-epoch anchorTheta[e] and anchorXi[e] so stale pre-reset sensitivities are never cancelled.
+  for (Eigen::Index r = 0; r < hits; ++r) {
+    const bool pre_r = prior.preEpochAnchorMask[static_cast<std::size_t>(r)] != 0;
+    if (pre_r) {
+      prior.liveAnchor.middleCols<fe::kPoseTangentDim>(fe::kPoseTangentDim * r).setZero();
+    } else {
+      prior.liveAnchor.middleCols<fe::kPoseTangentDim>(fe::kPoseTangentDim * r) *= 2.0;
+    }
+    for (Eigen::Index c = r; c < hits; ++c) {
+      const bool pre_c = prior.preEpochAnchorMask[static_cast<std::size_t>(c)] != 0;
+      auto blk = prior.anchor.block<fe::kPoseTangentDim, fe::kPoseTangentDim>(
+        fe::kPoseTangentDim * r, fe::kPoseTangentDim * c);
+      if (pre_r != pre_c) {
+        blk.setZero();
+        continue;
+      }
+      if (pre_r && fold_theta) {
+        const auto j_r = prior.anchorTheta.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * r);
+        const auto j_c = prior.anchorTheta.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * c);
+        blk.noalias() += j_r * prior.thetaCov * j_c.transpose();
+      }
+      blk *= 2.0;
+    }
+  }
+  for (Eigen::Index r = 0; r < hits; ++r) {
+    if (prior.preEpochAnchorMask[static_cast<std::size_t>(r)] != 0) {
+      if (fold_theta) {
+        prior.anchorTheta.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * r).setZero();
+      }
+      prior.anchorXi.middleRows<fe::kPoseTangentDim>(fe::kPoseTangentDim * r).setZero();
+    }
+  }
+  // Split-CI (NEW-P1-01): also scale current-epoch calibration prior by 2 so both halves of the Split-CI
+  // partition — current-epoch (P_LL, P_LC, P_CC, theta) and pre-epoch (P_EE + J_E Sigma J_E^T) — carry weight 2.
+  if (fold_theta) {
+    prior.thetaCov *= 2.0;
   }
 }
 
@@ -1126,6 +1210,36 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
   clusters_.pose_rows.resize(count);
   fillClusterRows(
     scratch_, params_.lidar_noise, clusters_.companion, state, data, scan_duration, clusters_, clusters_.pose_rows);
+  const auto * deskew = clusters_.keyframes.deskew;
+  const bool borrowed_calibration =
+    clusters_.companion != nullptr && clusters_.companion->storage().thetaDim() == kConsiderThetaCols;
+  const bool unborrowed_sensitivity =
+    deskew != nullptr && (deskew->live_calibration == nullptr || !deskew->live_calibration->isZero(0.0));
+  const bool calibration = params_.fe_calibration_ledger.present || borrowed_calibration || unborrowed_sensitivity;
+  // Never let non-prior self-map rows with missing anchor write records enter the main filter solver when
+  // companion or calibration tracking is active: treating an unanchored self-map point as exact crushes J_L
+  // and variance toward 0 along shared rigid directions. Retain resolved anchored rows and pure-prior rows.
+  if ((clusters_.companion != nullptr || calibration) && clusters_.unanchored_rows) {
+    std::size_t kept = 0;
+    for (std::size_t r = 0; r < clusters_.pose_rows.size(); ++r) {
+      const std::uint32_t raw_point = scratch_.selected_raw_indices[r];
+      if (!clusters_.attachments[raw_point].unanchored) {
+        if (kept != r) {
+          clusters_.pose_rows[kept] = clusters_.pose_rows[r];
+        }
+        ++kept;
+      }
+    }
+    clusters_.pose_rows.resize(kept);
+    if (kept == 0) {
+      if (calibration && !borrowed_calibration) {
+        clusters_.keyframes.useUnborrowedCalibration(false);
+      }
+      data.valid = false;
+      return;
+    }
+    clusters_.unanchored_rows = false;
+  }
   auto & equations = reduce(std::get<MeasurementClusters::PoseSolver>(clusters_.solver), clusters_.pose_rows);
   noteRotationInformation(equations, clusters_.keyframes.deskew, clusters_.planes.size(), telemetry_);
   clusters_.pose_equations = &equations;
@@ -1134,12 +1248,6 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
   // The hit keyframes come in slot order, so one set of them is one list: what was read for it stands until the
   // scan's evaluations hit another.
   const std::vector<std::uint16_t> & slots = clusters_.pose_equations->hit_slots;
-  const auto * deskew = clusters_.keyframes.deskew;
-  const bool borrowed_calibration =
-    clusters_.companion != nullptr && clusters_.companion->storage().thetaDim() == kConsiderThetaCols;
-  const bool unborrowed_sensitivity =
-    deskew != nullptr && (deskew->live_calibration == nullptr || !deskew->live_calibration->isZero(0.0));
-  const bool calibration = params_.fe_calibration_ledger.present || borrowed_calibration || unborrowed_sensitivity;
   if (calibration && !borrowed_calibration &&
       !clusters_.keyframes.useUnborrowedCalibration(!clusters_.unanchored_rows && slots.empty())) {
     // With unknown anchor or live sensitivity, J Sigma J^T has no finite upper
@@ -1150,15 +1258,24 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
   if (slots.empty() && !calibration) {
     clusters_.keyframes.gamma.clear();
     clusters_.keyframes.thetaCov.resize(0, 0);
+    clusters_.keyframes.anchorXi.resize(0, fe::kGaitBiasDim);
+    clusters_.keyframes.hasPreEpochAnchor = false;
     return;
   }
   if (!clusters_.keyframes_read || clusters_.covariance_slots != slots) {
     if (slots.empty()) {
       clusters_.keyframes.gamma.clear();
+      clusters_.keyframes.anchorXi.resize(0, fe::kGaitBiasDim);
+      clusters_.keyframes.hasPreEpochAnchor = false;
     } else {
       readKeyframeTransforms(
         *clusters_.companion, clusters_.prior_pos, clusters_.prior_to_body, slots, clusters_.keyframes.gamma);
-      readKeyframeCovariance(*clusters_.companion, clusters_.scan_transition, slots, clusters_.keyframes);
+      readKeyframeCovariance(*clusters_.companion,
+                             clusters_.scan_transition,
+                             clusters_.scan_xi_decay,
+                             clusters_.has_pre_xi ? &clusters_.pre_xi : nullptr,
+                             slots,
+                             clusters_.keyframes);
     }
     if (calibration)
       readCalibrationSensitivity(borrowed_calibration ? clusters_.companion : nullptr,
@@ -1169,6 +1286,9 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
                                  clusters_.keyframes);
     else
       clusters_.keyframes.thetaCov.resize(0, 0);
+    if (!slots.empty()) {
+      applyPreEpochSplitCiProtection(*clusters_.companion, slots, calibration, clusters_.keyframes);
+    }
     clusters_.covariance_slots = slots;
     clusters_.keyframes_read = true;
   }
@@ -1315,6 +1435,19 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   prepareIdentities(scratch_, inputs);
   matchPoints(scratch_, params_, inputs, state, searching, gate_on, gate_P6);
   applyGate(scratch_, telemetry_, params_, inputs, gate_on);
+  // P0-02 / NEW-P1-03: drop unanchored non-prior self-map correspondences BEFORE holdCommittedRows / compactRows
+  // when a companion is borrowed, so effct_feat_num, observability metrics, and CommittedWitness never count rows
+  // that cannot legally enter the clustered solver.
+  if (!params_.extrinsic_est_en && clusters_.companion != nullptr) {
+    for (int i = 0; i < inputs.point_count; ++i) {
+      if (!scratch_.point_selected_surf[i])
+        continue;
+      bool unanchored = false;
+      (void)rowKeyframe(scratch_, static_cast<std::uint32_t>(i), clusters_.companion, unanchored);
+      if (unanchored)
+        scratch_.point_selected_surf[i] = 0;
+    }
+  }
   holdCommittedRows(scratch_);
   compactRows(scratch_, telemetry_, inputs, outputs);
 

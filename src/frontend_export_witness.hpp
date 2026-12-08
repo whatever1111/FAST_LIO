@@ -48,18 +48,23 @@ struct PublishedCovarianceSteps
 {
   using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
   using Sensitivity = Eigen::Matrix<double, kExportFilterDim, kConsiderThetaCols>;
+  using XiCross = Eigen::Matrix<double, kExportFilterDim, fe::kGaitBiasDim>;
   // The record holds everything that changed the covariance. False: the companion starts again from the scan.
   bool exact = false;
   // What preceded the scan's clustered pose update, composed into one step P = A P A^T + Q; null when nothing did.
   const Covariance * preTransition = nullptr;
   const Covariance * preNoise = nullptr;
   const Sensitivity * preTheta = nullptr;
+  const XiCross * preXi = nullptr;
+  double preXiDecay = 1.0;
   // The scan's clustered pose update, when one closed; the filter's own, read before its next update.
   const lio_slam_core::CollectiveSkfUpdate<6, kExportFilterDim> * lidarUpdate = nullptr;
   // What followed it composed into one step P = A P A^T + Q; null when nothing did.
   const Covariance * postTransition = nullptr;
   const Covariance * postNoise = nullptr;
   const Sensitivity * postTheta = nullptr;
+  const XiCross * postXi = nullptr;
+  double postXiDecay = 1.0;
 };
 
 /// The main filter at a published scan's end, for the export producer.
@@ -69,6 +74,7 @@ struct PublishedFilterState
   fe::ScanImuCompound * imuSteps = nullptr;  // the scan's prediction steps; the producer takes them over
   const Covariance * covariance = nullptr;
   const PublishedCovarianceSteps::Sensitivity * calibrationHistory = nullptr;
+  const PublishedCovarianceSteps::XiCross * gaitBiasCross = nullptr;
   PublishedCovarianceSteps steps;
   Eigen::Quaterniond rotationOdom = Eigen::Quaterniond::Identity();
   Eigen::Vector3d velocityOdom = Eigen::Vector3d::Zero();
@@ -160,7 +166,9 @@ public:
                        const fe::ScanImuCompound & imuSteps,
                        bool preExact,
                        const PublishedCovarianceSteps::Covariance * preTrans = nullptr,
-                       const PublishedCovarianceSteps::Sensitivity * preTheta = nullptr);
+                       const PublishedCovarianceSteps::Sensitivity * preTheta = nullptr,
+                       const PublishedCovarianceSteps::XiCross * preXi = nullptr,
+                       double preXiDecay = 1.0);
   void endScanUpdate(FrontendMeasurement & measurement);
   void afterPublished(const FrontendMeasurement & measurement, PublishedWitnessScan scan, bool debug);
 #ifdef FASTLIO_TEST_HOOKS

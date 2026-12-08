@@ -205,6 +205,7 @@ struct ScanCheckpoint
   JacobianThetaMatrix lBaseTheta;
   LiveStateMatrix pLl;
   LiveThetaMatrix jL;
+  LiveXiMatrix mL;
   bool bodyFrameAttitudeError = false;  // CompanionConfig::bodyFrameAttitudeError when it was taken
   std::array<CheckpointPinnedCross, kMaxPinnedBases> pinnedCross{};
 
@@ -420,6 +421,7 @@ struct EpochTransition
   bool priorMapActive = false;
   std::optional<Eigen::MatrixXd> resetPLl;
   std::optional<Eigen::MatrixXd> resetJL;
+  std::optional<LiveXiMatrix> resetML;
   std::optional<EndpointSummary> resetEndpoint;
   std::optional<Eigen::MatrixXd> resetFBaseLive;
   std::optional<Eigen::MatrixXd> resetLBaseTheta;
@@ -470,7 +472,8 @@ public:
                   const Eigen::Ref<const Eigen::MatrixXd> & initJL,
                   const EndpointSummary & initEndpoint,
                   const Eigen::Ref<const Eigen::MatrixXd> & initFBaseLive,
-                  const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta);
+                  const Eigen::Ref<const Eigen::MatrixXd> & initLBaseTheta,
+                  const LiveXiMatrix * initML = nullptr);
 
   bool onImuStep(const ImuStepWitness & witness);
   /// One scan's prediction: every sub-step enters the causal ring as it is, and the live state takes
@@ -484,8 +487,11 @@ public:
   /// What the main filter did to its covariance after its measurement update, at the live state's stamp, as
   /// one linear step: P = A P A^T + Q. The keyframes' covariance with the live state follows A, and
   /// bThetaPost is what the step adds to the live state's sensitivity to the parameters.
-  bool
-  onLiveJosephStep(const LiveStateMatrix & aPost, const LiveStateMatrix & qPost, const LiveThetaMatrix & bThetaPost);
+  bool onLiveJosephStep(const LiveStateMatrix & aPost,
+                        const LiveStateMatrix & qPost,
+                        const LiveThetaMatrix & bThetaPost,
+                        const LiveXiMatrix * bXiPost = nullptr,
+                        double xiDecay = 1.0);
   /// The live state took in something whose error no covariance here relates to it: a past pose of the filter
   /// it was set or pulled to. Every relative of the epoch says from here on that its stochastic part is not
   /// known, and so does every keyframe cloned meanwhile.
@@ -563,6 +569,7 @@ private:
     Matrix6d qExtra = Matrix6d::Zero();
     Matrix6d pSelf = Matrix6d::Zero();
     JacobianThetaMatrix jSelf;
+    SlotXiMatrix mSelf = SlotXiMatrix::Zero();
     LiveBy6Matrix column;
   };
 

@@ -220,6 +220,7 @@ param wheel_cov_topic type=string value="" read_only=0 descriptor_type=4
 param wheel_extrinsic_R type=double_array value=[] read_only=0 descriptor_type=8
 param wheel_lever_arm type=double_array value=[0,0,0] read_only=0 descriptor_type=8
 param wheel_lever_sigma type=double value=0 read_only=0 descriptor_type=3
+param wheel_mount_sigma type=double value=0 read_only=0 descriptor_type=3
 param wheel_odom_en type=bool value=false read_only=0 descriptor_type=1
 param wheel_slip_fx_window_s type=double value=1 read_only=0 descriptor_type=3
 param wheel_slip_k type=double value=0 read_only=0 descriptor_type=3
@@ -483,6 +484,7 @@ effective.v1 wheel_cov_topic string[0] ""
 effective.v1 wheel_extrinsic_R float64[0] []
 effective.v1 wheel_lever_arm float64[3] [0x0000000000000000,0x0000000000000000,0x0000000000000000]
 effective.v1 wheel_lever_sigma float64 0x0000000000000000
+effective.v1 wheel_mount_sigma float64 0x0000000000000000
 effective.v1 wheel_odom_en bool 0
 effective.v1 wheel_slip_fx_window_s float64 0x3ff0000000000000
 effective.v1 wheel_slip_k float64 0x0000000000000000

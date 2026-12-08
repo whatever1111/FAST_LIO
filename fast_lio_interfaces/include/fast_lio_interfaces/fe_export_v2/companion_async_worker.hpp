@@ -147,12 +147,17 @@ struct CompanionFeed
   // epoch begins from.
   fe::LiveStateMatrix livePLl;
   fe::LiveThetaMatrix resetJL;
+  fe::LiveXiMatrix resetML;
+  bool hasResetML = false;
   bool calibrationUnknown = false;
   // Only a producer that witnesses every measurement update of the main filter feeds them.
   bool hasPreStep = false;
   fe::LiveStateMatrix preTransition;
   fe::LiveStateMatrix preNoise;
   fe::LiveThetaMatrix preTheta;
+  fe::LiveXiMatrix preXi;
+  bool hasPreXi = false;
+  double preXiDecay = 1.0;
   bool hasLidarUpdate = false;
   fe::LidarUpdateWitness lidarUpdate;
   // The frozen receiver checks exact column count. Keep already-used shapes
@@ -193,6 +198,9 @@ struct CompanionFeed
   fe::LiveStateMatrix postTransition;
   fe::LiveStateMatrix postNoise;
   fe::LiveThetaMatrix postTheta;
+  fe::LiveXiMatrix postXi;
+  bool hasPostXi = false;
+  double postXiDecay = 1.0;
   // The scan seeded the map and its kSeed feed came before this one: the companion stands at the seed, and
   // the scan brings only what the filter did after it.
   bool afterSeed = false;
@@ -223,15 +231,20 @@ struct CompanionFeed
     kind = newKind;
     imu.substeps.clear();
     hasPreStep = false;
+    hasPreXi = false;
+    preXiDecay = 1.0;
     hasLidarUpdate = false;
     lidarUpdate.unanchoredRows = false;
     hasPostStep = false;
+    hasPostXi = false;
+    postXiDecay = 1.0;
     afterSeed = false;
     lost = false;
     degraded = false;
     priorMapActive = false;
     forceRestart = false;
     resetJL.resize(0, 0);
+    hasResetML = false;
     calibrationUnknown = false;
     unwitnessedSource = false;
     mapWrite = false;
@@ -678,14 +691,22 @@ private:
       if (!companion_.predictImu(feed.imu)) {
         return false;
       }
-      if (feed.hasPreStep && !companion_.onLiveJosephStep(feed.preTransition, feed.preNoise, feed.preTheta)) {
+      if (feed.hasPreStep && !companion_.onLiveJosephStep(feed.preTransition,
+                                                          feed.preNoise,
+                                                          feed.preTheta,
+                                                          feed.hasPreXi ? &feed.preXi : nullptr,
+                                                          feed.preXiDecay)) {
         return false;
       }
       if (feed.hasLidarUpdate && !companion_.onLidarClusterUpdate(feed.lidarUpdate)) {
         return false;
       }
     }
-    return !feed.hasPostStep || companion_.onLiveJosephStep(feed.postTransition, feed.postNoise, feed.postTheta);
+    return !feed.hasPostStep || companion_.onLiveJosephStep(feed.postTransition,
+                                                            feed.postNoise,
+                                                            feed.postTheta,
+                                                            feed.hasPostXi ? &feed.postXi : nullptr,
+                                                            feed.postXiDecay);
   }
 
   void applyScan(CompanionFeed & feed)
@@ -785,15 +806,21 @@ private:
     fe::LiveThetaMatrix sensitivity = fe::LiveThetaMatrix::Zero(liveDim(), config_.thetaCols);
     if (feed.resetJL.rows() == liveDim() && feed.resetJL.cols() == config_.thetaCols)
       sensitivity = feed.resetJL;
+    const fe::LiveXiMatrix * resetMLPtr =
+      (feed.hasResetML && feed.resetML.rows() == liveDim()) ? &feed.resetML : nullptr;
     if (!companion_.isInitialized()) {
       return companion_.initialize(
-        config_, feed.livePLl, sensitivity, feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint));
+        config_, feed.livePLl, sensitivity, feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint), resetMLPtr);
     }
     fe::EpochTransition change;
-    change.kind = fe::EpochTransitionKind::kResetMapAndFilter;
+    change.kind = feed.kind == CompanionFeedKind::kScan ? fe::EpochTransitionKind::kResetFilterOnly
+                                                        : fe::EpochTransitionKind::kResetMapAndFilter;
     change.incrementCoordinateEpoch = std::exchange(restartIncrementsCoordinateEpoch_, false);
     change.resetPLl = feed.livePLl;
     change.resetJL = sensitivity;
+    if (resetMLPtr != nullptr) {
+      change.resetML = *resetMLPtr;
+    }
     change.resetEndpoint = feed.endpoint;
     change.resetFBaseLive = feed.fBase;
     change.resetLBaseTheta = endpointSensitivity(feed.endpoint);

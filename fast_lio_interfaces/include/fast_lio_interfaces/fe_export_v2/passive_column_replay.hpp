@@ -31,6 +31,9 @@ struct PassivePredictOp
   bool compound = false;  // one predict over recorded sub-steps: no linear split of its noise
   LiveStateMatrix f;
   LiveStateMatrix q;
+  double xiDecay = 1.0;
+  bool hasBXi = false;
+  LiveXiMatrix bXi;
 };
 
 struct PassiveUpdateOp
@@ -97,7 +100,9 @@ struct PassiveReplayFrame
                                          std::int64_t tEndNs,
                                          bool compound,
                                          const Eigen::Ref<const Eigen::MatrixXd> & f,
-                                         const Eigen::Ref<const Eigen::MatrixXd> & q)
+                                         const Eigen::Ref<const Eigen::MatrixXd> & q,
+                                         const LiveXiMatrix * bXi = nullptr,
+                                         double xiDecay = 1.0)
   {
     if (predictCount == predicts.size()) {
       predicts.emplace_back();
@@ -108,6 +113,11 @@ struct PassiveReplayFrame
     op.compound = compound;
     op.f = f;
     op.q = q;
+    op.xiDecay = xiDecay;
+    op.hasBXi = bXi != nullptr && bXi->rows() == f.rows() && !bXi->isZero(0.0);
+    if (op.hasBXi) {
+      op.bXi = *bXi;
+    }
     order.push_back({PassiveOpKind::kPredict, static_cast<std::uint32_t>(predictCount++)});
     return op;
   }
@@ -274,12 +284,21 @@ public:
   /// Repeats one frame on the column. addSharedNoise(op, column) adds what an IMU step that ends at or
   /// before Z's stamp shares with Z. False when an operation needs a slot the replay has not met.
   template<typename SharedNoise>
-  bool applyFrame(const PassiveReplayFrame & frame, LiveBy6Matrix & column, SharedNoise && addSharedNoise)
+  bool applyFrame(const PassiveReplayFrame & frame,
+                  LiveBy6Matrix & column,
+                  SharedNoise && addSharedNoise,
+                  SlotXiMatrix * mPin = nullptr)
   {
     for (const PassiveOpRef & ref : frame.order) {
       if (ref.kind == PassiveOpKind::kPredict) {
         const PassivePredictOp & op = frame.predicts[ref.index];
+        if (mPin != nullptr && op.xiDecay != 1.0) {
+          (*mPin) *= op.xiDecay;
+        }
         product_.noalias() = op.f * column;
+        if (mPin != nullptr && op.hasBXi) {
+          product_.noalias() += op.bXi * mPin->transpose();
+        }
         column = product_;
         addSharedNoise(op, column);
       } else if (ref.kind == PassiveOpKind::kLidarUpdate) {

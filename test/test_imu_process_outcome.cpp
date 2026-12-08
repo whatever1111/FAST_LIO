@@ -434,3 +434,138 @@ TEST(ImuStillStart, AWindowAtRestClosesOncePerSpan)
   }
   EXPECT_EQ(closed_after, (std::vector<int>{10, 20}));
 }
+
+// Astra P1-05 regression: consecutive empty-IMU scans reusing the same last raw IMU pair must grow the
+// held-pair variance quadratically across scans ((3h)^2 * sigma^2 / 2 = 4.5 h^2 sigma^2, not 3 h^2 sigma^2).
+TEST(ImuGapPolicy, ConsecutiveEmptyImuScansAccumulateQuadraticPairHoldVariance)
+{
+  StillStart held_run(0.0);
+  StillStart fresh_run(0.0);
+
+  constexpr double kStepH = 0.01;
+  // Isolate gyro reading noise alone (zero bias walk, allow bridging empty scans, gap threshold > kStepH).
+  for (StillStart * run : {&held_run, &fresh_run}) {
+    run->process.set_gyr_cov(V3D::Constant(kGyroDensity));
+    run->process.set_acc_cov(V3D::Constant(kAccelDensity));
+    run->process.set_gyr_bias_cov(V3D::Zero());
+    run->process.set_acc_bias_cov(V3D::Zero());
+    run->process.coverage_params = {2.0, 1.0};
+    run->process.gap_params.enabled = true;
+    run->process.gap_params.empty_scans = true;
+    run->process.gap_params.min_gap_s = 0.5;
+    run->filter.change_P(Filter::cov::Zero());
+  }
+
+  const double t0 = kStart + kStillScans * kScanPeriod;
+  const auto makeImuMsg = [](double t_sec) {
+    auto imu = std::make_shared<sensor_msgs::msg::Imu>();
+    imu->header.stamp = rclcpp::Time(static_cast<int64_t>(std::llround(t_sec * 1e9)));
+    imu->angular_velocity.x = kGyroBiasTruth.x();
+    imu->angular_velocity.y = kGyroBiasTruth.y();
+    imu->angular_velocity.z = kGyroBiasTruth.z();
+    imu->linear_acceleration.z = 9.81;
+    return imu;
+  };
+  const auto makeScan = [](double beg, double end) {
+    MeasureGroup scan;
+    scan.lidar_beg_time = beg;
+    scan.lidar_end_time = end;
+    scan.lidar = std::make_shared<PointCloudXYZI>();
+    PointType pt{};
+    pt.x = 1.0f;
+    pt.curvature = static_cast<float>((end - beg) * 1e3);
+    scan.lidar->push_back(pt);
+    return scan;
+  };
+
+  // Scan 1: [t0, t0 + h] bracketed by one raw pair separated by h.
+  {
+    MeasureGroup s1_held = makeScan(t0, t0 + kStepH);
+    s1_held.imu.push_back(makeImuMsg(t0));
+    s1_held.imu.push_back(makeImuMsg(t0 + kStepH));
+    ASSERT_TRUE(held_run.process.Process(s1_held, held_run.filter, held_run.output));
+
+    MeasureGroup s1_fresh = makeScan(t0, t0 + kStepH);
+    s1_fresh.imu.push_back(makeImuMsg(t0));
+    s1_fresh.imu.push_back(makeImuMsg(t0 + kStepH));
+    ASSERT_TRUE(fresh_run.process.Process(s1_fresh, fresh_run.filter, fresh_run.output));
+  }
+  // Scans 2 and 3: held_run gets zero new IMU samples (reusing the pair from Scan 1); fresh_run gets new samples.
+  for (int seg = 1; seg <= 2; ++seg) {
+    const double beg = t0 + seg * kStepH;
+    const double end = beg + kStepH;
+    MeasureGroup s_held = makeScan(beg, end);
+    ASSERT_TRUE(held_run.process.Process(s_held, held_run.filter, held_run.output)) << "seg=" << seg;
+
+    MeasureGroup s_fresh = makeScan(beg, end);
+    s_fresh.imu.push_back(makeImuMsg(end));
+    ASSERT_TRUE(fresh_run.process.Process(s_fresh, fresh_run.filter, fresh_run.output)) << "seg=" << seg;
+  }
+
+  // Exact gyro reading variance per sample is sigma_g^2 = kGyroDensity / kPeriod (initialized from 200 Hz still start).
+  // Over 3h reading the same pair mean (w0 + w1)/2, true angle variance is (3h)^2 * (sigma_g^2 / 2) = 4.5 h^2 sigma_g^2.
+  const double sigma_g_sq = kGyroDensity / kPeriod;
+  const double true_held_var = 4.5 * kStepH * kStepH * sigma_g_sq;
+  for (int axis = 0; axis < 3; ++axis) {
+    const double var_held = held_run.filter.get_P()(kRotation + axis, kRotation + axis);
+    const double var_fresh = fresh_run.filter.get_P()(kRotation + axis, kRotation + axis);
+    EXPECT_GE(var_held, true_held_var - 1e-12) << "axis=" << axis;
+    EXPECT_GT(var_held, 1.4 * var_fresh) << "axis=" << axis;
+  }
+}
+
+// Carbon P0-2A-3 regression: a bridged IMU gap must inflate covariance via an exact PSD linear step
+// (applyLinearStep) instead of calling change_P(), preserving preLidarStepsExact() and calibrationHistory().
+TEST(ImuGapPolicy, BridgedImuGapPreservesExactPreLidarStepsAndCalibration)
+{
+  StillStart start(0.0);
+  start.process.coverage_params = {2.0, 1.0};
+  start.process.gap_params.enabled = true;
+  start.process.gap_params.min_gap_s = 0.05;
+
+  // Seed non-zero 13D wheel sensitivity before the gap scan.
+  Filter::CalibrationHistory b_seed = Filter::CalibrationHistory::Zero();
+  b_seed(kRotation, 7) = 0.25;
+  start.filter.applyLinearStep(Filter::cov::Identity(), Filter::cov::Zero(), &b_seed);
+  ASSERT_NE(start.filter.calibrationHistory(), nullptr);
+
+  // Build a scan with a 0.08 s internal IMU gap (> gap_s = 0.05 s).
+  start.filter.restartLinearSteps();
+  const double t_beg = kStart + start.next_scan * kScanPeriod;
+  const double t_end = t_beg + kScanPeriod;
+  MeasureGroup gap_scan;
+  gap_scan.lidar_beg_time = t_beg;
+  gap_scan.lidar_end_time = t_end;
+  gap_scan.lidar = std::make_shared<PointCloudXYZI>();
+  PointType pt{};
+  pt.x = 1.0f;
+  pt.curvature = 100.0f;
+  gap_scan.lidar->push_back(pt);
+  for (const double offset : {0.0, 0.01, 0.09, 0.10}) {
+    auto imu = std::make_shared<sensor_msgs::msg::Imu>();
+    imu->header.stamp = rclcpp::Time(static_cast<int64_t>(std::llround((t_beg + offset) * 1e9)));
+    imu->angular_velocity.x = kGyroBiasTruth.x();
+    imu->angular_velocity.y = kGyroBiasTruth.y();
+    imu->angular_velocity.z = kGyroBiasTruth.z();
+    imu->linear_acceleration.z = 9.81;
+    gap_scan.imu.push_back(imu);
+  }
+
+  const auto p_before = fast_lio::exportLiveBlock(start.filter.get_P());
+  ASSERT_TRUE(start.process.Process(gap_scan, start.filter, start.output));
+  EXPECT_GT(start.process.gap_summary.gaps, 0);
+  EXPECT_TRUE(start.filter.preLidarStepsExact());
+  // NEW-P1-02: mid-scan gap inflation is folded into the preceding positive-dt substep by stageExportSubstep()
+  // so every exported substep keeps dtNs > 0 while replaying (phiStep, qStep) reproduces esekf's post-gap P_LL
+  // exactly (including Phi_2 * Q_gap * Phi_2^T transport across post-gap substeps).
+  ASSERT_FALSE(start.process.exportSubsteps().substeps.empty());
+  auto p_replayed = p_before;
+  for (const auto & sub : start.process.exportSubsteps().substeps) {
+    EXPECT_GT(sub.dtNs, 0);
+    p_replayed = sub.phiStep * p_replayed * sub.phiStep.transpose() + sub.qStep;
+  }
+  const auto p_after = fast_lio::exportLiveBlock(start.filter.get_P());
+  EXPECT_LT((p_replayed - p_after).cwiseAbs().maxCoeff(), 1e-12);
+  ASSERT_NE(start.filter.calibrationHistory(), nullptr);
+  EXPECT_NEAR((*start.filter.calibrationHistory())(kRotation, 7), 0.25, 1e-3);
+}

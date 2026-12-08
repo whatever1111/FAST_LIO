@@ -2266,3 +2266,143 @@ TEST(ImuSpecificForceWindow, TenWindowsInARowStayBounded)
   }
   EXPECT_GT(measured.back(), 0.0);
 }
+
+TEST(ImuSpecificForceWindow, ImuReadingCovariancePreservesOffDiagonalPsdAndStationaryScatterFloor)
+{
+  const Eigen::Matrix3d fallback = Eigen::Vector3d(1e-4, 2e-4, 3e-4).asDiagonal();
+  const Eigen::Vector3d measured_floor(5e-4, 1e-4, 8e-4);
+
+  // Unknown (-1 or all-zero) falls back to nominal floored by measured stationary scatter.
+  const std::array<double, 9> unknown = {-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  const Eigen::Matrix3d expected_fallback = Eigen::Vector3d(5e-4, 2e-4, 8e-4).asDiagonal();
+  EXPECT_LT(
+    (fast_lio::imuReadingCovariance(unknown, fallback, 1.0, measured_floor) - expected_fallback).cwiseAbs().maxCoeff(),
+    1e-18);
+
+  // Full off-diagonal SPD covariance is scaled and floored on the diagonal without dropping off-diagonal couplings.
+  const std::array<double, 9> spd = {2e-4, 0.5e-4, -0.2e-4, 0.5e-4, 4e-4, 0.1e-4, -0.2e-4, 0.1e-4, 3e-4};
+  const Eigen::Matrix3d got_spd = fast_lio::imuReadingCovariance(spd, fallback, 2.0, measured_floor);
+  EXPECT_DOUBLE_EQ(got_spd(0, 0), 5e-4);  // 2 * 2e-4 = 4e-4 raised to 5e-4 floor
+  EXPECT_DOUBLE_EQ(got_spd(1, 1), 8e-4);  // 2 * 4e-4 = 8e-4 > 1e-4 floor
+  EXPECT_DOUBLE_EQ(got_spd(2, 2), 8e-4);  // 2 * 3e-4 = 6e-4 raised to 8e-4 floor
+  EXPECT_DOUBLE_EQ(got_spd(0, 1), 1e-4);  // off-diagonal preserved and scaled
+  EXPECT_DOUBLE_EQ(got_spd(0, 2), -0.4e-4);
+
+  // Rank-deficient symmetric PSD covariance is accepted; indefinite covariance is rejected to floored fallback.
+  const std::array<double, 9> rank1_psd = {4e-4, 2e-4, 0.0, 2e-4, 1e-4, 0.0, 0.0, 0.0, 0.0};
+  const Eigen::Matrix3d got_psd = fast_lio::imuReadingCovariance(rank1_psd, fallback, 1.0, Eigen::Vector3d::Zero());
+  EXPECT_DOUBLE_EQ(got_psd(0, 1), 2e-4);
+  EXPECT_DOUBLE_EQ(got_psd(2, 2), 0.0);
+
+  const std::array<double, 9> indefinite = {1e-4, 3e-4, 0.0, 3e-4, 1e-4, 0.0, 0.0, 0.0, 1e-4};
+  EXPECT_LT((fast_lio::imuReadingCovariance(indefinite, fallback, 1.0, measured_floor) - expected_fallback)
+              .cwiseAbs()
+              .maxCoeff(),
+            1e-18);
+}
+
+TEST(ImuSpecificForceWindow, DependentClosureCarriesSixRigidLegColumnsIn13DAndBoundsTotalCovariance)
+{
+  const WindowWalk w = turnOnASlope();
+  SpecificForceEdge start_edge = walkingLegEdge(w.start_velocity, w.rate);
+  SpecificForceEdge end_edge = walkingLegEdge(w.end_velocity, w.rate);
+  start_edge.coherent_bias_root_imu = Eigen::Vector3d(0.03, 0.015, 0.01).asDiagonal();
+  end_edge.coherent_bias_root_imu = start_edge.coherent_bias_root_imu;
+
+  const fast_lio::ImuContinuousPsd psd = windowPsd();
+  const StateCov base_prior = correlatedCovariance(1e-5);
+  ImuSpecificForceWindow prototype;
+  prototype.restart(start_edge);
+  prototype.openScan();
+  StateCov propagated = base_prior;
+  const double turn_rate = w.rate.norm();
+  const Eigen::Vector3d axis = w.rate / turn_rate;
+  fast_lio::ImuStepInput in;
+  in.h = kDt;
+  in.rate = w.rate;
+  in.gravity_tangent = gravityTangent();
+  for (int k = 0; k < kWindowSteps; ++k) {
+    in.rotation = w.start_attitude * Eigen::AngleAxisd(turn_rate * k * kDt, axis).toRotationMatrix();
+    in.specific_force = w.forces[static_cast<std::size_t>(k)];
+    const fast_lio::ImuSamplePair pair = densePair(k, psd);
+    const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+    prototype.accumulateSubstep(in, pair, w.rate, in.specific_force, psd, step.phi, step.qd);
+    propagated = (step.phi * propagated * step.phi.transpose() + step.qd).eval();
+  }
+  prototype.noteScan(false);
+  SpecificForceWindowParams params;
+  params.lin_accel_comp = true;
+  params.noise_static = 0.0008;
+  const SpecificForceClosure closure = prototype.evaluateClosure(end_edge, params);
+  ASSERT_TRUE(closure.valid);
+  ASSERT_GT(closure.persistent_structure.leftCols<6>().norm(), 0.0);
+  ASSERT_GT(closure.persistent_structure.rightCols<3>().norm(), 0.0);
+
+  const StateCov G = prototype.dependentCovariance();
+  const state_ikfom at = restState(w.end_attitude, kWorldGravity, kZero);
+  const Eigen::Matrix<double, 2, kStateDim> H = closureRows(closure, at);
+  const Eigen::Vector2d residual = closureResidual(closure, at);
+  const Eigen::MatrixXd dependent_root = squareRoot(G);
+  const Eigen::MatrixXd shared_root = squareRoot(closure.shared_noise).leftCols<2>();
+  const Eigen::Matrix2d noise = closure.own_noise + 2.0 * closure.shared_noise;
+
+  for (const Correlation correlation :
+       {Correlation::kNone, Correlation::kAlong, Correlation::kAgainst, Correlation::kOblique}) {
+    const Eigen::MatrixXd shared = shared_root * sharedDirections(H * dependent_root, correlation);
+    Filter filter;
+    state_ikfom state = at;
+    filter.change_x(state);
+    StateCov prior = propagated;
+    filter.change_P(prior);
+
+    // Window 1 closure at t = 1.0 s via 13D update_split (same arguments ImuProcess::dependentUpdate passes).
+    Filter::LinearUpdateStep<2> step1;
+    ASSERT_TRUE(filter.update_split<2>(
+      2, H, residual, noise, G, step1, nullptr, &closure.persistent_structure, &closure.shared_noise, 1.0));
+    ASSERT_NE(filter.calibrationHistory(), nullptr);
+    EXPECT_TRUE(filter.calibrationHistory()->leftCols<7>().isZero(0.0));
+    const Eigen::Matrix<double, kStateDim, 6> expected_j1 = -step1.gain * closure.persistent_structure.leftCols<6>();
+    EXPECT_LT((filter.calibrationHistory()->rightCols<6>() - expected_j1).cwiseAbs().maxCoeff(), 1e-14);
+
+    const StateCov indep1 = step1.transition * (propagated - G) * step1.transition.transpose() +
+                            step1.gain * closure.own_noise * step1.gain.transpose();
+    const Eigen::MatrixXd driven1 = step1.transition * dependent_root - step1.gain * shared;
+    const Eigen::Matrix<double, kStateDim, 3> xi1 = -step1.gain * closure.persistent_structure.rightCols<3>();
+    const StateCov truth_stoch1 = indep1 + driven1 * driven1.transpose() + xi1 * xi1.transpose();
+    const StateCov truth_total1 = truth_stoch1 + expected_j1 * expected_j1.transpose();
+    const double scale1 = truth_total1.cwiseAbs().maxCoeff();
+    EXPECT_GE(leastEigenvalue(filter.get_P() - truth_stoch1), -1e-12 * scale1) << static_cast<int>(correlation);
+    EXPECT_GE(leastEigenvalue(filter.totalCovariance() - truth_total1), -1e-12 * scale1)
+      << static_cast<int>(correlation);
+
+    // Window 2 closure at t = 2.2 s (within the 5 s gait horizon, independent IMU window G = 0 for clarity).
+    Filter::LinearUpdateStep<2> step2;
+    ASSERT_TRUE(filter.update_split<2>(2,
+                                       H,
+                                       Eigen::Vector2d::Zero(),
+                                       closure.own_noise,
+                                       StateCov::Zero(),
+                                       step2,
+                                       nullptr,
+                                       &closure.persistent_structure,
+                                       nullptr,
+                                       2.2));
+    const Eigen::Matrix<double, kStateDim, 6> expected_j2 =
+      step2.transition * expected_j1 - step2.gain * closure.persistent_structure.leftCols<6>();
+    EXPECT_LT((filter.calibrationHistory()->rightCols<6>() - expected_j2).cwiseAbs().maxCoeff(), 1e-14);
+
+    const StateCov indep2 = step2.transition * (indep1 + driven1 * driven1.transpose()) * step2.transition.transpose() +
+                            step2.gain * closure.own_noise * step2.gain.transpose();
+    // Exact 1st-order Gauss-Markov (OU, tau = 5 s) gait correlation between t = 1.0 s and t = 2.2 s (dt = 1.2 s).
+    const double rho = Filter::gaitBiasDecay(1.2);
+    const double innov = std::sqrt(std::max(0.0, 1.0 - rho * rho));
+    const Eigen::Matrix<double, kStateDim, 3> xi2_carried =
+      step2.transition * xi1 - rho * step2.gain * closure.persistent_structure.rightCols<3>();
+    const Eigen::Matrix<double, kStateDim, 3> xi2_fresh =
+      -innov * step2.gain * closure.persistent_structure.rightCols<3>();
+    const StateCov truth_total2 = indep2 + xi2_carried * xi2_carried.transpose() +
+                                  xi2_fresh * xi2_fresh.transpose() + expected_j2 * expected_j2.transpose();
+    EXPECT_GE(leastEigenvalue(filter.totalCovariance() - truth_total2), -1e-12 * scale1)
+      << static_cast<int>(correlation);
+  }
+}

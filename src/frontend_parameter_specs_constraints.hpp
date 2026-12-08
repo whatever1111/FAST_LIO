@@ -42,5 +42,6 @@ struct ConstraintParameterSpecs
   const ParameterSpec<std::vector<double>> wheel_lever_arm{
     "wheel_lever_arm", std::vector<double>{0.0, 0.0, 0.0}, std::vector<double>{0.0, 0.0, 0.0}};
   const ParameterSpec<double> wheel_lever_sigma{"wheel_lever_sigma", 0.0, 0.0};
+  const ParameterSpec<double> wheel_mount_sigma{"wheel_mount_sigma", 0.0, 0.0};
 };
 }  // namespace fast_lio

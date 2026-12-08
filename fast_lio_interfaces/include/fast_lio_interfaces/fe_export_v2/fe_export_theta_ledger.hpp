@@ -73,16 +73,17 @@ public:
 
   /// Sigma_Theta over the evidence's parameter columns, for synthesizeRelativeCovariance(): the
   /// ledger's variances (the wheel group's unit variances) on the diagonal of every known group the
-  /// evidence is sensitive to, zero elsewhere. There are no cross terms between groups. Unless every
-  /// such group is proven independent of the others, the G of them are each weighed G times: by
-  /// Cauchy-Schwarz, G * sum(J_g S_g J_g^T) bounds the covariance of their sum however they are
-  /// correlated. Empty when the evidence is sensitive to a known group this provider has no prior
-  /// for. The evidence has passed validateRelativeEvidenceV2().
+  /// evidence is sensitive to, zero elsewhere. There are no cross terms between groups. Each group
+  /// marked kProvenIndependent is weighed at 1x (statistically independent of every other group);
+  /// the C groups marked kKnown (unknown mutual correlation) are each weighed C times so that
+  /// C * sum_{g in coupled}(J_g S_g J_g^T) + sum_{g in indep}(J_g S_g J_g^T) Loewner-bounds the
+  /// covariance of their sum. Empty when the evidence is sensitive to a group this provider has no
+  /// prior for. The evidence has passed validateRelativeEvidenceV2().
   std::optional<Eigen::MatrixXd> priorFor(const fe_export_v2::RelativeEvidenceV2 & evidence) const
   {
     using fe_export_v2::SourceRelationship;
-    std::vector<const fe_export_v2::ThetaColumnGroup *> weighed;
-    bool independent = true;
+    std::vector<const fe_export_v2::ThetaColumnGroup *> coupled;
+    std::vector<const fe_export_v2::ThetaColumnGroup *> independent;
     for (const fe_export_v2::ThetaColumnGroup & group : evidence.thetaLayout) {
       if (group.relationship != SourceRelationship::kKnown &&
           group.relationship != SourceRelationship::kProvenIndependent) {
@@ -94,14 +95,20 @@ public:
       if (!hasPriorOf(group)) {
         return std::nullopt;
       }
-      weighed.push_back(&group);
-      independent = independent && group.relationship == SourceRelationship::kProvenIndependent;
+      if (group.relationship == SourceRelationship::kProvenIndependent) {
+        independent.push_back(&group);
+      } else {
+        coupled.push_back(&group);
+      }
     }
     const Eigen::Index cols = evidence.thetaCols;
     Eigen::MatrixXd prior = Eigen::MatrixXd::Zero(cols, cols);
-    const double inflation = independent ? 1.0 : static_cast<double>(weighed.size());
-    for (const fe_export_v2::ThetaColumnGroup * group : weighed) {
-      fillGroup(*group, inflation, prior);
+    const double coupledInflation = static_cast<double>(coupled.size());
+    for (const fe_export_v2::ThetaColumnGroup * group : coupled) {
+      fillGroup(*group, coupledInflation, prior);
+    }
+    for (const fe_export_v2::ThetaColumnGroup * group : independent) {
+      fillGroup(*group, 1.0, prior);
     }
     return prior;
   }

@@ -90,6 +90,21 @@ fe::LiveThetaMatrix exportLiveTheta(const Eigen::MatrixBase<Derived> & filterThe
   return live;
 }
 
+/// The companion's rows of the filter's 3D gait-bias cross-covariance M_L = Cov(e_L, xi).
+template<typename Derived>
+fe::LiveXiMatrix exportLiveXi(const Eigen::MatrixBase<Derived> & filterXi)
+{
+  static_assert((Derived::RowsAtCompileTime == Eigen::Dynamic || Derived::RowsAtCompileTime == kExportFilterDim) &&
+                  (Derived::ColsAtCompileTime == Eigen::Dynamic || Derived::ColsAtCompileTime == fe::kGaitBiasDim),
+                "a gait cross-covariance over the filter's error state, of kGaitBiasDim columns");
+  const auto & evaluated = filterXi.eval();
+  fe::LiveXiMatrix live = fe::LiveXiMatrix::Zero(fe::kLiveDimStage2MainPose, fe::kGaitBiasDim);
+  for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row) {
+    live.row(static_cast<Eigen::Index>(row)) = evaluated.row(kExportLiveFromFilter[row]);
+  }
+  return live;
+}
+
 /// The pose error, in the filter's coordinates (position, then the body-frame attitude), that an error of the fixed
 /// calibration brings into every lidar point of a scan seen from `rotation`. An extrinsic error moves each point as
 /// the pose error [R, R [t_IL]x R_IL; 0, R_IL] does; a time offset, per second of it, sees the scan from where the

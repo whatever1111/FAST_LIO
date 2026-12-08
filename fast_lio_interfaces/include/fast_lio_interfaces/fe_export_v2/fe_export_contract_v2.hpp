@@ -28,6 +28,20 @@ inline constexpr int kTiltStateDim = 12;           // ImuTiltReference Markov st
 inline constexpr int kLiveDimStage1Levelled = 30;  // 18 main + 12 ImuTiltReference
 inline constexpr int kLiveDimStage2MainPose = 18;  // 18 main only
 inline constexpr int kMaxThetaCols = 32;           // Hard capacity; >32 is rejected, never truncated
+inline constexpr int kGaitBiasDim = 3;             // 3D Gauss-Markov gait velocity bias consider state
+inline constexpr double kGaitBiasTauSec = 5.0;     // 5 s gait bias correlation time constant
+inline constexpr double kGaitBiasCutoffSec = 25.0; // 5 * tau exact decorrelation cutoff
+
+inline double gaitBiasDecay(double dtSec) noexcept
+{
+  if (!std::isfinite(dtSec) || dtSec <= 0.0) {
+    return 1.0;
+  }
+  if (dtSec >= kGaitBiasCutoffSec) {
+    return 0.0;
+  }
+  return std::exp(-dtSec / kGaitBiasTauSec);
+}
 
 inline constexpr double kQuaternionUnitNormTolerance = 1e-6;
 inline constexpr double kCovarianceSymmetryTolerance = 1e-10;
@@ -47,6 +61,9 @@ using LiveStateMatrix = Eigen::
   Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor, kLiveDimStage1Levelled, kLiveDimStage1Levelled>;
 using LiveThetaMatrix =
   Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor, kLiveDimStage1Levelled, kMaxThetaCols>;
+using LiveXiMatrix =
+  Eigen::Matrix<double, Eigen::Dynamic, kGaitBiasDim, Eigen::ColMajor, kLiveDimStage1Levelled, kGaitBiasDim>;
+using SlotXiMatrix = Eigen::Matrix<double, kPoseTangentDim, kGaitBiasDim>;
 using Row6xLiveMatrix =
   Eigen::Matrix<double, kPoseTangentDim, Eigen::Dynamic, Eigen::RowMajor, kPoseTangentDim, kLiveDimStage1Levelled>;
 using LiveBy6Matrix =

@@ -615,8 +615,11 @@ struct LidarDeskewUpdate
   double duration = 0, gyro_psd = 0, accel_psd = 0;
   bool closed = false, has_shared = false;
   const Eigen::Matrix<double, 23, 13> * live_calibration = nullptr;
-  // Optional per-point world displacement p_world(t_i) - p_world(T) indexed by downsampled point index.
+  // Optional per-point world displacement p_world(t_i) - p_world(T) indexed by downsampled point index,
+  // and the predicted scan-end rotation R_0 under which the cloud was deskewed (p' = q + R_0^T delta_p).
   const std::vector<Eigen::Vector3d> * point_world_displacement = nullptr;
+  Eigen::Matrix3d deskew_rot_end = Eigen::Matrix3d::Identity();
+  bool has_deskew_rot_end = false;
   bool calibration_unavailable = false;
 
   // Sample i occupies weight b_i(t) in the held input, m_i = integral b_i.
@@ -648,6 +651,14 @@ struct HitKeyframePrior
   Eigen::MatrixXd liveTheta;
   Eigen::MatrixXd poseTheta;
   Eigen::MatrixXd anchorTheta;
+  // Cross-covariance Cov(e_anchor, xi) of each hit keyframe with the 3D Gauss-Markov gait bias (6 k x 3),
+  // carried through the LiDAR gain back into the live state's gait cross-covariance.
+  Eigen::Matrix<double, Eigen::Dynamic, fe_export_v2::kGaitBiasDim> anchorXi;
+  // True when at least one hit anchor predates the current export epoch (e.g. after a filter-only change_x
+  // reset), so live and anchor errors share unknown correlation and Split-CI protects the update.
+  bool hasPreEpochAnchor = false;
+  // Per-hit-slot mask (size == gamma.size()): 1 for pre-epoch anchors, 0 for current-epoch anchors.
+  std::vector<std::uint8_t> preEpochAnchorMask;
   LidarDeskewUpdate * deskew = nullptr;
 
   void prepareAnchorBlocks(Eigen::Index live_rows, Eigen::Index cols)
@@ -662,6 +673,12 @@ struct HitKeyframePrior
   {
     if (anchorTheta.cols() != parameters || anchorTheta.rows() < rows)
       anchorTheta.resize(rows, parameters);
+  }
+  void prepareAnchorXi(Eigen::Index rows)
+  {
+    if (anchorXi.rows() < rows)
+      anchorXi.resize(rows, fe_export_v2::kGaitBiasDim);
+    anchorXi.topRows(rows).setZero();
   }
 
   // No companion loan. Only independently surveyed rows have known zero

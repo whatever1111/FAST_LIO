@@ -9,6 +9,46 @@
 #ifndef FASTLIO_ESEKF_IKFOM_INSTANTIATION_TU
 extern template class esekfom::esekf<state_ikfom, 12, input_ikfom>;
 
+extern template esekfom::esekf<state_ikfom, 12, input_ikfom>::scalar_type
+esekfom::esekf<state_ikfom, 12, input_ikfom>::optimalSplitGamma<1>(
+  int,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitJac<1> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<1> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<1> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<1> *,
+  double) const;
+
+extern template esekfom::esekf<state_ikfom, 12, input_ikfom>::scalar_type
+esekfom::esekf<state_ikfom, 12, input_ikfom>::optimalSplitGamma<2>(
+  int,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitJac<2> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<2> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<2> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<2> *,
+  double) const;
+
+extern template esekfom::esekf<state_ikfom, 12, input_ikfom>::scalar_type
+esekfom::esekf<state_ikfom, 12, input_ikfom>::optimalSplitGamma<3>(
+  int,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitJac<3> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<3> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<3> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<3> *,
+  double) const;
+
+extern template esekfom::esekf<state_ikfom, 12, input_ikfom>::scalar_type
+esekfom::esekf<state_ikfom, 12, input_ikfom>::optimalSplitGamma<5>(
+  int,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitJac<5> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<5> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<5> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<5> *,
+  double) const;
+
 extern template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<1>(
   int,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitJac<1> &,

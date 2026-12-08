@@ -108,7 +108,6 @@
 #include <unordered_map>
 
 #include "IMU_Processing.hpp"
-#include "ikfom_esekf_extern.hpp"
 #include "anchor_trace.hpp"
 #include "cached_plane.hpp"
 #include "correspondence_compaction.hpp"
@@ -120,6 +119,7 @@
 #include "frontend_observation.hpp"
 #include "frontend_parameters_ros.hpp"
 #include "gravity_align_kinematics.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "imu_backlog_policy.hpp"
 #include "imu_gap_prior.hpp"
 #include "lidar_custody_input.hpp"
@@ -4224,6 +4224,12 @@ private:
     model.edge_sigma = p.gravity_align_leg_vel_sigma;
     model.sigma_vy = p.wheel_vel_noise_vy;
     model.lever_arm = p.wheel_lever_arm;
+    model.motion_speed_thresh = zupt_wheel_speed_thresh;
+    model.sigma_still = (zupt_wheel_speed_thresh > 0.0)
+                          ? std::min(zupt_vel_reset_sigma > 0.0 ? zupt_vel_reset_sigma : zupt_wheel_speed_thresh / 3.0,
+                                     zupt_wheel_speed_thresh / 3.0)
+                          : 0.0;
+    model.osc_vel_trace = p_imu->scanDeskew().oscillatoryVelCov().trace();
     const state_ikfom & st = kf.get_x();
     if (p.kalman_channel_diag_en)
       wheel_state_before_scratch_ = st;
@@ -4259,11 +4265,16 @@ private:
                                                                   : lidar_end_time - model.slip_window_s;
       const double earliest = model.slip_k != 0 ? std::min(angular.t0, slip_earliest) : angular.t0;
       const auto & recent = kf.wheelImuPrior(earliest, newest);
-      const Filter::cov dependent = shared ? recent : Filter::cov::Zero().eval();
+      const double gamma =
+        shared
+          ? kf.optimalSplitGamma<3>(rows.rows, rows.h, rows.own, rows.shared, recent, &rows.persistent, lidar_end_time)
+          : 1.0;
+      const Eigen::Matrix3d noise = shared ? Eigen::Matrix3d(rows.own + (1.0 + 1.0 / gamma) * rows.shared) : rows.own;
+      const Filter::cov dependent = shared ? Filter::cov(gamma * recent) : Filter::cov::Zero();
       const bool accepted = kf.update_split<3>(rows.rows,
                                                rows.h,
                                                rows.residual,
-                                               rows.own + 2.0 * rows.shared,
+                                               noise,
                                                dependent,
                                                correction,
                                                &wheelDiagnostics,
@@ -6119,6 +6130,7 @@ private:
     model.variances_from_topic = wheel_speed_.variancesFromTopic();
     model.edge_vel_sigma = p.gravity_align_leg_vel_sigma;
     model.wheel_vel_sigma = V3D(p.wheel_vel_noise_vx, p.wheel_vel_noise_vy, p.wheel_vel_noise_vz);
+    model.motion_speed_thresh = zupt_wheel_speed_thresh;
     model.allow_zero_noise_model = false;
     return fast_lio::legSpecificForceEdge(
       ring.fit, angular, gain, kf.get_x().bg, p_imu->scanDeskew().oscillatoryVelCov(), model);

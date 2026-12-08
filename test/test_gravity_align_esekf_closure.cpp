@@ -1307,3 +1307,294 @@ TEST(ImuSpecificForceWindow, SixtyScanSharedFeedbackAndFusedStaticClosureStayTig
     }
   }
 }
+
+TEST(ImuSpecificForceWindow, WalkingNonZeroBiasGainContractsAndDominatesFactorGram)
+{
+  constexpr int kScans = 180;
+  constexpr int kSubsteps = 20;
+  constexpr double kScanDt = kSubsteps * kDt;
+  constexpr int kPosIdx = decltype(state_ikfom::pos)::IDX;
+  constexpr int kVelIdx = decltype(state_ikfom::vel)::IDX;
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr = Eigen::Vector3d::Constant(2.85e-7);
+  psd.acc = Eigen::Vector3d::Constant(2.3e-5);
+  psd.b_gyr = Eigen::Vector3d::Constant(2.0e-7);
+  psd.b_acc = Eigen::Vector3d::Constant(3.0e-9);
+  const fast_lio::ImuContinuousPsd walks{kZero, kZero, psd.b_gyr, psd.b_acc};
+
+  const auto polarFactor = [](const Eigen::MatrixXd & m) -> Eigen::MatrixXd {
+    const Eigen::JacobiSVD<Eigen::MatrixXd> svd(m, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    return svd.matrixU() * svd.matrixV().transpose();
+  };
+  const auto psdSquareRoot = [](const Eigen::MatrixXd & m) -> Eigen::MatrixXd {
+    const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(0.5 * (m + m.transpose()));
+    return eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.0).cwiseSqrt().asDiagonal() *
+           eig.eigenvectors().transpose();
+  };
+  const auto velWorldAt = [](double t) -> Eigen::Vector3d {
+    return Eigen::Vector3d(0.90 + 0.35 * std::sin(1.10 * t), 0.25 * std::cos(0.90 * t), 0.18 * std::sin(1.35 * t));
+  };
+
+  StateCov P_indep = StateCov::Zero();
+  P_indep.diagonal().segment<3>(kPosIdx).setConstant(1.0e-3);
+  P_indep.diagonal().segment<3>(kRotation).setConstant(2.0e-4);
+  P_indep.diagonal().segment<6>(6).setConstant(1.0e-6);
+  P_indep.diagonal().segment<3>(kVelIdx).setConstant(2.0e-3);
+  P_indep.diagonal().segment<3>(kGyroBias).setConstant(1.5e-5);
+  P_indep.diagonal().segment<3>(kAccelBias).setConstant(4.0e-5);
+  P_indep.diagonal().segment<2>(kGravity).setConstant(5.0e-7);
+
+  Eigen::Matrix3d rot = SO3::exp(Eigen::Vector3d(-0.48, 0.52, 0.0)).toRotationMatrix();
+  Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+  Filter live;
+  state_ikfom st = restState(rot, kWorldGravity, kZero);
+  st.vel = velWorldAt(0.0);
+  live.change_x(st);
+  live.change_P(P_indep);
+  live.restartUpdateTransition();
+
+  SpecificForceWindowParams winParams;
+  winParams.accel_tol = 0.25;
+  winParams.noise_static = 0.0;
+  winParams.vel_sigma_scale = 1.0;
+  winParams.lin_accel_comp = true;
+  winParams.reference = fast_lio::G_m_s2;
+  winParams.acc_psd = psd.acc.maxCoeff();
+  winParams.gyr_psd = psd.gyr.maxCoeff();
+  winParams.b_acc_psd = psd.b_acc.maxCoeff();
+  winParams.edge_gap_s = 0.2;
+
+  const auto makeWalkEdge = [](const Eigen::Vector3d & v_imu, std::int64_t stamp_ns) {
+    SpecificForceEdge edge(v_imu, 0.045 * 0.045, true);
+    edge.has_leg_kinematics = true;
+    edge.lever_arm = Eigen::Vector3d(0.3238, 0.0, 0.2793);
+    edge.gyro_end_cov = 2.0e-5 * Eigen::Matrix3d::Identity();
+    edge.first_wheel_stamp_ns = stamp_ns - 100000000LL;
+    edge.last_wheel_stamp_ns = stamp_ns;
+    edge.first_imu_stamp_ns = stamp_ns - 5000000LL;
+    edge.last_imu_stamp_ns = stamp_ns;
+    return edge;
+  };
+
+  ImuSpecificForceWindow window;
+  window.restart(makeWalkEdge(rot.transpose() * velWorldAt(0.0), 0));
+
+  // Each scan allocates 23 columns in E_imu for that scan's IMU-driven error sources.
+  Eigen::MatrixXd E_imu = Eigen::MatrixXd::Zero(kStateDim, (kScans + 2) * kStateDim);
+  int usedCols = 0;
+  int windowStartCol = 0;
+  int gravityClosures = 0;
+  bool sawNonZeroWheelBiasGain = false;
+
+  for (int s = 0; s < kScans; ++s) {
+    const double t0 = s * kScanDt;
+    const double t1 = (s + 1) * kScanDt;
+    window.openScan();
+    StateCov phiScan = StateCov::Identity();
+    StateCov qdScanTrue = StateCov::Zero();
+    std::int64_t lastImuStampNs = 0;
+
+    for (int sub = 0; sub < kSubsteps; ++sub) {
+      const std::int64_t stepIdx = static_cast<std::int64_t>(s) * kSubsteps + sub;
+      const double ts0 = stepIdx * kDt;
+      const double ts1 = (stepIdx + 1) * kDt;
+      const double tsMid = ts0 + 0.5 * kDt;
+      const Eigen::Vector3d rate =
+        rot.transpose() * Eigen::Vector3d(0.12 * std::cos(3.2 * tsMid), 0.12 * std::sin(3.7 * tsMid), 1.25);
+      const Eigen::Matrix3d rotMid = rot * SO3::exp(0.5 * kDt * rate).toRotationMatrix();
+      const Eigen::Matrix3d rotNext = rot * SO3::exp(kDt * rate).toRotationMatrix();
+      const Eigen::Vector3d v0 = velWorldAt(ts0);
+      const Eigen::Vector3d v1 = velWorldAt(ts1);
+      const Eigen::Vector3d specificForce = rotMid.transpose() * ((v1 - v0) / kDt - kWorldGravity);
+
+      fast_lio::ImuStepInput in;
+      in.h = kDt;
+      in.rotation = rot;
+      in.rate = rate;
+      in.specific_force = specificForce;
+      in.gravity_tangent = gravityTangent();
+
+      const fast_lio::ImuSamplePair pair = densePair(stepIdx, psd, kDt);
+      lastImuStampNs = pair.tail.stamp_ns;
+      fast_lio::ExactImuStep23 step;
+      fast_lio::fillExactImuTransition23(in, step.phi);
+      StateCov qdWalks = StateCov::Zero();
+      fast_lio::fillExactImuNoise23(in, walks, qdWalks);
+      StateCov qdReading = StateCov::Zero();
+      fast_lio::addSampledReadingNoise23(
+        step.phi, pair.head.gyro_cov + pair.tail.gyro_cov, pair.head.force_cov + pair.tail.force_cov, 1.0, qdReading);
+      step.qd = qdWalks + qdReading;
+      const StateCov cross = live.consumeSampleFeedbackCrossBudget(pair.head.stamp_ns, qdReading, step.phi);
+      const StateCov qdTotal = step.qd + cross;
+
+      pos += 0.5 * (v0 + v1) * kDt;
+      rot = rotNext;
+      live.predict_exact_imu_step(pos, SO3(Eigen::Quaterniond(rot)), v1, step.phi, qdTotal, kDt);
+      window.accumulateSubstep(in, pair, in.rate, in.specific_force, psd, step.phi, qdTotal);
+
+      phiScan = (step.phi * phiScan).eval();
+      qdScanTrue = 0.5 * (step.phi * qdScanTrue * step.phi.transpose() +
+                          (step.phi * qdScanTrue * step.phi.transpose()).transpose()) +
+                   step.qd;
+    }
+
+    const Eigen::Vector3d velWorld = velWorldAt(t1);
+    P_indep = 0.5 * (phiScan * P_indep * phiScan.transpose() + (phiScan * P_indep * phiScan.transpose()).transpose());
+    if (usedCols > 0) {
+      E_imu.leftCols(usedCols) = (phiScan * E_imu.leftCols(usedCols)).eval();
+    }
+    const int scanCol = usedCols;
+    E_imu.middleCols<kStateDim>(scanCol) = psdSquareRoot(qdScanTrue);
+    usedCols += kStateDim;
+
+    const auto checkDominance = [&](const char * tag) {
+      const StateCov pTrue = P_indep + E_imu.leftCols(usedCols) * E_imu.leftCols(usedCols).transpose();
+      const double scale = std::max(1e-12, pTrue.cwiseAbs().maxCoeff());
+      EXPECT_GE(leastEigenvalue(live.get_P() - pTrue), -1e-12 * scale) << tag << " scan=" << s;
+    };
+    checkDominance("predict");
+
+    // 5-row LiDAR pose observation (cycling attitude axes so all 6 pose DoFs are persistently observed).
+    Filter::SplitJac<5> hLidar = Filter::SplitJac<5>::Zero();
+    hLidar.block<3, 3>(0, kPosIdx).setIdentity();
+    hLidar(3, kRotation + (s % 3)) = 1.0;
+    hLidar(4, kRotation + ((s + 1) % 3)) = 1.0;
+    Filter::SplitNoise<5> rLidarOwn = Filter::SplitNoise<5>::Zero();
+    rLidarOwn.diagonal() << 2.5e-3, 2.5e-3, 4.0e-3, 3.0e-4, 3.0e-4;
+    const Filter::SplitNoise<5> rLidarShared = 2.0e-8 * Filter::SplitNoise<5>::Identity();
+    const StateCov gLidar = E_imu.middleCols<kStateDim>(scanCol) * E_imu.middleCols<kStateDim>(scanCol).transpose();
+    live.noteMeasurementImuStamp(lastImuStampNs);
+    const double gammaL = live.optimalSplitGamma<5>(5, hLidar, rLidarOwn, rLidarShared, gLidar, nullptr, t1);
+    Filter::LinearUpdateStep<5> stepL;
+    ASSERT_TRUE(live.update_split<5>(5,
+                                     hLidar,
+                                     Filter::SplitVec<5>::Zero(),
+                                     rLidarOwn + (1.0 + 1.0 / gammaL) * rLidarShared,
+                                     gammaL * gLidar,
+                                     stepL,
+                                     nullptr,
+                                     nullptr,
+                                     &rLidarShared,
+                                     t1));
+    StateCov takenL;
+    ASSERT_TRUE(live.takeUpdateTransition(takenL));
+    window.onSharedFeedbackCov(stepL.transition, stepL.gain * rLidarShared * stepL.gain.transpose());
+
+    P_indep =
+      stepL.transition * P_indep * stepL.transition.transpose() + stepL.gain * rLidarOwn * stepL.gain.transpose();
+    const Eigen::MatrixXd uL = polarFactor(hLidar * E_imu.middleCols<kStateDim>(scanCol));
+    E_imu.leftCols(usedCols) = (stepL.transition * E_imu.leftCols(usedCols)).eval();
+    E_imu.middleCols<kStateDim>(scanCol).noalias() += stepL.gain * psdSquareRoot(rLidarShared) * uL;
+    checkDominance("lidar");
+
+    // 3-row wheel velocity update with R_wheel_shared / R_wheel_own = 1e-4.
+    const Eigen::Matrix3d rWorld = live.get_x().rot.toRotationMatrix();
+    Filter::SplitJac<3> hWheel = Filter::SplitJac<3>::Zero();
+    hWheel.block<3, 3>(0, kRotation) = fast_lio::imu_step_detail::skew(rWorld.transpose() * velWorld);
+    hWheel.block<3, 3>(0, kVelIdx) = rWorld.transpose();
+    hWheel.block<3, 3>(0, kGyroBias) = -fast_lio::imu_step_detail::skew(Eigen::Vector3d(0.3238, 0.0, 0.2793));
+    const Filter::SplitNoise<3> rWheelOwn = 2.5e-2 * Eigen::Matrix3d::Identity();
+    const Filter::SplitNoise<3> rWheelShared = 1.0e-4 * rWheelOwn;
+    const StateCov pBeforeWheel = live.get_P();
+    live.noteMeasurementImuStamp(lastImuStampNs);
+    const StateCov & recent = live.wheelImuPrior(t0 + 0.02, t1);
+    const double gammaW = live.optimalSplitGamma<3>(3, hWheel, rWheelOwn, rWheelShared, recent, nullptr, t1);
+    Filter::LinearUpdateStep<3> stepW;
+    ASSERT_TRUE(live.update_split<3>(3,
+                                     hWheel,
+                                     Eigen::Vector3d::Zero(),
+                                     rWheelOwn + (1.0 + 1.0 / gammaW) * rWheelShared,
+                                     gammaW * recent,
+                                     stepW,
+                                     nullptr,
+                                     nullptr,
+                                     &rWheelShared,
+                                     t1));
+    StateCov takenW;
+    ASSERT_TRUE(live.takeUpdateTransition(takenW));
+    window.onSharedFeedback(stepW.transition, stepW.gain, rWheelShared);
+
+    if (stepW.gain.middleRows<3>(kAccelBias).norm() > 1e-6 && stepW.gain.middleRows<2>(kGravity).norm() > 1e-7) {
+      sawNonZeroWheelBiasGain = true;
+    }
+    const StateCov pAfterWheel = live.get_P();
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_LE(pAfterWheel(kAccelBias + i, kAccelBias + i), pBeforeWheel(kAccelBias + i, kAccelBias + i) + 1e-18)
+        << "wheel ba inflation at scan=" << s << " axis=" << i;
+    }
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_LE(pAfterWheel(kGravity + i, kGravity + i), pBeforeWheel(kGravity + i, kGravity + i) + 1e-18)
+        << "wheel grav inflation at scan=" << s << " axis=" << i;
+    }
+
+    P_indep =
+      stepW.transition * P_indep * stepW.transition.transpose() + stepW.gain * rWheelOwn * stepW.gain.transpose();
+    const Eigen::MatrixXd uW = polarFactor(hWheel * E_imu.middleCols<kStateDim>(scanCol));
+    E_imu.leftCols(usedCols) = (stepW.transition * E_imu.leftCols(usedCols)).eval();
+    E_imu.middleCols<kStateDim>(scanCol).noalias() += stepW.gain * psdSquareRoot(rWheelShared) * uW;
+    checkDominance("wheel");
+
+    // Windowed walking gravity alignment with R_grav_shared / R_grav_own = 5e-3.
+    window.noteScan(false);
+    const SpecificForceEdge endEdge = makeWalkEdge(rWorld.transpose() * velWorld, lastImuStampNs);
+    const auto found = window.closeIfComplete(
+      1.0, endEdge, winParams, live.get_x().ba, live.get_x().bg, live.get_P().block<3, 3>(kGyroBias, kGyroBias));
+    if (found && found->valid) {
+      ++gravityClosures;
+      Filter::SplitJac<2> hGrav = closureRows(*found, live.get_x());
+      const Eigen::Matrix2d rGravOwn = found->own_noise;
+      const Eigen::Matrix2d rGravShared = 5.0e-3 * rGravOwn;
+      const StateCov pBeforeGrav = live.get_P();
+      const StateCov & gWin = window.dependentCovariance();
+      const double gammaG = live.optimalSplitGamma<2>(2, hGrav, rGravOwn, rGravShared, gWin, nullptr, t1);
+      Filter::LinearUpdateStep<2> stepG;
+      ASSERT_TRUE(live.update_split<2>(2,
+                                       hGrav,
+                                       Eigen::Vector2d::Zero(),
+                                       rGravOwn + (1.0 + 1.0 / gammaG) * rGravShared,
+                                       gammaG * gWin,
+                                       stepG,
+                                       nullptr,
+                                       nullptr,
+                                       &rGravShared,
+                                       t1));
+      StateCov takenG;
+      ASSERT_TRUE(live.takeUpdateTransition(takenG));
+      window.onDependentUpdate(stepG.transition, stepG.gain, rGravShared, gammaG);
+      window.finishClosure();
+
+      const StateCov pAfterGrav = live.get_P();
+      for (int i = 0; i < 3; ++i) {
+        EXPECT_LE(pAfterGrav(kAccelBias + i, kAccelBias + i), pBeforeGrav(kAccelBias + i, kAccelBias + i) + 1e-18)
+          << "gravity_walk ba inflation at scan=" << s << " axis=" << i;
+        EXPECT_LE(pAfterGrav(kVelIdx + i, kVelIdx + i), 1.05 * pBeforeGrav(kVelIdx + i, kVelIdx + i))
+          << "gravity_walk vel inflation at scan=" << s << " axis=" << i;
+      }
+      for (int i = 0; i < 2; ++i) {
+        EXPECT_LE(pAfterGrav(kGravity + i, kGravity + i), pBeforeGrav(kGravity + i, kGravity + i) + 1e-18)
+          << "gravity_walk grav inflation at scan=" << s << " axis=" << i;
+      }
+
+      const int winCols = usedCols - windowStartCol;
+      P_indep =
+        stepG.transition * P_indep * stepG.transition.transpose() + stepG.gain * rGravOwn * stepG.gain.transpose();
+      const Eigen::MatrixXd uG = polarFactor(hGrav * E_imu.middleCols(windowStartCol, winCols));
+      E_imu.leftCols(usedCols) = (stepG.transition * E_imu.leftCols(usedCols)).eval();
+      E_imu.middleCols(windowStartCol, winCols).noalias() += stepG.gain * psdSquareRoot(rGravShared) * uG;
+      checkDominance("gravity_walk");
+      windowStartCol = usedCols;
+    }
+  }
+
+  ASSERT_TRUE(sawNonZeroWheelBiasGain);
+  EXPECT_GE(gravityClosures, 8);
+  const StateCov pTrueFinal = P_indep + E_imu.leftCols(usedCols) * E_imu.leftCols(usedCols).transpose();
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_LT(live.get_P()(kAccelBias + i, kAccelBias + i) / pTrueFinal(kAccelBias + i, kAccelBias + i), 1.25)
+      << "final ba tightness axis=" << i;
+  }
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_LT(live.get_P()(kGravity + i, kGravity + i) / pTrueFinal(kGravity + i, kGravity + i), 1.25)
+      << "final grav tightness axis=" << i;
+  }
+}

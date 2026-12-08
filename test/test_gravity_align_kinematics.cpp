@@ -1516,3 +1516,120 @@ TEST(ImuSpecificForceWindow, ImuReadingCovariancePreservesOffDiagonalPsdAndStati
               .maxCoeff(),
             1e-18);
 }
+
+TEST(ImuSpecificForceWindow, DeferredClosesAtOneSecondAtRestAndUnderTwoSecondsWithGyroBiasCov)
+{
+  fast_lio::SpecificForceWindowParams params;
+  params.accel_tol = 0.05;
+  params.noise_static = 0.0;
+  params.vel_sigma_scale = 1.0;
+  params.lin_accel_comp = true;
+  params.reference = fast_lio::G_m_s2;
+  params.acc_psd = 2.3e-5;
+  params.gyr_psd = 2.85e-7;
+  params.b_acc_psd = 3.0e-9;
+  params.edge_gap_s = 0.2;
+
+  LegEdgeModel model;
+  model.lever_arm = Eigen::Vector3d(0.3238, 0.0, 0.2793);
+  model.lever_sigma = 0.04;
+  model.mount_sigma = 0.005;
+  model.variances_from_topic = false;
+  model.edge_vel_sigma = 0.045;
+  model.wheel_vel_sigma = Eigen::Vector3d(0.075, 0.15, 0.12);
+  model.motion_speed_thresh = 0.05;
+  model.allow_zero_noise_model = false;
+
+  fast_lio::WheelAngularEndpoint angular;
+  angular.status = fast_lio::WheelAngularStatus::kValid;
+  angular.raw = kZero;
+  angular.covariance = 1.0e-6 * Eigen::Matrix3d::Identity();
+
+  const auto makeEdge = [&](double speed, double rms, std::int64_t stamp_ns) {
+    fast_lio::WheelFit fit;
+    fit.samples = 10;
+    fit.v = speed;
+    fit.residual_rms = rms;
+    fit.fit_order = 1;
+    fit.c_l1 = 1.0;
+    fit.c_l2_sq = 0.1;
+    fit.first_stamp_ns = stamp_ns - 200000000LL;
+    fit.last_stamp_ns = stamp_ns;
+    angular.first_stamp_ns = stamp_ns - 5000000LL;
+    angular.last_stamp_ns = stamp_ns;
+    return legSpecificForceEdge(fit, angular, 1.0, kZero, Eigen::Matrix3d::Zero(), model);
+  };
+
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr = Eigen::Vector3d::Constant(params.gyr_psd);
+  psd.acc = Eigen::Vector3d::Constant(params.acc_psd);
+  psd.b_gyr = Eigen::Vector3d::Constant(2.0e-10);
+  psd.b_acc = Eigen::Vector3d::Constant(params.b_acc_psd);
+
+  // 1. At rest (fit.v = 0, fit.rms = 4e-4): closes right at 1.0 s (10 scans) with all_static == true,
+  //    achieving >= 4 static closures across a 50-scan post_ramp window.
+  fast_lio::ImuSpecificForceWindow restWindow;
+  restWindow.restart(makeEdge(0.0, 4.0e-4, 0));
+  int staticClosures = 0;
+  int firstRestCloseScan = -1;
+  std::int64_t imuStepIdx = 1;
+  for (int scan = 1; scan <= 50; ++scan) {
+    restWindow.openScan();
+    for (int sub = 0; sub < 20; ++sub) {
+      fast_lio::ImuStepInput in;
+      in.h = kDt;
+      in.specific_force = kAccel;
+      const fast_lio::ImuSamplePair pair = densePair(imuStepIdx++, psd);
+      const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+      restWindow.accumulateSubstep(in, pair, kZero, kAccel, psd, step.phi, step.qd);
+    }
+    restWindow.noteScan(true);
+    const fast_lio::SpecificForceEdge end = makeEdge(0.0, 4.0e-4, scan * 100000000LL);
+    ASSERT_TRUE(end.valid);
+    EXPECT_LT(end.maxVariance(), 5.0e-6);
+    const auto closed = restWindow.closeIfComplete(1.0, end, params);
+    if (closed) {
+      ASSERT_TRUE(closed->valid);
+      EXPECT_TRUE(closed->all_static);
+      if (firstRestCloseScan < 0) {
+        firstRestCloseScan = scan;
+        EXPECT_NEAR(closed->duration, 1.0, 1.0e-9);
+      }
+      ++staticClosures;
+      restWindow.finishClosure();
+    }
+  }
+  EXPECT_EQ(firstRestCloseScan, 10);
+  EXPECT_GE(staticClosures, 4);
+
+  // 2. During walking (fit.v = 1.0 m/s) with gyro_bias_cov = 1e-5 * I_3: closes at T <= 2.0 s (not 6.5-8.5 s).
+  fast_lio::ImuSpecificForceWindow walkWindow;
+  walkWindow.restart(makeEdge(1.0, 0.012, 6000000000LL));
+  const Eigen::Matrix3d gyroBiasCov = 1.0e-5 * Eigen::Matrix3d::Identity();
+  double walkCloseDuration = -1.0;
+  for (int scan = 1; scan <= 30; ++scan) {
+    walkWindow.openScan();
+    for (int sub = 0; sub < 20; ++sub) {
+      fast_lio::ImuStepInput in;
+      in.h = kDt;
+      in.specific_force = kAccel;
+      const fast_lio::ImuSamplePair pair = densePair(imuStepIdx++, psd);
+      const fast_lio::ExactImuStep23 step = sampledStep(in, psd, pair);
+      walkWindow.accumulateSubstep(in, pair, kZero, kAccel, psd, step.phi, step.qd);
+    }
+    walkWindow.noteScan(false);
+    const fast_lio::SpecificForceEdge end = makeEdge(1.0, 0.012, (60 + scan) * 100000000LL);
+    ASSERT_TRUE(end.valid);
+    const auto closed = walkWindow.closeIfComplete(1.0, end, params, kZero, kZero, gyroBiasCov);
+    if (closed) {
+      ASSERT_TRUE(closed->valid);
+      EXPECT_FALSE(closed->all_static);
+      walkCloseDuration = closed->duration;
+      walkWindow.finishClosure();
+      break;
+    }
+  }
+  ASSERT_GT(walkCloseDuration, 0.0);
+  EXPECT_GE(walkCloseDuration, 1.0 - 1.0e-9);
+  EXPECT_LE(walkCloseDuration, 2.0 + 1.0e-9);
+}

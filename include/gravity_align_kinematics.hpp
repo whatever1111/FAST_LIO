@@ -121,6 +121,7 @@ struct LegEdgeModel
   bool variances_from_topic = false;                           ///< the fit's sample variances are the bridge's own
   double edge_vel_sigma = 0.0;                                 ///< m/s, an edge's own velocity sigma
   Eigen::Vector3d wheel_vel_sigma = Eigen::Vector3d::Zero();   ///< m/s, the legs' velocity sigma per axis, legs' frame
+  double motion_speed_thresh = 0.0;                            ///< m/s, smooth standstill excitation threshold
   bool allow_zero_noise_model = true;
 };
 
@@ -167,27 +168,34 @@ inline SpecificForceEdge legSpecificForceEdge(const std::optional<WheelFit> & fi
     return {};
   }
   const double gain = *forward_gain;
+  const Eigen::Vector3d rate = angular.raw - gyro_bias;
+  const double s = motionExcitationFraction(
+    gain * fit->v, oscillation.trace(), rate.norm(), model.lever_arm.norm(), model.motion_speed_thresh);
+  const double sqrt_s = std::sqrt(s);
   const double edge_sigma = std::max(model.edge_vel_sigma, 0.0);
-  const double edge_forward_var = gain * gain * edge_sigma * edge_sigma;
-  const auto edge_axis_var = [edge_sigma](double axis_sigma) {
+  const double walk_edge_forward_var = gain * gain * edge_sigma * edge_sigma;
+  const double edge_forward_var = s * walk_edge_forward_var;
+  const auto walk_edge_axis_var = [edge_sigma](double axis_sigma) {
     const double sigma = axis_sigma > 0.0 ? std::min(edge_sigma, axis_sigma) : edge_sigma;
     return sigma * sigma;
   };
   const Eigen::Vector3d & axis_sigma = model.wheel_vel_sigma;
   const bool lateral_from_topic = model.variances_from_topic && fit->lateral_observed;
+  const double walk_own_y = walk_edge_axis_var(axis_sigma.y());
+  const double walk_own_z = walk_edge_axis_var(axis_sigma.z());
   const Eigen::Vector3d own(model.variances_from_topic
                               ? legEdgeForwardVariance(*fit, gain, true)
                               : std::max(legEdgeForwardVariance(*fit, gain, false), edge_forward_var),
-                            lateral_from_topic ? fit->endpoint_bound_lat : edge_axis_var(axis_sigma.y()),
-                            edge_axis_var(axis_sigma.z()));
-  const Eigen::Vector3d common_root(
-    model.variances_from_topic
-      ? 0.0
-      : std::sqrt(std::max(gain * gain * axis_sigma.x() * axis_sigma.x() - edge_forward_var, 0.0)),
-    lateral_from_topic ? 0.0 : std::sqrt(std::max(axis_sigma.y() * axis_sigma.y() - own.y(), 0.0)),
-    std::sqrt(std::max(axis_sigma.z() * axis_sigma.z() - own.z(), 0.0)));
+                            lateral_from_topic ? fit->endpoint_bound_lat : s * walk_own_y,
+                            s * walk_own_z);
+  const Eigen::Vector3d common_root =
+    sqrt_s *
+    Eigen::Vector3d(model.variances_from_topic
+                      ? 0.0
+                      : std::sqrt(std::max(gain * gain * axis_sigma.x() * axis_sigma.x() - walk_edge_forward_var, 0.0)),
+                    lateral_from_topic ? 0.0 : std::sqrt(std::max(axis_sigma.y() * axis_sigma.y() - walk_own_y, 0.0)),
+                    std::sqrt(std::max(axis_sigma.z() * axis_sigma.z() - walk_own_z, 0.0)));
 
-  const Eigen::Vector3d rate = angular.raw - gyro_bias;
   const Eigen::Matrix3d cov = model.robot_to_imu * own.asDiagonal() * model.robot_to_imu.transpose() + oscillation;
   SpecificForceEdge edge(legEdgeVelocity(gain * fit->v, model.robot_to_imu, rate, model.lever_arm),
                          Eigen::Matrix3d(0.5 * (cov + cov.transpose())),

@@ -470,6 +470,15 @@ public:
   using SplitPersistent = Eigen::Matrix<scalar_type, MaxRows, 9>;
 
   template<int MaxRows>
+  scalar_type optimalSplitGamma(int rows,
+                                const SplitJac<MaxRows> & H_x,
+                                const SplitNoise<MaxRows> & R_own,
+                                const SplitNoise<MaxRows> & R_shared,
+                                const cov & dependent,
+                                const SplitPersistent<MaxRows> * persistent = nullptr,
+                                double now_sec = 0.0) const;
+
+  template<int MaxRows>
   bool update_split(int rows,
                     const SplitJac<MaxRows> & H_x,
                     const SplitVec<MaxRows> & residual,

@@ -2711,7 +2711,13 @@ typename esekf<state, process_noise_dof, input, measurement, measurement_noise_d
 esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::WheelSources::metricWeight(int idx) noexcept
 {
   if constexpr (n == 23) {
-    return ((idx >= 3 && idx < 9) || (idx >= 15 && idx < 18) || idx >= 21) ? scalar_type(100) : scalar_type(1);
+    if ((idx >= 15 && idx < 18) || idx >= 21)
+      return scalar_type(10000);
+    if (idx >= 18 && idx < 21)
+      return scalar_type(1000);
+    if (idx >= 3 && idx < 12)
+      return scalar_type(100);
+    return scalar_type(1);
   }
   return scalar_type(1);
 }
@@ -3039,6 +3045,103 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
     wheel_sources_.addFeedback(addition);
     wheel_sources_.driven = true;
   }
+}
+
+template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>
+template<int MaxRows>
+ESEKFOM_NOINLINE typename esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::scalar_type
+esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::optimalSplitGamma(
+  int rows,
+  const SplitJac<MaxRows> & H_x,
+  const SplitNoise<MaxRows> & R_own,
+  const SplitNoise<MaxRows> & R_shared,
+  const cov & dependent,
+  const SplitPersistent<MaxRows> * persistent,
+  double now_sec) const
+{
+  using Square = SplitSquare<MaxRows>;
+  using StateRows = SplitStateRows<MaxRows>;
+  using RigidRows = SplitRigidRows<MaxRows>;
+  using XiRows = SplitXiRows<MaxRows>;
+  using ConsiderRows =
+    Eigen::Matrix<scalar_type, Eigen::Dynamic, kConsiderThetaCols, Eigen::RowMajor, MaxRows, kConsiderThetaCols>;
+  using ConsiderCols =
+    Eigen::Matrix<scalar_type, kConsiderThetaCols, Eigen::Dynamic, Eigen::ColMajor, kConsiderThetaCols, MaxRows>;
+  if (rows < 1 || rows > MaxRows || !std::isfinite(now_sec))
+    return scalar_type(1);
+  const auto Hx = H_x.topRows(rows);
+  const auto own = R_own.topLeftCorner(rows, rows);
+  const auto shared = R_shared.topLeftCorner(rows, rows);
+  if (!Hx.allFinite() || !own.allFinite() || !shared.allFinite() || !dependent.allFinite())
+    return scalar_type(1);
+  if (dependent.isZero(scalar_type(0)) || shared.isZero(scalar_type(0)))
+    return scalar_type(1);
+
+  const bool has_source = persistent && !persistent->topRows(rows).isZero(scalar_type(0));
+  if (has_source && !persistent->topRows(rows).allFinite())
+    return scalar_type(1);
+  RigidRows s6 = RigidRows::Zero(rows, kWheelRigidThetaCols);
+  XiRows s_xi = XiRows::Zero(rows, 3);
+  if (has_source) {
+    s6 = persistent->topLeftCorner(rows, kWheelRigidThetaCols);
+    s_xi = persistent->topRows(rows).template rightCols<3>();
+  }
+  const bool has_rigid = !s6.isZero(scalar_type(0));
+  const bool has_xi = !s_xi.isZero(scalar_type(0));
+  const bool reacquire = has_rigid && wheel_theta_reacquire_;
+  const double effective_now = resolveSourceTimeSec(now_sec);
+  const bool xi_reacq_expired = xi_has_break_stamp_ && (effective_now - xi_break_stamp_sec_ >= kGaitBiasCutoffSec);
+  const bool active_xi_reacq = has_xi && xi_reacquire_ && !xi_reacq_expired;
+  if ((reacquire || active_xi_reacq) && reset_live_decouple_pending_)
+    return scalar_type(1);
+
+  if (has_rigid)
+    s6 *= (reacquire ? std::sqrt(scalar_type(2)) : wheel_theta_scale_);
+  XiCross xi_prior = xi_cross_;
+  scalar_type xi_decay = scalar_type(1);
+  if (has_xi && xi_has_stamp_ && effective_now > xi_stamp_sec_ + 1e-9) {
+    xi_decay = static_cast<scalar_type>(gaitBiasDecay(effective_now - xi_stamp_sec_));
+    xi_prior *= xi_decay;
+  }
+  if (has_xi) {
+    const scalar_type eff_xi_scale = active_xi_reacq
+                                       ? std::sqrt(scalar_type(2))
+                                       : ((!xi_reacquire_ && xi_decay == scalar_type(0)) ? scalar_type(1) : xi_scale_);
+    s_xi *= eff_xi_scale;
+  }
+
+  StateRows V0 = P_ * Hx.transpose();
+  Square S0 = Hx * V0;
+  S0 += own;
+  S0 += shared;
+  if (has_xi) {
+    const XiRows H_xi = Hx * xi_prior;
+    S0.noalias() += H_xi * s_xi.transpose();
+    S0.noalias() += s_xi * H_xi.transpose();
+    S0.noalias() += s_xi * s_xi.transpose();
+  }
+  if (has_rigid || calibration_active_) {
+    ConsiderRows D_theta = ConsiderRows::Zero(rows, kConsiderThetaCols);
+    if (calibration_active_)
+      D_theta.noalias() = Hx * calibration_history_;
+    if (has_rigid)
+      D_theta.template rightCols<kWheelRigidThetaCols>() += s6;
+    const ConsiderCols theta_spread = theta_cov_ * D_theta.transpose();
+    S0.noalias() += D_theta * theta_spread;
+  }
+  Square S0_plus = Square::Zero(rows, rows);
+  if (!solve_split_pseudoinverse<MaxRows>(S0, rows, S0_plus))
+    return scalar_type(1);
+  const StateRows K0 = V0 * S0_plus;
+  cov T0 = cov::Identity();
+  T0.noalias() -= K0 * Hx;
+  const cov shared_post = K0 * shared * K0.transpose();
+  const cov dep_post = sandwich(T0, dependent);
+  const scalar_type num = WheelSources::metricNorm(shared_post);
+  const scalar_type den = WheelSources::metricNorm(dep_post);
+  if (!(den > scalar_type(0)) || !std::isfinite(num) || !std::isfinite(den))
+    return scalar_type(1);
+  return std::clamp(num / den, scalar_type(1e-6), scalar_type(1));
 }
 
 template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>

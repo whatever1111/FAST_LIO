@@ -625,17 +625,32 @@ inline std::optional<double> slipCorrect(double v, std::optional<double> phi, do
   return v / denominator;
 }
 
+/// Dimensionless kinetic motion excitation fraction s = v_kin^2 / (v_kin^2 + thresh^2) in [0, 1].
+/// Returns 1.0 identically when motion_speed_thresh <= 0 so threshold-free callers stay unchanged.
+inline double motionExcitationFraction(
+  double v_fwd, double osc_vel_trace, double omega_norm, double lever_norm, double motion_speed_thresh)
+{
+  if (!std::isfinite(motion_speed_thresh) || !(motion_speed_thresh > 0.0)) {
+    return 1.0;
+  }
+  const double osc = std::isfinite(osc_vel_trace) ? std::max(0.0, osc_vel_trace) : 0.0;
+  const double lever_vel = omega_norm * lever_norm;
+  const double v_kin_sq = v_fwd * v_fwd + osc + lever_vel * lever_vel;
+  const double thresh_sq = motion_speed_thresh * motion_speed_thresh;
+  return v_kin_sq / (v_kin_sq + thresh_sq);
+}
+
 /// The measurement model's parameters.
 struct WheelModelParams
 {
-  double speed_scale = 1.0;       ///< wheel_speed_scale, applied before the slip correction
-  double slip_k = 0.0;            ///< slip coefficient k; 0 = no correction
-  double slip_phi0 = 0.0;         ///< the platform's level intercept of phi
-  double slip_window_s = 1.0;     ///< s, window of the phi mean
-  double sigma_vx_floor = 0.075;  ///< m/s, per-frame sigma of the 5 s averaging horizon
-  double sigma_vz = 0.10;         ///< m/s, vertical non-holonomic pseudo-measurement
-  double sigma_lever = 0.0;       ///< m, geometric uncertainty of the lever arm
-  double sigma_mount = 0.0;       ///< rad, per-axis uncertainty of robot_to_imu
+  double speed_scale = 1.0;                                ///< wheel_speed_scale, applied before the slip correction
+  double slip_k = 0.0;                                     ///< slip coefficient k; 0 = no correction
+  double slip_phi0 = 0.0;                                  ///< the platform's level intercept of phi
+  double slip_window_s = 1.0;                              ///< s, window of the phi mean
+  double sigma_vx_floor = 0.075;                           ///< m/s, per-frame sigma of the 5 s averaging horizon
+  double sigma_vz = 0.10;                                  ///< m/s, vertical non-holonomic pseudo-measurement
+  double sigma_lever = 0.0;                                ///< m, geometric uncertainty of the lever arm
+  double sigma_mount = 0.0;                                ///< rad, per-axis uncertainty of robot_to_imu
   Eigen::Vector3d forward_imu = Eigen::Vector3d::UnitX();  // forward axis for the slip bias Jacobian
   double forward_bias_psd = 0.0;                           // (m/s^2)^2/s
   double edge_sigma = 0.0;                                 ///< m/s, independent part of the leg velocity
@@ -646,6 +661,9 @@ struct WheelModelParams
   /// m, IMU frame: the IMU point minus the legs' reference point (as
   /// gravity_align_leg_lever_arm).
   Eigen::Vector3d lever_arm = Eigen::Vector3d::Zero();
+  double motion_speed_thresh = 0.0;  ///< m/s, smooth standstill excitation threshold (0 = disabled, s = 1)
+  double sigma_still = 0.0;          ///< m/s, standstill baseline per-axis velocity sigma
+  double osc_vel_trace = 0.0;        ///< (m/s)^2, scan intra-frame oscillatory velocity covariance trace
 };
 
 /// Diagonal measurement variances. The lateral row exists only where the bridge
@@ -656,10 +674,11 @@ struct WheelNoise
   double var_vy = 0.0;
   double var_vz = 0.0;
   bool lateral = false;
-  double fit_vx = 0.0;                             ///< (m/s)^2, Rfit_x before the lever and gyro terms
-  double fit_vy = 0.0;                             ///< (m/s)^2, Rfit_y when observed
-  double fit_vz = 0.0;                             ///< (m/s)^2, Rfit_z before the lever and gyro terms
+  double fit_vx = 0.0;  ///< (m/s)^2, Rfit_x before the lever and gyro terms
+  double fit_vy = 0.0;  ///< (m/s)^2, Rfit_y when observed
+  double fit_vz = 0.0;  ///< (m/s)^2, Rfit_z before the lever and gyro terms
   double lever_variance = 0.0;
+  double excitation = 1.0;                         ///< dimensionless kinetic excitation s in [0, 1]
   Eigen::Matrix3d gyro = Eigen::Matrix3d::Zero();  ///< A_r C_omega A_r^T, (m/s)^2
   Eigen::Matrix3d R = Eigen::Matrix3d::Zero();     ///< native covariance in the robot frame, (m/s)^2
 };
@@ -676,15 +695,25 @@ inline WheelNoise composeR(const WheelFit & fit,
   const double gain_sq = params.variances_from_topic ? (gain * gain) : 1.0;
   const double scaled_sample_max_vx = gain_sq * fit.sample_max_vx;
   const double scaled_excess_vx = gain_sq * std::max(fit.endpoint_bound_vx - fit.sample_max_vx, 0.0);
+  const double s = motionExcitationFraction(
+    gain * fit.v, params.osc_vel_trace, omega_norm, params.lever_arm.norm(), params.motion_speed_thresh);
+  const bool excite_blend = std::isfinite(params.motion_speed_thresh) && (params.motion_speed_thresh > 0.0);
+  const double still_sigma = std::max(0.0, params.sigma_still);
+  const double still_var = still_sigma * still_sigma;
+  const auto blend = [excite_blend, s, still_var](double walk_var) {
+    return excite_blend ? (still_var + s * std::max(0.0, walk_var - still_var)) : walk_var;
+  };
   WheelNoise noise;
   noise.lever_variance = lever * lever;
-  noise.fit_vx = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor) + scaled_excess_vx;
-  noise.fit_vy = fit.endpoint_bound_lat;
-  noise.fit_vz = params.sigma_vz * params.sigma_vz;
+  noise.excitation = s;
+  const double walk_vx_base = std::max(scaled_sample_max_vx, params.sigma_vx_floor * params.sigma_vx_floor);
+  noise.fit_vx = blend(walk_vx_base) + scaled_excess_vx;
+  noise.fit_vy = blend(fit.endpoint_bound_lat);
+  noise.fit_vz = blend(params.sigma_vz * params.sigma_vz);
   noise.var_vx = noise.fit_vx + lever * lever;
   noise.lateral = fit.lateral_observed;
-  noise.var_vy = noise.lateral ? fit.endpoint_bound_lat + lever * lever : 0.0;
-  noise.var_vz = params.sigma_vz * params.sigma_vz + lever * lever;
+  noise.var_vy = noise.lateral ? noise.fit_vy + lever * lever : 0.0;
+  noise.var_vz = noise.fit_vz + lever * lever;
   noise.R.diagonal() << noise.var_vx, noise.var_vy, noise.var_vz;
   return noise;
 }
@@ -782,16 +811,25 @@ inline WheelSplitRows wheelSplitRows(
   const double d = 1.0 + params.slip_k * phi;
   const Eigen::Vector3d scale(d, 1.0, 1.0);
   const double fit_scale = params.variances_from_topic ? params.speed_scale : d;
-  const double raw_var =
-    std::max(fit_scale * fit_scale * fit.sample_max_vx, d * d * params.sigma_vx_floor * params.sigma_vx_floor) +
-    fit_scale * fit_scale * std::max(0.0, fit.endpoint_bound_vx - fit.sample_max_vx);
+  const bool excite_blend = std::isfinite(params.motion_speed_thresh) && (params.motion_speed_thresh > 0.0);
+  const double still_sigma = std::max(0.0, params.sigma_still);
+  const double still_var = still_sigma * still_sigma;
+  const double s = m.noise.excitation;
+  const double walk_raw_base =
+    std::max(fit_scale * fit_scale * fit.sample_max_vx, d * d * params.sigma_vx_floor * params.sigma_vx_floor);
+  const double raw_still = d * d * still_var;
+  const double raw_base = excite_blend ? (raw_still + s * std::max(0.0, walk_raw_base - raw_still)) : walk_raw_base;
+  const double raw_var = raw_base + fit_scale * fit_scale * std::max(0.0, fit.endpoint_bound_vx - fit.sample_max_vx);
   const Eigen::Vector3d bias_variance = m.structure.rightCols<3>().rowwise().squaredNorm();
   const Eigen::Vector3d fit_variance(raw_var, m.noise.fit_vy, m.noise.fit_vz);
   Eigen::Matrix3d own =
     (fit_variance - scale.cwiseProduct(scale).cwiseProduct(bias_variance)).cwiseMax(0.0).asDiagonal();
   if (!params.variances_from_topic) {
     const double independent_sigma = std::min(params.sigma_vx_floor, params.edge_sigma);
-    own(0, 0) = std::max(own(0, 0), d * d * independent_sigma * independent_sigma);
+    const double indep_walk_var = independent_sigma * independent_sigma;
+    const double indep_var =
+      excite_blend ? (still_var + s * std::max(0.0, indep_walk_var - still_var)) : indep_walk_var;
+    own(0, 0) = std::max(own(0, 0), d * d * indep_var);
   }
   Eigen::Matrix3d shared = scale.asDiagonal() * m.noise.gyro * scale.asDiagonal();
   const double variance_d = params.slip_k * params.slip_k * phi_variance;
@@ -867,6 +905,7 @@ inline std::optional<WheelMeasurement> wheelMeasurement(const WheelFit & fit,
   m.structure(0, 6) = params.variances_from_topic ? 0.0 : params.speed_scale * common(params.sigma_vx_floor);
   m.structure(1, 7) = params.variances_from_topic && fit.lateral_observed ? 0.0 : common(params.sigma_vy);
   m.structure(2, 8) = common(params.sigma_vz);
+  m.structure.rightCols<3>() *= std::sqrt(m.noise.excitation);
   const Eigen::Matrix3d A = R_wheel_imu * wheel_detail::skew(params.lever_arm);
   m.noise.gyro = A * endpoint.covariance * A.transpose();
   m.noise.R += m.noise.gyro;

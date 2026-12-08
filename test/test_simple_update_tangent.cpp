@@ -1348,3 +1348,200 @@ TEST(IteratedUpdateTangent, ReducedEquationsCloseInTheTangentTheLastStepLeavesTh
 {
   checkIteratedUpdate(true);
 }
+
+TEST(WheelMeasurement, StandstillSmoothlyContractsVarianceAndGaitBiasWithoutGainCancellation)
+{
+  fast_lio::WheelModelParams params;
+  params.variances_from_topic = false;
+  params.speed_scale = 1.0;
+  params.sigma_vx_floor = 0.075;
+  params.sigma_vy = 0.15;
+  params.sigma_vz = 0.12;
+  params.edge_sigma = 0.045;
+  params.sigma_lever = 0.04;
+  params.sigma_mount = 0.005;
+  params.lever_arm = Eigen::Vector3d(0.3238, 0.0, 0.2793);
+  params.motion_speed_thresh = 0.05;
+  params.sigma_still = 0.05 / 3.0;
+
+  fast_lio::WheelAngularEndpoint endpoint;
+  endpoint.status = fast_lio::WheelAngularStatus::kValid;
+  endpoint.raw = Eigen::Vector3d::Zero();
+  endpoint.covariance = 1.0e-6 * Eigen::Matrix3d::Identity();
+  endpoint.t0 = 0.095;
+  endpoint.t1 = 0.100;
+  endpoint.weights = Eigen::Vector2d(0.0, 1.0);
+
+  const auto makeFit = [&](double speed) {
+    fast_lio::WheelFit fit;
+    fit.samples = 5;
+    fit.v = speed;
+    fit.residual_rms = 0.0;
+    fit.sample_max_vx = params.sigma_vx_floor * params.sigma_vx_floor;
+    fit.endpoint_bound_vx = fit.sample_max_vx;
+    fit.sample_max_lat = params.sigma_vy * params.sigma_vy;
+    fit.endpoint_bound_lat = fit.sample_max_lat;
+    fit.lateral_observed = true;
+    fit.fit_order = 1;
+    fit.c_l1 = 1.0;
+    fit.c_l2_sq = 0.2;
+    return fit;
+  };
+
+  const std::array<double, 4> speeds = {0.0, 0.01, 0.05, 0.5};
+  double prevVarVy = -1.0;
+  double prevXiNorm = -1.0;
+  for (std::size_t idx = 0; idx < speeds.size(); ++idx) {
+    const double v = speeds[idx];
+    const fast_lio::WheelFit fit = makeFit(v);
+    const auto m = fast_lio::wheelMeasurement(fit,
+                                              std::nullopt,
+                                              Eigen::Matrix3d::Identity(),
+                                              Eigen::Vector3d(v, 0.0, 0.0),
+                                              Eigen::Vector3d::Zero(),
+                                              endpoint,
+                                              Eigen::Matrix3d::Identity(),
+                                              params);
+    ASSERT_TRUE(m.has_value()) << "v=" << v;
+    const double xiNorm = m->structure.rightCols<3>().norm();
+    if (idx == 0) {
+      EXPECT_LT(m->noise.var_vy, 5.0e-4);
+      EXPECT_DOUBLE_EQ(xiNorm, 0.0);
+    } else {
+      EXPECT_GT(m->noise.var_vy, prevVarVy) << "v=" << v;
+      EXPECT_GT(xiNorm, prevXiNorm) << "v=" << v;
+    }
+    prevVarVy = m->noise.var_vy;
+    prevXiNorm = xiNorm;
+  }
+
+  // Verify continuity across the 0.05 m/s excitation knee.
+  const auto mMinus = fast_lio::wheelMeasurement(makeFit(0.0499),
+                                                 std::nullopt,
+                                                 Eigen::Matrix3d::Identity(),
+                                                 Eigen::Vector3d(0.0499, 0.0, 0.0),
+                                                 Eigen::Vector3d::Zero(),
+                                                 endpoint,
+                                                 Eigen::Matrix3d::Identity(),
+                                                 params);
+  const auto mPlus = fast_lio::wheelMeasurement(makeFit(0.0501),
+                                                std::nullopt,
+                                                Eigen::Matrix3d::Identity(),
+                                                Eigen::Vector3d(0.0501, 0.0, 0.0),
+                                                Eigen::Vector3d::Zero(),
+                                                endpoint,
+                                                Eigen::Matrix3d::Identity(),
+                                                params);
+  ASSERT_TRUE(mMinus.has_value() && mPlus.has_value());
+  EXPECT_LT(std::abs(mPlus->noise.var_vy - mMinus->noise.var_vy), 5.0e-4);
+  EXPECT_LT((mPlus->structure.rightCols<3>() - mMinus->structure.rightCols<3>()).norm(), 2.0e-3);
+
+  // Run 20 walking scans (pre-charging xi_cross_) followed by 200 parked scans with a persistent far-point
+  // LiDAR deskew perturbation trying to pull body velocity away from zero.
+  constexpr int kPosIdx = decltype(state_ikfom::pos)::IDX;
+  constexpr int kRotIdx = decltype(state_ikfom::rot)::IDX;
+  constexpr int kVelIdx = decltype(state_ikfom::vel)::IDX;
+  Filter kf;
+  state_ikfom st;
+  kf.change_x(st);
+  Cov P0 = Cov::Zero();
+  P0.diagonal().segment<3>(kPosIdx).setConstant(1.0e-4);
+  P0.diagonal().segment<3>(kRotIdx).setConstant(2.5e-5);
+  P0.diagonal().segment<6>(6).setConstant(1.0e-6);
+  P0.diagonal().segment<3>(kVelIdx).setConstant(1.0e-2);
+  P0.diagonal().segment<3>(15).setConstant(1.0e-6);
+  P0.diagonal().segment<3>(18).setConstant(4.0e-5);
+  P0.diagonal().tail<2>().setConstant(5.0e-7);
+  kf.change_P(P0);
+
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr = Eigen::Vector3d::Constant(2.85e-7);
+  psd.acc = Eigen::Vector3d::Constant(2.3e-5);
+  psd.b_gyr = Eigen::Vector3d::Constant(2.0e-10);
+  psd.b_acc = Eigen::Vector3d::Constant(3.0e-9);
+
+  double nowSec = 0.0;
+  for (int walk = 0; walk < 20; ++walk) {
+    nowSec += 0.1;
+    const fast_lio::WheelFit fit = makeFit(0.8);
+    const auto m = fast_lio::wheelMeasurement(fit,
+                                              std::nullopt,
+                                              kf.get_x().rot.toRotationMatrix(),
+                                              kf.get_x().vel,
+                                              kf.get_x().bg,
+                                              endpoint,
+                                              Eigen::Matrix3d::Identity(),
+                                              params);
+    ASSERT_TRUE(m.has_value());
+    const auto rows = fast_lio::wheelSplitRows(*m, fit, params, 0.0, 0.0);
+    Filter::LinearUpdateStep<3> corr;
+    const double gamma =
+      kf.optimalSplitGamma<3>(rows.rows, rows.h, rows.own, rows.shared, Cov::Zero(), &rows.persistent, nowSec);
+    ASSERT_TRUE(kf.update_split<3>(rows.rows,
+                                   rows.h,
+                                   rows.residual,
+                                   rows.own + (1.0 + 1.0 / gamma) * rows.shared,
+                                   Cov::Zero(),
+                                   corr,
+                                   nullptr,
+                                   &rows.persistent,
+                                   &rows.shared,
+                                   nowSec));
+  }
+  ASSERT_GT(kf.gaitBiasCross().middleRows<3>(kVelIdx).norm(), 1.0e-2);
+
+  state_ikfom parkedStart = kf.get_x();
+  parkedStart.vel.setZero();
+  kf.set_velocity(Eigen::Vector3d::Zero());
+
+  for (int scan = 0; scan < 200; ++scan) {
+    const double tBeg = nowSec;
+    nowSec += 0.1;
+    fast_lio::ImuStepInput in;
+    in.h = 0.1;
+    in.rotation = kf.get_x().rot.toRotationMatrix();
+    in.specific_force = Eigen::Vector3d(0.0, 0.0, fast_lio::G_m_s2);
+    S2 gDir = kf.get_x().grav;
+    const Eigen::Vector2d zero2 = Eigen::Vector2d::Zero();
+    gDir.S2_Mx(in.gravity_tangent, zero2);
+    const fast_lio::ExactImuStep23 disc = fast_lio::computeExactImuDiscretization(in, psd);
+    kf.predict_exact_imu_step(kf.get_x().pos, kf.get_x().rot, kf.get_x().vel, disc.phi, disc.qd, 0.1);
+
+    // Far-point LiDAR deskew measurement coupling pose + 0.05 s intra-scan velocity shear with a persistent bias.
+    Eigen::Matrix<double, 3, state_ikfom::DOF> hDeskew = Eigen::Matrix<double, 3, state_ikfom::DOF>::Zero();
+    hDeskew.block<3, 3>(0, kPosIdx).setIdentity();
+    hDeskew.block<3, 3>(0, kVelIdx) = 0.05 * Eigen::Matrix3d::Identity();
+    const Eigen::Vector3d rDeskew = Eigen::Vector3d(0.008, -0.012, 0.004) - (kf.get_x().pos + 0.05 * kf.get_x().vel);
+    kf.update_simple(hDeskew, rDeskew, Eigen::Vector3d::Constant(4.0e-4));
+
+    const fast_lio::WheelFit stillFit = makeFit(0.0);
+    const auto m = fast_lio::wheelMeasurement(stillFit,
+                                              std::nullopt,
+                                              kf.get_x().rot.toRotationMatrix(),
+                                              kf.get_x().vel,
+                                              kf.get_x().bg,
+                                              endpoint,
+                                              Eigen::Matrix3d::Identity(),
+                                              params);
+    ASSERT_TRUE(m.has_value());
+    const auto rows = fast_lio::wheelSplitRows(*m, stillFit, params, 0.0, 0.0);
+    const Cov & recent = kf.wheelImuPrior(tBeg + 0.095, nowSec);
+    const double gamma =
+      kf.optimalSplitGamma<3>(rows.rows, rows.h, rows.own, rows.shared, recent, &rows.persistent, nowSec);
+    Filter::LinearUpdateStep<3> corr;
+    ASSERT_TRUE(kf.update_split<3>(rows.rows,
+                                   rows.h,
+                                   rows.residual,
+                                   rows.own + (1.0 + 1.0 / gamma) * rows.shared,
+                                   gamma * recent,
+                                   corr,
+                                   nullptr,
+                                   &rows.persistent,
+                                   &rows.shared,
+                                   nowSec));
+
+    const double maxVelVar = kf.get_P().block<3, 3>(kVelIdx, kVelIdx).diagonal().maxCoeff();
+    EXPECT_LT(maxVelVar, 5.0e-4) << "parked scan=" << scan;
+    EXPECT_LT(kf.get_x().vel.norm(), 0.05) << "parked scan=" << scan;
+  }
+}

@@ -387,7 +387,10 @@ TEST(VelocityAssignment, ALegReleaseWhoseGyroTheFilterTookIsBoundedThroughG)
     double sum = 0.0;
     for (int i = 0; i < 23; ++i) {
       if (m(i, i) > 0.0) {
-        const double w = ((i >= 3 && i < 9) || (i >= 15 && i < 18) || i >= 21) ? 100.0 : 1.0;
+        const double w = ((i >= 15 && i < 18) || i >= 21) ? 10000.0
+                         : (i >= 18 && i < 21)            ? 1000.0
+                         : (i >= 3 && i < 12)             ? 100.0
+                                                          : 1.0;
         sum += w * m(i, i);
       }
     }

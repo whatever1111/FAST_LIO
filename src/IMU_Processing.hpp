@@ -6,9 +6,6 @@
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <Eigen/Eigen>
-#ifdef MP_EN
-#include <omp.h>
-#endif
 #include <pcl/common/io.h>
 #include <pcl/common/transforms.h>
 #include <pcl/kdtree/kdtree_flann.h>
@@ -24,6 +21,7 @@
 #include <fstream>
 #include <math.h>
 #include <mutex>
+#include <omp.h>
 #include <so3_math.h>
 #include <thread>
 #include <utility>
@@ -245,26 +243,23 @@ public:
                        double now_sec = -1.0)
   {
     followFilterUpdates(kf_state);
-    const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + 2.0 * shared;
     const double latest_time_sec =
       (std::isfinite(now_sec) && now_sec >= 0.0) ? now_sec : (last_lidar_end_time_ >= 0.0 ? last_lidar_end_time_ : 0.0);
     if (rows >= 1 && rows <= MaxRows && !shared.topLeftCorner(rows, rows).isZero(0.0) && step_pair_.tail.stamp_ns > 0)
       kf_state.noteMeasurementImuStamp(step_pair_.tail.stamp_ns);
+    const auto & G = specific_force_window_.dependentCovariance();
+    const double gamma =
+      kf_state.template optimalSplitGamma<MaxRows>(rows, H_x, own, shared, G, persistent, latest_time_sec);
+    const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + (1.0 + 1.0 / gamma) * shared;
+    const fast_lio::ImuSpecificForceWindow::StateMatrix scaled_dependent = gamma * G;
     esekfom::esekf<state_ikfom, 12, input_ikfom>::LinearUpdateStep<MaxRows> step;
-    if (!kf_state.template update_split<MaxRows>(rows,
-                                                 H_x,
-                                                 residual,
-                                                 noise,
-                                                 specific_force_window_.dependentCovariance(),
-                                                 step,
-                                                 diagnostics,
-                                                 persistent,
-                                                 &shared,
-                                                 latest_time_sec))
+    if (!kf_state.template update_split<MaxRows>(
+          rows, H_x, residual, noise, scaled_dependent, step, diagnostics, persistent, &shared, latest_time_sec))
       return false;
     fast_lio::ImuSpecificForceWindow::StateMatrix taken;
     kf_state.takeUpdateTransition(taken);
-    specific_force_window_.onDependentUpdate(step.transition, step.gain, shared);
+    specific_force_window_.onDependentUpdate(
+      step.transition, step.gain.leftCols(rows), shared.topLeftCorner(rows, rows), gamma);
     return true;
   }
   /// A velocity written outside an update (engulf_release.hpp: the scan-hole clamp, a release), after the window has
@@ -566,13 +561,12 @@ private:
       const fast_lio::GapRateDerivatives & rate = projected != nullptr ? projected->derivatives : held;
       if (projected != nullptr)
         step_in.rate = projected->rate;
+      const M3D reading_map = projected != nullptr ? projected->reading_map : M3D(M3D::Identity());
+      const M3D reading_cov = heldGyroReadingCovariance(dt);
       fast_lio::fillExactGapTransition23(step_in, rate, step_.phi);
-      fast_lio::fillExactHeldGapNoise23(step_in,
-                                        walks,
-                                        rate,
-                                        projected != nullptr ? projected->reading_map : M3D(M3D::Identity()),
-                                        heldGyroReadingCovariance(dt),
-                                        step_.qd);
+      fast_lio::fillExactHeldGapNoise23(
+        step_in, fast_lio::ImuContinuousPsd{}, rate, reading_map, reading_cov, step_qd_reading_);
+      fast_lio::fillExactHeldGapNoise23(step_in, walks, rate, reading_map, reading_cov, step_.qd);
       nominal = fast_lio::propagateExactGapNominal(step_in, before.pos, before.vel);
     } else {
       step_in.specific_force = V3D(in.acc) - before.ba;
@@ -580,17 +574,20 @@ private:
       step_in.force_change = step_force_slope_ * dt;
       fast_lio::fillExactImuTransition23(step_in, step_.phi);
       fast_lio::fillExactImuNoise23(step_in, walks, step_.qd);
+      step_qd_reading_.setZero();
       fast_lio::addSampledReadingNoise23(step_.phi,
                                          step_pair_.head.gyro_cov + step_pair_.tail.gyro_cov,
                                          step_pair_.head.force_cov + step_pair_.tail.force_cov,
                                          sampleHold(dt),
-                                         step_.qd);
+                                         step_qd_reading_);
+      step_.qd += step_qd_reading_;
       nominal = fast_lio::propagateExactImuNominal(step_in, before.pos, before.vel, gravity);
     }
     // One qd for the covariance, the window's G and the export companion's record. The earliest raw sample the step
-    // reads is its pair's head (earliest_raw_sample_ns = step_pair_.head.stamp_ns).
+    // reads is its pair's head (earliest_raw_sample_ns = step_pair_.head.stamp_ns). Continuous Brownian bias random
+    // walk on (t_0, t_0 + dt] is independent of the raw endpoint reading at t_0, so cross-budget only step_qd_reading_.
     const std::int64_t earliest_raw_sample_ns = step_pair_.head.stamp_ns;
-    step_.qd += kf_state.consumeSampleFeedbackCrossBudget(earliest_raw_sample_ns, step_.qd, step_.phi);
+    step_.qd += kf_state.consumeSampleFeedbackCrossBudget(earliest_raw_sample_ns, step_qd_reading_, step_.phi);
     scan_support_.step(step_pair_, dt, !gap);
     if (gap) {
       specific_force_window_.onGapStep(step_pair_);
@@ -616,6 +613,7 @@ private:
   }
   // The step being taken, kept as a member so the step allocates nothing on the stack's behalf either.
   fast_lio::ExactImuStep23 step_;
+  fast_lio::ExactImuStep23::Matrix step_qd_reading_ = fast_lio::ExactImuStep23::Matrix::Zero();
   // A deskew segment's motion folded into the scan-end frame (UndistortPcl): the point at dt after the segment's
   // head knot is (A0 + sin A1 + vers A2) P + d0 + sin d1 + vers d2 + U + V dt + dt^2 (acc + dt (c2 jerk + dt c3 snap)).
   struct SegmentFold

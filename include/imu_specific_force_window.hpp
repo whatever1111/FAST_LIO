@@ -407,10 +407,16 @@ public:
     }
     const StateMatrix carried = phi * dependent_pred_ * phi.transpose();
     dependent_pred_ = 0.5 * (carried + carried.transpose()) + qd;
-    if (dependent_s_ > 0.0) {
-      const StateMatrix carried_u = phi * dependent_u_ * phi.transpose();
-      dependent_u_ = 0.5 * (carried_u + carried_u.transpose());
+    carryFeedbackBuckets(phi);
+    if (scan_has_fb_) {
+      const StateMatrix carried_fb = phi * scan_fb_ * phi.transpose();
+      scan_fb_ = 0.5 * (carried_fb + carried_fb.transpose());
     }
+    const std::int64_t pair_first_ns = std::min(pair.head.stamp_ns, pair.tail.stamp_ns);
+    const std::int64_t pair_last_ns = std::max(pair.head.stamp_ns, pair.tail.stamp_ns);
+    scan_first_ns_ = scan_has_stamps_ ? std::min(scan_first_ns_, pair_first_ns) : pair_first_ns;
+    scan_last_ns_ = scan_has_stamps_ ? std::max(scan_last_ns_, pair_last_ns) : pair_last_ns;
+    scan_has_stamps_ = true;
     steps_read_ns_ = std::max(steps_read_ns_, pair.tail.stamp_ns);
     if (armed_ && pair.head.stamp_ns <= watermark_ns_) {
       if (duration_ > 0.0 || (start_.valid && !start_.rest_only)) {
@@ -507,9 +513,10 @@ public:
   {
     const StateMatrix carried = transition * dependent_pred_ * transition.transpose();
     dependent_pred_ = 0.5 * (carried + carried.transpose());
-    if (dependent_s_ > 0.0) {
-      const StateMatrix carried_u = transition * dependent_u_ * transition.transpose();
-      dependent_u_ = 0.5 * (carried_u + carried_u.transpose());
+    carryFeedbackBuckets(transition);
+    if (scan_has_fb_) {
+      const StateMatrix carried_fb = transition * scan_fb_ * transition.transpose();
+      scan_fb_ = 0.5 * (carried_fb + carried_fb.transpose());
     }
   }
 
@@ -517,9 +524,8 @@ public:
   /// not known any more, and the window ends.
   void onFilterStepUnknown() { reset(); }
 
-  /// Accumulates a shared-IMU feedback covariance `gain_shared_cov = K R_shared K^T` into the window's Hilbert
-  /// Cauchy-Schwarz accumulator after carrying the existing prediction and feedback terms through `transition`,
-  /// without re-adding any prior prediction window already present in `dependent_pred_`.
+  /// Accumulates a shared-IMU feedback covariance `gain_shared_cov = K R_shared K^T` into the active scan's feedback
+  /// accumulator after carrying the existing prediction and feedback terms through `transition`.
   void onSharedFeedbackCov(const StateMatrix & transition, const StateMatrix & gain_shared_cov)
   {
     if (!enabled_) {
@@ -527,10 +533,9 @@ public:
     }
     onFilterLinearStep(transition);
     const StateMatrix sym = 0.5 * (gain_shared_cov + gain_shared_cov.transpose());
-    const double w = metricNorm(sym);
-    if (w > 0.0) {
-      dependent_u_ += sym / w;
-      dependent_s_ += w;
+    if (!sym.isZero(0.0)) {
+      scan_fb_ = scan_has_fb_ ? combineCorrelated(scan_fb_, sym) : sym;
+      scan_has_fb_ = true;
     }
   }
 
@@ -546,25 +551,33 @@ public:
     onSharedFeedbackCov(transition, delta);
   }
 
-  /// A split covariance intersection update (esekf update_split) took the prior P + G and the shared noise bound
-  /// `shared` twice: e+ = transition e - gain v. The part of the error the IMU noise since the window's start and the
-  /// shared noise drive is bounded by G+ = 2 transition G transition^T + 2 gain shared gain^T.
+  /// A split covariance intersection update (esekf update_split) took the prior P + gamma G and the shared noise bound
+  /// `(1 + 1 / gamma) shared`: e+ = transition e - gain v. The part of the error the IMU noise since the window's
+  /// start and the shared noise drive is bounded by G+ = (1 + gamma) T G T^T + (1 + 1 / gamma) gain shared gain^T.
   template<typename Gain, typename Shared>
   void onDependentUpdate(const StateMatrix & transition,
                          const Eigen::MatrixBase<Gain> & gain,
-                         const Eigen::MatrixBase<Shared> & shared)
+                         const Eigen::MatrixBase<Shared> & shared,
+                         double gamma = 1.0)
   {
+    const double g = (std::isfinite(gamma) && gamma > 0.0) ? gamma : 1.0;
     const StateMatrix current = dependentCovariance();
-    StateMatrix bound = transition * current * transition.transpose();
-    bound.noalias() += gain * shared * gain.transpose();
-    dependent_pred_ = bound + bound.transpose();
-    dependent_u_.setZero();
-    dependent_s_ = 0.0;
+    StateMatrix bound = (1.0 + g) * (transition * current * transition.transpose());
+    const StateMatrix gain_cov = gain * shared * gain.transpose();
+    bound += (1.0 + 1.0 / g) * gain_cov;
+    dependent_pred_ = 0.5 * (bound + bound.transpose());
+    for (int p = 0; p < 2; ++p) {
+      fb_bucket_cov_[p].setZero();
+      fb_bucket_last_ns_[p] = kMinStampNs;
+      fb_bucket_has_stamps_[p] = false;
+    }
+    clearScanFeedback();
   }
 
   /// A scan starts. Steps of an earlier scan that ended without noteScan() are of a body nobody said rested.
   void openScan()
   {
+    flushScanFeedback();
     if (unnoted_steps_) {
       all_static_ = false;
     }
@@ -590,21 +603,16 @@ public:
   /// G: the part of the filter's covariance the IMU noise since the last window ended drives.
   const StateMatrix & dependentCovariance() const
   {
-    if (!(dependent_s_ > 0.0)) {
+    if (!scan_has_fb_ && fb_bucket_cov_[0].isZero(0.0) && fb_bucket_cov_[1].isZero(0.0)) {
       dependent_cached_ = dependent_pred_;
       return dependent_cached_;
     }
-    const StateMatrix meas = dependent_s_ * dependent_u_;
-    const double a = metricNorm(dependent_pred_);
-    const double b = metricNorm(meas);
-    if (!(b > 0.0)) {
-      dependent_cached_ = dependent_pred_;
-    } else if (!(a > 0.0)) {
-      dependent_cached_ = 0.5 * (meas + meas.transpose());
-    } else {
-      const StateMatrix combined = (1.0 + b / a) * dependent_pred_ + (1.0 + a / b) * meas;
-      dependent_cached_ = 0.5 * (combined + combined.transpose());
-    }
+    std::array<StateMatrix, 2> b_cov = fb_bucket_cov_;
+    std::array<std::int64_t, 2> b_last = fb_bucket_last_ns_;
+    std::array<bool, 2> b_stamps = fb_bucket_has_stamps_;
+    mergeActiveScanFeedbackIntoBuckets(b_cov, b_last, b_stamps);
+    const StateMatrix fb_total = combineCorrelated(b_cov[0], b_cov[1]);
+    dependent_cached_ = combineCorrelated(dependent_pred_, fb_total);
     return dependent_cached_;
   }
 
@@ -732,7 +740,7 @@ public:
       }
       return std::nullopt;
     }
-    if (!complete(window_s) || deferred(end, params)) {
+    if (!complete(window_s) || deferred(end, params, gyro_bias_cov)) {
       return std::nullopt;
     }
     const SpecificForceClosure closure = evaluateClosure(end, params, accel_bias, gyro_bias);
@@ -809,9 +817,21 @@ private:
     double rate_weight = 0.0;
     Eigen::Matrix3d gyro_cov = Eigen::Matrix3d::Zero();
   };
+  static constexpr std::int64_t kMinStampNs = std::numeric_limits<std::int64_t>::min();
+  static constexpr std::int64_t kMaxStampNs = std::numeric_limits<std::int64_t>::max();
+
   static constexpr double metricWeight(int idx) noexcept
   {
-    return ((idx >= 3 && idx < 9) || (idx >= 15 && idx < 18) || idx >= 21) ? 100.0 : 1.0;
+    if ((idx >= 15 && idx < 18) || idx >= 21) {
+      return 10000.0;
+    }
+    if (idx >= 18 && idx < 21) {
+      return 1000.0;
+    }
+    if (idx >= 3 && idx < 12) {
+      return 100.0;
+    }
+    return 1.0;
   }
   static double metricNorm(const StateMatrix & m) noexcept
   {
@@ -823,12 +843,89 @@ private:
     }
     return std::sqrt(sum);
   }
+  static StateMatrix combineCorrelated(const StateMatrix & g, const StateMatrix & introduced) noexcept
+  {
+    const double a = metricNorm(g);
+    const double b = metricNorm(introduced);
+    if (!(b > 0.0)) {
+      return 0.5 * (g + g.transpose());
+    }
+    if (!(a > 0.0)) {
+      return 0.5 * (introduced + introduced.transpose());
+    }
+    const StateMatrix combined = (1.0 + b / a) * g + (1.0 + a / b) * introduced;
+    return 0.5 * (combined + combined.transpose());
+  }
+  void carryFeedbackBuckets(const StateMatrix & transition)
+  {
+    for (int p = 0; p < 2; ++p) {
+      if (!fb_bucket_cov_[p].isZero(0.0)) {
+        const StateMatrix carried = transition * fb_bucket_cov_[p] * transition.transpose();
+        fb_bucket_cov_[p] = 0.5 * (carried + carried.transpose());
+      }
+    }
+  }
+  void clearScanFeedback() noexcept
+  {
+    scan_fb_.setZero();
+    scan_first_ns_ = kMaxStampNs;
+    scan_last_ns_ = kMinStampNs;
+    scan_has_stamps_ = false;
+    scan_has_fb_ = false;
+  }
+  void mergeActiveScanFeedbackIntoBuckets(std::array<StateMatrix, 2> & b_cov,
+                                          std::array<std::int64_t, 2> & b_last,
+                                          std::array<bool, 2> & b_stamps) const
+  {
+    if (!scan_has_fb_ || scan_fb_.isZero(0.0)) {
+      return;
+    }
+    auto is_disjoint = [&](int p) {
+      return b_cov[p].isZero(0.0) || (scan_has_stamps_ && b_stamps[p] && scan_first_ns_ > b_last[p]);
+    };
+    const bool d0 = is_disjoint(0);
+    const bool d1 = is_disjoint(1);
+    if (d0 || d1) {
+      int p = d0 ? 0 : 1;
+      if (d0 && d1 && !b_cov[0].isZero(0.0)) {
+        if (b_cov[1].isZero(0.0) || (b_stamps[0] && b_stamps[1] && b_last[1] < b_last[0])) {
+          p = 1;
+        }
+      }
+      const StateMatrix sum = b_cov[p] + scan_fb_;
+      b_cov[p] = 0.5 * (sum + sum.transpose());
+      if (scan_has_stamps_) {
+        b_last[p] = b_stamps[p] ? std::max(b_last[p], scan_last_ns_) : scan_last_ns_;
+        b_stamps[p] = true;
+      } else {
+        b_stamps[p] = false;
+      }
+      return;
+    }
+    const int p = (!b_stamps[1] || (b_stamps[0] && b_last[0] <= b_last[1])) ? 0 : 1;
+    b_cov[p] = combineCorrelated(b_cov[p], scan_fb_);
+    if (scan_has_stamps_) {
+      b_last[p] = b_stamps[p] ? std::max(b_last[p], scan_last_ns_) : scan_last_ns_;
+      b_stamps[p] = true;
+    } else {
+      b_stamps[p] = false;
+    }
+  }
+  void flushScanFeedback()
+  {
+    mergeActiveScanFeedbackIntoBuckets(fb_bucket_cov_, fb_bucket_last_ns_, fb_bucket_has_stamps_);
+    clearScanFeedback();
+  }
   // G starts again: it holds the noise of no sample read so far.
   void restartDependent()
   {
     dependent_pred_.setZero();
-    dependent_u_.setZero();
-    dependent_s_ = 0.0;
+    for (int p = 0; p < 2; ++p) {
+      fb_bucket_cov_[p].setZero();
+      fb_bucket_last_ns_[p] = kMinStampNs;
+      fb_bucket_has_stamps_[p] = false;
+    }
+    clearScanFeedback();
     dependent_cached_.setZero();
     dependent_after_ns_ = steps_read_ns_;
   }
@@ -876,7 +973,9 @@ private:
   // over one window sigma^2(T) = F0 + A / T + B / T^2 + D T / 3 (the static floor, the accelerometer's white noise,
   // the edges' velocities and the walks of the gyro and of the accelerometer bias), the cycle's variance-time
   // (T + gap) sigma^2(T) is still falling.
-  bool deferred(const SpecificForceEdge & end, const SpecificForceWindowParams & params) const
+  bool deferred(const SpecificForceEdge & end,
+                const SpecificForceWindowParams & params,
+                const Eigen::Matrix3d & gyro_bias_cov = Eigen::Matrix3d::Zero()) const
   {
     const SpecificForceEdge start = startEdge();
     if (!start.valid || !(all_static_ || params.lin_accel_comp)) {
@@ -888,10 +987,12 @@ private:
     const double white = std::max(0.0, params.acc_psd) / g_sq;
     const double floor = params.noise_static * params.noise_static;
     const double walk = std::max(0.0, params.gyr_psd) + std::max(0.0, params.b_acc_psd) / g_sq;
+    const double c_bg = 0.5 * std::max(0.0, gyro_bias_cov.trace());
     const double gap = std::max(0.0, params.edge_gap_s);
     const double t = duration_;
     const double falling = edges * (t + 2.0 * gap) / (t * t * t) + white * gap / (t * t);
-    const double rising = floor + (2.0 / 3.0) * walk * t + (1.0 / 3.0) * walk * gap;
+    const double rising =
+      floor + (2.0 / 3.0) * walk * t + (1.0 / 3.0) * walk * gap + c_bg * (3.0 * t * t + 2.0 * t * gap);
     return rising > 0.0 && falling > rising;
   }
 
@@ -927,8 +1028,14 @@ private:
   Eigen::Matrix<double, 6, 3> gyro_bias_map_ = Eigen::Matrix<double, 6, 3>::Zero();  // S
   Eigen::Matrix<double, 6, 1> bias_used_ = Eigen::Matrix<double, 6, 1>::Zero();      // beta = sum of S's steps b_g(t)
   StateMatrix dependent_pred_ = StateMatrix::Zero();
-  StateMatrix dependent_u_ = StateMatrix::Zero();
-  double dependent_s_ = 0.0;
+  std::array<StateMatrix, 2> fb_bucket_cov_{StateMatrix::Zero(), StateMatrix::Zero()};
+  std::array<std::int64_t, 2> fb_bucket_last_ns_{kMinStampNs, kMinStampNs};
+  std::array<bool, 2> fb_bucket_has_stamps_{false, false};
+  StateMatrix scan_fb_ = StateMatrix::Zero();
+  std::int64_t scan_first_ns_ = kMaxStampNs;
+  std::int64_t scan_last_ns_ = kMinStampNs;
+  bool scan_has_stamps_ = false;
+  bool scan_has_fb_ = false;
   mutable StateMatrix dependent_cached_ = StateMatrix::Zero();  // G
   Eigen::Vector3d psd_b_gyr_ = Eigen::Vector3d::Zero();
   Eigen::Matrix3d rate_white_ = Eigen::Matrix3d::Zero();  // (rad/s)^2 s^2, sum of a_k^2 Sigma_k of closed samples

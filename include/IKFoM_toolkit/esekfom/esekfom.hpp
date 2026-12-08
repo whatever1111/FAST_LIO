@@ -2146,9 +2146,9 @@ private:
               continue;
             const auto W_c = update.wTop18.template middleCols<6>(6 * c);
             const Eigen::Matrix<scalar_type, 6, 6> blk =
-              (r <= c)
-                ? data.keyframes->anchor.template block<6, 6>(6 * r, 6 * c)
-                : Eigen::Matrix<scalar_type, 6, 6>(data.keyframes->anchor.template block<6, 6>(6 * c, 6 * r).transpose());
+              (r <= c) ? data.keyframes->anchor.template block<6, 6>(6 * r, 6 * c)
+                       : Eigen::Matrix<scalar_type, 6, 6>(
+                           data.keyframes->anchor.template block<6, 6>(6 * c, 6 * r).transpose());
             const scalar_type scale = pre_r ? scalar_type(1.0) : scalar_type(0.5);
             update.qKTop18.noalias() += scale * (W_r * blk * W_c.transpose());
           }
@@ -2182,10 +2182,10 @@ private:
         wheel_theta_used_ = true;
       if (data.keyframes->hasPreEpochAnchor && calibration_active_) {
         // Split-CI (P0-2A-1 / NEW-P1-01): fold the second 1x copy of posterior current-epoch calibration covariance
-        // J_L^+ Sigma_Theta (J_L^+)^T into qKTop18 (synced to Companion) so totalCovariance() = P_+ + J_L^+ Sigma (J_L^+)^T
-        // includes 2 * J_L^+ Sigma (J_L^+)^T, matching 2 * P_LL and 2 * (P_EE + J_E Sigma J_E^T) under arbitrary sign flips.
-        const cov theta_extra =
-          (calibration_history_ * (theta_cov_ * calibration_history_.transpose())).eval();
+        // J_L^+ Sigma_Theta (J_L^+)^T into qKTop18 (synced to Companion) so totalCovariance() = P_+ + J_L^+ Sigma
+        // (J_L^+)^T includes 2 * J_L^+ Sigma (J_L^+)^T, matching 2 * P_LL and 2 * (P_EE + J_E Sigma J_E^T) under
+        // arbitrary sign flips.
+        const cov theta_extra = (calibration_history_ * (theta_cov_ * calibration_history_.transpose())).eval();
         update.qKTop18 += theta_extra;
         P_ += theta_extra;
         symmetrizeInPlace(P_);
@@ -3334,12 +3334,12 @@ public:
     CalibrationHistory unused_post_th;
     return takeLinearSteps(unused_pre_t, unused_pre_q, unused_pre_th, transition, noise, unused_post_th);
   }
-  LinearStepRecord takeLinearSteps(cov & transition, cov & noise, CalibrationHistory & theta)
+  LinearStepRecord takeLinearSteps(cov & transition, cov & noise, CalibrationHistory & theta, XiCross * xi = nullptr)
   {
     cov unused_pre_t;
     cov unused_pre_q;
     CalibrationHistory unused_pre_th;
-    return takeLinearSteps(unused_pre_t, unused_pre_q, unused_pre_th, transition, noise, theta);
+    return takeLinearSteps(unused_pre_t, unused_pre_q, unused_pre_th, transition, noise, theta, nullptr, xi);
   }
   /// The next record starts from the covariance as it is now.
   void restartLinearSteps()

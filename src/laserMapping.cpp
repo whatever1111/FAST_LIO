@@ -4143,6 +4143,25 @@ private:
     return true;
   }
 
+  bool applyStandstillZeroVelocity(const fast_lio::FrontendParams & p, bool mark_zero_only)
+  {
+    bool written = false;
+    if (zupt_vel_reset_sigma > 0.0) {
+      written = updateZeroVelocity(p);
+    } else {
+      kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
+      state_point = kf.get_x();
+      written = true;
+    }
+    if (written) {
+      anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
+      if (mark_zero_only)
+        noteZeroOnlyScan();
+      anchorTraceWriterReturned();
+    }
+    return written;
+  }
+
   fast_lio::ScanImuBoundary lidar_imu_boundary_;
   std::vector<Eigen::Vector3d> point_world_displacement_;
   static std::optional<std::int64_t> laterImuStamp(std::optional<std::int64_t> a, std::optional<std::int64_t> b)
@@ -5904,8 +5923,8 @@ private:
     fast_lio::PublishedCovarianceSteps::Covariance postNoise;
     fast_lio::PublishedCovarianceSteps::Sensitivity postTheta;
     fast_lio::PublishedCovarianceSteps::XiCross postXi;
-    const auto record = kf.takeLinearSteps(
-      preTransition, preNoise, preTheta, postTransition, postNoise, postTheta, &preXi, &postXi);
+    const auto record =
+      kf.takeLinearSteps(preTransition, preNoise, preTheta, postTransition, postNoise, postTheta, &preXi, &postXi);
     scan.filter = exportFilterState();
     scan.filter.imuSteps = &p_imu->exportSubsteps();
     scan.filter.steps.exact = record.exact;
@@ -6812,7 +6831,8 @@ private:
           point_world_displacement_[i] = dp;
           any_world_disp = true;
         } else {
-          const double clamped_t = deskew_update.duration > 0.0 ? std::clamp(t_off_s, 0.0, deskew_update.duration) : 0.0;
+          const double clamped_t =
+            deskew_update.duration > 0.0 ? std::clamp(t_off_s, 0.0, deskew_update.duration) : 0.0;
           point_world_displacement_[i] = (clamped_t - deskew_update.duration) * V3D(state_before_update.vel);
         }
       }
@@ -7017,8 +7037,13 @@ private:
         kf.update_simple(H, residual, R_diag, p.kalman_channel_diag_en ? &planarDiagnostics : nullptr);
         state_point = kf.get_x();
         if (p.kalman_channel_diag_en) {
-          writeKalmanChannel(
-            "planar", planar_state_before_scratch_, state_point, planarCovarianceBefore, planarDiagnostics, Zero3d, v_body);
+          writeKalmanChannel("planar",
+                             planar_state_before_scratch_,
+                             state_point,
+                             planarCovarianceBefore,
+                             planarDiagnostics,
+                             Zero3d,
+                             v_body);
         }
       }
 
@@ -7203,7 +7228,6 @@ private:
         if (zupt_verdict.hold) {
           noteAnchorWrite(AnchorWrite::Writer::kPin);
           hold_state_scratch_ = kf.get_x();
-    planar_state_before_scratch_ = kf.get_x();
           hold_state_scratch_.pos = zupt_anchor_pos;
           hold_state_scratch_.rot = zupt_anchor_rot;
           kf.change_x(hold_state_scratch_);
@@ -7230,23 +7254,25 @@ private:
           // confirm the pose: this is the stretch no hold may survive into.
           release_static_hold("no hold on a degraded scan", fast_lio::AnchorTraceReason::kNone);
           if (zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
-            anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
-            if (zupt_in.body_static)
-              noteZeroOnlyScan();
-            // A body speed above the platform's physical maximum is a
-            // GUARANTEED-WRONG state, not a bound to enforce. Clamping it to
-            // max_speed (the old behaviour) turned the clamp into an
-            // equilibrium: IMU propagation re-inflated |vel| every scan and the
-            // callback re-clamped it — measured on m20_0814_degrade as spd=3.00
-            // on every scan for 60 s, dragging the state ~3 m/s out of the
-            // frozen map until no re-lock was geometrically possible. The
-            // decisive response is the same one engulfment release uses: ZERO
-            // the velocity so the next correspondences re-estimate it. Costs at
-            // most one scan of re-convergence on a healthy scene; the clamp
-            // guaranteed max_speed of position error per second.
-            kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
-            state_point = kf.get_x();
-            anchorTraceWriterReturned();
+            if (!zupt_in.body_static) {
+              anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
+              // A body speed above the platform's physical maximum is a
+              // GUARANTEED-WRONG state, not a bound to enforce. Clamping it to
+              // max_speed (the old behaviour) turned the clamp into an
+              // equilibrium: IMU propagation re-inflated |vel| every scan and the
+              // callback re-clamped it — measured on m20_0814_degrade as spd=3.00
+              // on every scan for 60 s, dragging the state ~3 m/s out of the
+              // frozen map until no re-lock was geometrically possible. The
+              // decisive response is the same one engulfment release uses: ZERO
+              // the velocity so the next correspondences re-estimate it. Costs at
+              // most one scan of re-convergence on a healthy scene; the clamp
+              // guaranteed max_speed of position error per second.
+              kf.assign_velocity_with_covariance(V3D::Zero(), p.guard_vel_reset_sigma);
+              state_point = kf.get_x();
+              anchorTraceWriterReturned();
+            } else if (!p.wheel_odom_en) {
+              applyStandstillZeroVelocity(p, /*mark_zero_only=*/true);
+            }
           }
         }
         flio_map_frozen = true;
@@ -7289,20 +7315,10 @@ private:
         // records the zero once it did. Without them the profile's standstill sigma (zupt_vel_reset_sigma) states
         // how well the velocity is zero: an observation with it, or, with none stated, the zero written over the
         // estimate and its covariance left as it was.
-        if (body_static && !p.wheel_odom_en) {
+        if (body_static && !p.wheel_odom_en &&
+            (zupt_vel_reset_sigma > 0.0 || zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity)) {
           const bool observed = zupt_vel_reset_sigma > 0.0;
-          bool written = false;
-          if (observed) {
-            written = updateZeroVelocity(p);
-          } else if (zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
-            kf.assign_velocity_with_covariance(V3D::Zero(), zupt_vel_reset_sigma);
-            state_point = kf.get_x();
-            written = true;
-          }
-          if (written) {
-            anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
-            anchorTraceWriterReturned();
-          }
+          const bool written = applyStandstillZeroVelocity(p, /*mark_zero_only=*/false);
           if (written && zupt_verdict.report) {
             RCLCPP_WARN_THROTTLE(this->get_logger(),
                                  *this->get_clock(),
@@ -7475,9 +7491,19 @@ private:
       // runaway watchdog just tripped on this scan, or when a gravity window's edge took the scan's leg samples.
       // The zero velocity of a parked healthy scan is the legs' to measure, and recorded once they did.
       if (p.wheel_odom_en) {
+        const bool degraded_parked_zero = reanchor.degraded && !zupt_verdict.hold && zupt_in.body_static &&
+                                          zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity;
         const bool measured = updateWheelSpeed(
           p, /*skip_update=*/(reanchor.degraded && zupt_verdict.hold) || frontend_runaway || edge_took_scan_samples_);
-        if (measured && !reanchor.degraded && zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
+        if (degraded_parked_zero && !frontend_runaway) {
+          if (measured) {
+            anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
+            noteZeroOnlyScan();
+            anchorTraceWriterReturned();
+          } else {
+            applyStandstillZeroVelocity(p, /*mark_zero_only=*/true);
+          }
+        } else if (measured && !reanchor.degraded && zupt_verdict.action == fast_lio::ZuptAction::kZeroVelocity) {
           anchorTraceAction(fast_lio::AnchorTraceAction::kZeroVelocity, 0);
           anchorTraceWriterReturned();
         }

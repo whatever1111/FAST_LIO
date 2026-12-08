@@ -8,8 +8,12 @@ endif()
 ADD_COMPILE_OPTIONS(-std=c++14)
 ADD_COMPILE_OPTIONS(-std=c++14)
 # The package's own options follow what the command line or the environment put in CMAKE_CXX_FLAGS, so a build
-# that passes options there (a sanitizer's -fsanitize=...) compiles with them.
-string(STRIP "${CMAKE_CXX_FLAGS} -std=c++14 -O3" CMAKE_CXX_FLAGS)
+# that passes options there (a sanitizer's -fsanitize=...) compiles with them. Do not inject -O3 into Debug builds.
+if(CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+  string(STRIP "${CMAKE_CXX_FLAGS} -std=c++14" CMAKE_CXX_FLAGS)
+else()
+  string(STRIP "${CMAKE_CXX_FLAGS} -std=c++14 -O3" CMAKE_CXX_FLAGS)
+endif()
 
 add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 
@@ -57,8 +61,6 @@ message(STATUS "core for MP: ${MP_PROC_NUM_VAL}")
 find_package(OpenMP QUIET)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}   ${OpenMP_C_FLAGS}")
-
-find_package(PythonLibs QUIET)
 
 # ROS dependencies
 find_package(ament_cmake REQUIRED)
@@ -127,6 +129,20 @@ ament_export_dependencies(rosidl_default_runtime)
 # dynamically against libfastlio_mapping_component.so) preserves single-binary
 # staging via lio_stage_add and avoids archive dead-stripping of the component's
 # CLASS_LOADER_REGISTER_CLASS initializer.
+# Out-of-line explicit instantiation of esekfom::esekf<state_ikfom, 12, input_ikfom> and process-model helpers.
+add_library(fastlio_esekf_ikfom STATIC src/esekf_ikfom_instantiation.cpp src/use_ikfom.cpp)
+set_target_properties(fastlio_esekf_ikfom PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(fastlio_esekf_ikfom BEFORE PRIVATE
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
+target_include_directories(fastlio_esekf_ikfom PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(fastlio_esekf_ikfom PUBLIC fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
+target_compile_features(fastlio_esekf_ikfom PUBLIC cxx_std_17)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(fastlio_esekf_ikfom PRIVATE --param=ggc-min-expand=20 --param=ggc-min-heapsize=65536)
+endif()
+
 add_library(fastlio_mapping_objs OBJECT
   src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
   src/frontend_parameters_ros.cpp src/frontend_measurement.cpp src/frontend_export_witness.cpp)
@@ -137,10 +153,9 @@ target_include_directories(fastlio_mapping_objs PUBLIC
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping_objs ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
-if(PythonLibs_FOUND)
-  target_link_libraries(fastlio_mapping_objs ${PYTHON_LIBRARIES})
-  target_include_directories(fastlio_mapping_objs PRIVATE ${PYTHON_INCLUDE_DIRS})
+target_link_libraries(fastlio_mapping_objs fastlio_esekf_ikfom fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(fastlio_mapping_objs PRIVATE --param=ggc-min-expand=20 --param=ggc-min-heapsize=65536)
 endif()
 
 # Option B: iVox voxel-grid map backend (drop-in for ikd-Tree). Default ON for the GPS
@@ -174,10 +189,7 @@ target_include_directories(fastlio_mapping PUBLIC
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping fastlio_mapping_objs ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
-if(PythonLibs_FOUND)
-  target_link_libraries(fastlio_mapping ${PYTHON_LIBRARIES})
-endif()
+target_link_libraries(fastlio_mapping fastlio_mapping_objs fastlio_esekf_ikfom fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
 if(cpp_typesupport_target)
   target_link_libraries(fastlio_mapping ${cpp_typesupport_target})
 else()
@@ -193,10 +205,7 @@ target_include_directories(fastlio_mapping_component PUBLIC
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping_component fastlio_mapping_objs ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
-if(PythonLibs_FOUND)
-  target_link_libraries(fastlio_mapping_component ${PYTHON_LIBRARIES})
-endif()
+target_link_libraries(fastlio_mapping_component fastlio_mapping_objs fastlio_esekf_ikfom fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
 if(cpp_typesupport_target)  # set by rosidl_get_typesupport_target above (non-EOL distros)
   target_link_libraries(fastlio_mapping_component ${cpp_typesupport_target})
 else()
@@ -285,6 +294,24 @@ function(fastlio_test_sanitizer_select test target)
 endfunction()
 
 if(BUILD_TESTING)
+  if(FASTLIO_TEST_SANITIZER)
+    add_library(fastlio_esekf_ikfom_sanitized STATIC src/esekf_ikfom_instantiation.cpp src/use_ikfom.cpp)
+    set_target_properties(fastlio_esekf_ikfom_sanitized PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(fastlio_esekf_ikfom_sanitized BEFORE PRIVATE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
+    target_include_directories(fastlio_esekf_ikfom_sanitized PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>)
+    target_link_libraries(fastlio_esekf_ikfom_sanitized PUBLIC fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
+    target_compile_features(fastlio_esekf_ikfom_sanitized PUBLIC cxx_std_17)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(fastlio_esekf_ikfom_sanitized PRIVATE --param=ggc-min-expand=20 --param=ggc-min-heapsize=65536)
+    endif()
+    fastlio_test_sanitize(fastlio_esekf_ikfom_sanitized)
+    set(FASTLIO_TEST_ESEKF_LIB fastlio_esekf_ikfom_sanitized)
+  else()
+    set(FASTLIO_TEST_ESEKF_LIB fastlio_esekf_ikfom)
+  endif()
   set(FASTLIO_TEST_RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/test/run_test_own_domain.py")
   option(FASTLIO_CUSTODY_LIBRARIES_ONLY
     "Allow building the custody test libraries without building the production mapping targets first" OFF)
@@ -315,11 +342,10 @@ if(BUILD_TESTING)
       FASTLIO_AS_COMPONENT FASTLIO_TEST_HOOKS USE_IVOX)
     target_include_directories(fastlio_mapping_test_component PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/test ${PCL_INCLUDE_DIRS})
-    target_link_libraries(fastlio_mapping_test_component ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
+    target_link_libraries(fastlio_mapping_test_component ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES} Eigen3::Eigen OpenSSL::Crypto)
     ament_target_dependencies(fastlio_mapping_test_component ${dependencies})
-    if(PythonLibs_FOUND)
-      target_link_libraries(fastlio_mapping_test_component ${PYTHON_LIBRARIES})
-      target_include_directories(fastlio_mapping_test_component PRIVATE ${PYTHON_INCLUDE_DIRS})
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(fastlio_mapping_test_component PRIVATE --param=ggc-min-expand=20 --param=ggc-min-heapsize=65536)
     endif()
     if(cpp_typesupport_target)
       target_link_libraries(fastlio_mapping_test_component ${cpp_typesupport_target})
@@ -365,7 +391,7 @@ if(BUILD_TESTING)
     target_include_directories(test_spatial_keyframe_witness BEFORE PRIVATE
       fast_lio_interfaces/include include src ${PCL_INCLUDE_DIRS})
     target_compile_definitions(test_spatial_keyframe_witness PRIVATE USE_IVOX)
-    target_link_libraries(test_spatial_keyframe_witness fastlio_mapping_test_component ${PCL_LIBRARIES} Eigen3::Eigen)
+    target_link_libraries(test_spatial_keyframe_witness fastlio_mapping_test_component ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES} Eigen3::Eigen)
     ament_target_dependencies(test_spatial_keyframe_witness ${dependencies})
     if(cpp_typesupport_target)
       target_link_libraries(test_spatial_keyframe_witness ${cpp_typesupport_target})
@@ -609,7 +635,7 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   target_link_options(test_frontend_consider_source_filter PRIVATE
     "LINKER:--wrap=_ZN7fastlio12joint_source6detail15auditCovarianceERKN5Eigen6MatrixIdLin1ELin1ELi0ELin1ELin1EEE")
   ament_add_gtest(test_frontend_lidar_joint_adapter test/test_frontend_lidar_joint_adapter.cpp TIMEOUT 300)
-  target_link_libraries(test_frontend_lidar_joint_adapter frontend_lidar_joint_adapter ${PCL_LIBRARIES})
+  target_link_libraries(test_frontend_lidar_joint_adapter frontend_lidar_joint_adapter ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES})
   target_include_directories(test_frontend_lidar_joint_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
   ament_target_dependencies(test_frontend_lidar_joint_adapter ${dependencies})
   if(cpp_typesupport_target)
@@ -653,6 +679,8 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   target_include_directories(test_imu_static_init_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   ament_add_gtest(test_plane_fit test/test_plane_fit.cpp)
   ament_add_gtest(test_simple_update_tangent test/test_simple_update_tangent.cpp)
+  ament_add_gtest(test_route_a_oracles_wheel test/test_route_a_oracles_wheel.cpp TIMEOUT 300)
+  ament_add_gtest(test_route_a_oracles_dual_horizon test/test_route_a_oracles_dual_horizon.cpp TIMEOUT 300)
   # The cases from the still window on run the lidar model and the export companion's host on the filter the
   # IMU processing initialised: both are compiled in, on the map backend the node uses.
   ament_add_gtest(test_imu_process_validity test/test_imu_process_validity.cpp src/frontend_parameters_ros.cpp
@@ -670,10 +698,10 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   # the consider update on the real estimator (use-ikfom.hpp pulls in the same dependencies);
   # the corridor runs (some 26000 predictions and 1750 lidar updates) need about a minute at -O0
   ament_add_gtest(test_rp_consider_filter test/test_rp_consider_filter.cpp TIMEOUT 300)
-  foreach(timing_test test_plane_fit test_simple_update_tangent test_imu_process_validity test_imu_0906_timing test_preprocess_timing test_rp_consider_filter test_imu_process_outcome)
+  foreach(timing_test test_plane_fit test_simple_update_tangent test_route_a_oracles_wheel test_route_a_oracles_dual_horizon test_imu_process_validity test_imu_0906_timing test_preprocess_timing test_rp_consider_filter test_imu_process_outcome)
     target_include_directories(${timing_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
-    target_link_libraries(${timing_test} ${PCL_LIBRARIES} Eigen3::Eigen)
+    target_link_libraries(${timing_test} ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES} Eigen3::Eigen)
     ament_target_dependencies(${timing_test} ${dependencies})
     if(cpp_typesupport_target)
       target_link_libraries(${timing_test} ${cpp_typesupport_target})
@@ -684,7 +712,7 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   # Header only, no ROS: esekf::predict carries the covariance through the step's SO3 and S2 transport.
   ament_add_gtest(test_predict_manifold_transport test/test_predict_manifold_transport.cpp)
   target_include_directories(test_predict_manifold_transport PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(test_predict_manifold_transport Eigen3::Eigen)
+  target_link_libraries(test_predict_manifold_transport ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
   # Header only, no ROS: the export companion pins a base after the fact as it would have on time, and the
   # thread that runs it beside the scan thread changes no answer.
   ament_add_gtest(test_fe_export_past_pin test/test_fe_export_past_pin.cpp TIMEOUT 120)
@@ -692,20 +720,10 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   foreach(export_test test_fe_export_past_pin test_fe_export_companion_worker)
     target_include_directories(${export_test} BEFORE PRIVATE
       "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fast_lio_interfaces/include>")
-    target_link_libraries(${export_test} Eigen3::Eigen)
+    target_link_libraries(${export_test} fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
     fastlio_test_sanitize(${export_test})
     fastlio_test_sanitizer_select(${export_test} ${export_test})
   endforeach()
-  # Written after the last selection above, so the manifest names every selected test.
-  if(FASTLIO_TEST_SANITIZER)
-    get_property(sanitizer_tests GLOBAL PROPERTY FASTLIO_TEST_SANITIZER_MANIFEST)
-    string(REPLACE ";" "\n" sanitizer_tests "${sanitizer_tests}")
-    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fastlio_test_sanitizer.txt" CONTENT
-      "component fastlio_mapping_test_component $<TARGET_FILE:fastlio_mapping_test_component>
-negative_control fastlio_tsan_negative_control $<TARGET_FILE:fastlio_tsan_negative_control>
-${sanitizer_tests}
-")
-  endif()
   ament_add_pytest_test(test_analyze_kalman_channels
     test/test_analyze_kalman_channels.py
   )
@@ -752,6 +770,7 @@ ${sanitizer_tests}
   ament_add_gtest(test_normal_noise_floor test/test_normal_noise_floor.cpp)
   if(TARGET test_normal_noise_floor)
     target_include_directories(test_normal_noise_floor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
+    target_link_libraries(test_normal_noise_floor fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
   endif()
   # Pure header, Eigen only: the wheel-speed samples, the per-scan speed fit and the
   # wheel update's measurement model.
@@ -849,6 +868,11 @@ ${sanitizer_tests}
   if(TARGET test_gravity_align_kinematics)
     target_include_directories(test_gravity_align_kinematics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   endif()
+  ament_add_gtest(test_gravity_align_esekf_closure test/test_gravity_align_esekf_closure.cpp)
+  if(TARGET test_gravity_align_esekf_closure)
+    target_include_directories(test_gravity_align_esekf_closure PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
+    target_link_libraries(test_gravity_align_esekf_closure ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
+  endif()
   # Pure header, Eigen only: the covariance side of a state assignment made outside an update (the
   # velocity block after a release, ZUPT or hole clamp) — docs/PGO_LOOP_TUNING.md section 7.7.
   ament_add_gtest(test_covariance_reset test/test_covariance_reset.cpp)
@@ -873,6 +897,7 @@ ${sanitizer_tests}
   ament_add_gtest(test_engulf_release test/test_engulf_release.cpp)
   if(TARGET test_engulf_release)
     target_include_directories(test_engulf_release PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
+    target_link_libraries(test_engulf_release ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers Eigen3::Eigen)
   endif()
 
   # Pure header, Eigen only: the lidar update as a consider (Schmidt) update for roll/pitch — policy, projector and
@@ -886,6 +911,37 @@ ${sanitizer_tests}
   if(TARGET test_odom_covariance_contract)
     target_include_directories(test_odom_covariance_contract PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_odom_covariance_contract Eigen3::Eigen)
+  endif()
+
+  # Bound GCC's garbage-collected heap growth on heavy Eigen test TUs in 8 GiB containers,
+  # not only under FASTLIO_TEST_SANITIZER.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    foreach(heavy_eigen_test
+        test_h_model_scan_bounds
+        test_spatial_keyframe_witness
+        test_frontend_correlated_update
+        test_frontend_consider_source_filter
+        test_frontend_lidar_joint_adapter
+        test_simple_update_tangent
+        test_route_a_oracles_wheel
+        test_route_a_oracles_dual_horizon
+        test_imu_process_validity
+        test_imu_0906_timing
+        test_rp_consider_filter
+        test_imu_process_outcome
+        test_predict_manifold_transport
+        test_fe_export_past_pin
+        test_fe_export_companion_worker
+        test_normal_noise_floor
+        test_wheel_measurement
+        test_gravity_align_kinematics
+        test_gravity_align_esekf_closure
+        test_engulf_release
+        test_rp_consider)
+      if(TARGET ${heavy_eigen_test})
+        target_compile_options(${heavy_eigen_test} PRIVATE --param=ggc-min-expand=20 --param=ggc-min-heapsize=65536)
+      endif()
+    endforeach()
   endif()
 
   if(FASTLIO_TEST_SANITIZER STREQUAL "address,undefined")
@@ -907,8 +963,11 @@ ${sanitizer_tests}
       test/test_normal_noise_floor.cpp
       test/test_imu_process_validity.cpp
       test/test_simple_update_tangent.cpp
+      test/test_route_a_oracles_wheel.cpp
+      test/test_route_a_oracles_dual_horizon.cpp
       test/test_wheel_measurement.cpp
       test/test_gravity_align_kinematics.cpp
+      test/test_gravity_align_esekf_closure.cpp
       test/test_ros_scan_bounds.cpp
       PROPERTIES COMPILE_OPTIONS "-O0" SKIP_PRECOMPILE_HEADERS ON
     )
@@ -943,6 +1002,8 @@ ${sanitizer_tests}
         test_imu_static_init_gate
         test_plane_fit
         test_simple_update_tangent
+        test_route_a_oracles_wheel
+        test_route_a_oracles_dual_horizon
         test_imu_process_validity
         test_imu_0906_timing
         test_preprocess_timing
@@ -971,6 +1032,7 @@ ${sanitizer_tests}
         test_timing_log_ring
         test_imu_backlog_policy
         test_gravity_align_kinematics
+        test_gravity_align_esekf_closure
         test_covariance_reset
         test_correspondence_gate
         test_imu_gap_prior

@@ -9,7 +9,7 @@
 
 #include <Eigen/Core>
 
-#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_types.hpp>
 
 #include "export_imu_substep.hpp"
 #include "ikfom_types.hpp"

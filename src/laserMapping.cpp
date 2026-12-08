@@ -62,7 +62,6 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
-#include <Python.h>
 #include <algorithm>
 #include <array>
 #ifdef FASTLIO_TEST_HOOKS
@@ -109,6 +108,7 @@
 #include <unordered_map>
 
 #include "IMU_Processing.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "anchor_trace.hpp"
 #include "cached_plane.hpp"
 #include "correspondence_compaction.hpp"

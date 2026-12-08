@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "export_imu_substep.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "imu_exact_discretization.hpp"
 #include "imu_gap_prior.hpp"
 #include "imu_specific_force_window.hpp"

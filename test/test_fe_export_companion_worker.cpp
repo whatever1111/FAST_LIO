@@ -3,6 +3,7 @@
 // single-instance role must find its predecessor's bases gone.
 
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 
 #include <cmath>

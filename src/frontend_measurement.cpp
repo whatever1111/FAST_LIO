@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <fstream>
 #include <iomanip>
@@ -1274,8 +1275,7 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     clusters_.extrinsic_rows.resize(count);
     fillClusterRows(
       scratch_, params_.lidar_noise, nullptr, state, data, scan_duration, clusters_, clusters_.extrinsic_rows);
-    auto & equations =
-      reduce(std::get<MeasurementClusters::ExtrinsicSolver>(clusters_.solver), clusters_.extrinsic_rows);
+    auto & equations = reduce(*clusters_.extrinsic_solver, clusters_.extrinsic_rows);
     clusters_.keyframes.gamma.clear();
     clusters_.keyframes.thetaCov.resize(0, 0);
     data.keyframes = &clusters_.keyframes;
@@ -1296,7 +1296,7 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
     data.valid = false;
     return;
   }
-  auto & equations = reduce(std::get<MeasurementClusters::PoseSolver>(clusters_.solver), clusters_.pose_rows);
+  auto & equations = reduce(*clusters_.pose_solver, clusters_.pose_rows);
   noteRotationInformation(equations, clusters_.keyframes.deskew, clusters_.planes.size(), telemetry_);
   clusters_.pose_equations = &equations;
   data.pose_equations = clusters_.pose_equations;
@@ -1378,6 +1378,10 @@ void FrontendMeasurement::collectCompanionLidarWitness(const fe::SpatialKeyframe
 }
 }  // namespace fast_lio
 
+fast_lio::FrontendMeasurement::FrontendMeasurement(const FrontendParams & params) : params_(params) {}
+
+fast_lio::FrontendMeasurement::~FrontendMeasurement() = default;
+
 void fast_lio::FrontendMeasurement::beginScan()
 {
   scratch_.selected_raw_indices.clear();
@@ -1418,10 +1422,14 @@ bool fast_lio::FrontendMeasurement::prepareScan(std::size_t count, int & point_c
   if (clusters_.capacity < count) {
     // The solver's workspace is sized at construction; doubling keeps a growing scan from rebuilding it often.
     clusters_.capacity = std::max(count, 2 * clusters_.capacity);
-    if (params_.extrinsic_est_en)
-      clusters_.solver.emplace<MeasurementClusters::ExtrinsicSolver>(clusters_.capacity, clusters_.capacity);
-    else
-      clusters_.solver.emplace<MeasurementClusters::PoseSolver>(clusters_.capacity, clusters_.capacity);
+    if (params_.extrinsic_est_en) {
+      clusters_.pose_solver.reset();
+      clusters_.extrinsic_solver =
+        std::make_unique<MeasurementClusters::ExtrinsicSolver>(clusters_.capacity, clusters_.capacity);
+    } else {
+      clusters_.extrinsic_solver.reset();
+      clusters_.pose_solver = std::make_unique<MeasurementClusters::PoseSolver>(clusters_.capacity, clusters_.capacity);
+    }
     clusters_.pose_equations = nullptr;
   }
   return true;

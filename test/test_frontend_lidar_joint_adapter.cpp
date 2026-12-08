@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <fast_lio_interfaces/fe_export_v2/companion_async_worker.hpp>
 #include <gtest/gtest.h>
 #include <iomanip>

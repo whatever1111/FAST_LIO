@@ -1,0 +1,1143 @@
+#include "route_a_oracle_helpers.hpp"
+#include "seed_frame_covariance.hpp"
+
+using namespace route_a_oracle_test;
+
+namespace
+{
+ROUTE_A_TEST_NOINLINE void runOracle2TurningAndRelease(const Eigen::Matrix3d & R_robot_to_imu,
+                                                       const Eigen::Vector3d & lever_arm,
+                                                       const fast_lio::LegEdgeModel & leg_model,
+                                                       const fast_lio::WheelModelParams & wheel_params,
+                                                       const fast_lio::SpecificForceWindowParams & win_params,
+                                                       bool flip_kleg_persistent_sign,
+                                                       double & out_worst_min_eig)
+{
+  namespace fe = fast_lio::fe;
+  constexpr int kTotalFrames = 30;
+  constexpr int kReleaseFrame = 19;  // 20th frame (0-indexed) triggers blind-stretch kLeg release
+  constexpr int kSubstepsPerFrame = 2;
+  constexpr double kDt = 0.05;
+  constexpr int kRawSamples = kTotalFrames * kSubstepsPerFrame + 2;
+  constexpr double kSigmaGyr = 8.0e-4;  // rad/s per raw sample
+  constexpr double kSigmaAcc = 2.0e-3;  // m/s^2 per raw sample
+  constexpr double kYawRate = 0.55;     // rad/s steady turn
+  constexpr double kForwardSpeed = 0.90;
+
+  auto kf_ptr = std::make_unique<Filter>();
+  Filter & kf = *kf_ptr;
+  state_ikfom x0 = kf.get_x();
+  x0.pos = Eigen::Vector3d::Zero();
+  x0.rot = SO3(Eigen::Matrix3d::Identity());
+  x0.grav = S2(Eigen::Vector3d(0.0, 0.0, -kRefGravityMps2));
+  x0.bg = Eigen::Vector3d::Zero();
+  x0.ba = Eigen::Vector3d::Zero();
+  const Eigen::Vector3d omega_body(0.0, 0.0, kYawRate);
+  const Eigen::Vector3d v_imu_body = fast_lio::legEdgeVelocity(kForwardSpeed, R_robot_to_imu, omega_body, lever_arm);
+  x0.vel = v_imu_body;
+  kf.change_x(x0);
+
+  Cov p0 = Cov::Zero();
+  p0.block<3, 3>(0, 0) = 1e-2 * Eigen::Matrix3d::Identity();
+  p0.block<3, 3>(3, 3) = 2e-3 * Eigen::Matrix3d::Identity();
+  p0.block<3, 3>(12, 12) = 4e-2 * Eigen::Matrix3d::Identity();
+  p0.block<3, 3>(15, 15) = 1e-5 * Eigen::Matrix3d::Identity();
+  p0.block<3, 3>(18, 18) = 1e-4 * Eigen::Matrix3d::Identity();
+  kf.change_P(p0);
+  kf.resetCalibration();
+  kf.restartLinearSteps();
+  kf.restartUpdateTransition();
+
+  auto companion_ptr = std::make_unique<fe::FixedMapSkfCompanion>();
+  fe::FixedMapSkfCompanion & companion = *companion_ptr;
+  const fe::CompanionConfig cfg = make13DCompanionConfig();
+  fe::EndpointSummary ep0;
+  ep0.stamp = fe::ClockStamp{"steady", 1, 0};
+  ep0.construction = fe::EndpointConstruction::kCommittedFeScan;
+  const fe::Row6xLiveMatrix f_base0 = fast_lio::exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd l_base0 = Eigen::MatrixXd::Zero(6, fast_lio::kConsiderThetaCols);
+  ASSERT_NE(kf.calibrationHistory(), nullptr);
+  EXPECT_TRUE(companion.initialize(cfg,
+                                   fast_lio::exportLiveBlock(kf.get_P()),
+                                   fast_lio::exportLiveTheta(*kf.calibrationHistory()),
+                                   ep0,
+                                   f_base0,
+                                   l_base0));
+
+  constexpr int kColRigid = 23;
+  constexpr int kColXi = 29;
+  constexpr int kColImuBase = 32;
+  const int max_cols = kColImuBase + 6 * kRawSamples + 300 + 3 * kTotalFrames * kSubstepsPerFrame;
+  Eigen::MatrixXd E = Eigen::MatrixXd::Zero(23, max_cols);
+  for (int i = 0; i < 23; ++i) {
+    E(i, i) = std::sqrt(p0(i, i));
+  }
+  int next_col = kColImuBase + 6 * kRawSamples;
+  const auto col_gyr = [](int sample_idx) {
+    return kColImuBase + 6 * sample_idx;
+  };
+  const auto col_acc = [](int sample_idx) {
+    return kColImuBase + 6 * sample_idx + 3;
+  };
+
+  fast_lio::ImuSpecificForceWindow window;
+  window.reset();
+  Eigen::MatrixXd Z = Eigen::MatrixXd::Zero(6, max_cols);
+  Eigen::Matrix3d D_win = Eigen::Matrix3d::Identity();
+  bool win_has_kinematic_start = false;
+  int win_start_imu_sample = -1;
+  int win_start_own_col = -1;
+  Eigen::Matrix3d win_start_own_sqrt = Eigen::Matrix3d::Zero();
+  Eigen::Vector3d win_start_lever = Eigen::Vector3d::Zero();
+
+  const fast_lio::ImuContinuousPsd zero_walks{
+    Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+  const Eigen::Matrix3d gyro_cov = (kSigmaGyr * kSigmaGyr) * Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d force_cov = (kSigmaAcc * kSigmaAcc) * Eigen::Matrix3d::Identity();
+  const Eigen::Vector3d world_g(0.0, 0.0, -kRefGravityMps2);
+  const Eigen::Vector2d zero_s2 = Eigen::Vector2d::Zero();
+
+  const auto make_edge_at = [&](int end_sample_idx, const state_ikfom & st) {
+    fast_lio::WheelFit fit;
+    fit.samples = 6;
+    fit.v = kForwardSpeed;
+    fit.c_l1 = 1.0;
+    fit.residual_rms = 0.01;
+    fit.first_stamp_ns = static_cast<std::int64_t>(end_sample_idx - 1) * 50000000LL;
+    fit.last_stamp_ns = static_cast<std::int64_t>(end_sample_idx) * 50000000LL;
+    fast_lio::WheelAngularEndpoint ang;
+    ang.status = fast_lio::WheelAngularStatus::kValid;
+    ang.raw = omega_body + Eigen::Vector3d(st.bg);
+    ang.covariance = gyro_cov;
+    ang.t0 = ang.t1 = end_sample_idx * kDt;
+    ang.weights = Eigen::Vector2d(0.0, 1.0);
+    ang.first_stamp_ns = ang.last_stamp_ns = fit.last_stamp_ns;
+    return fast_lio::legSpecificForceEdge(fit, ang, 1.0, Eigen::Vector3d(st.bg), Eigen::Matrix3d::Zero(), leg_model);
+  };
+
+  out_worst_min_eig = std::numeric_limits<double>::infinity();
+  const auto check_bound = [&](int frame_idx) {
+    const Cov P_true = outerGram23(E.leftCols(next_col));
+    const double min_eig = minEigenvalue23(kf.totalCovariance() - P_true);
+    out_worst_min_eig = std::min(out_worst_min_eig, min_eig);
+    if (!flip_kleg_persistent_sign) {
+      EXPECT_GE(min_eig, -1e-13) << "frame=" << frame_idx;
+      ASSERT_NE(kf.calibrationHistory(), nullptr);
+      const double rigid_diff =
+        (kf.calibrationHistory()->rightCols<6>() - E.middleCols<6>(kColRigid)).cwiseAbs().maxCoeff();
+      EXPECT_LT(rigid_diff, 1e-14) << "frame=" << frame_idx;
+    }
+  };
+
+  for (int frame = 0; frame < kTotalFrames; ++frame) {
+    kf.restartLinearSteps();
+    kf.restartUpdateTransition();
+    fe::ScanImuCompound compound;
+    std::int64_t cursor_ns = static_cast<std::int64_t>(frame) * 100000000LL;
+    compound.tStartNs = cursor_ns;
+    window.openScan();
+
+    for (int sub = 0; sub < kSubstepsPerFrame; ++sub) {
+      const int s0 = frame * kSubstepsPerFrame + sub;
+      const int s1 = s0 + 1;
+      const std::int64_t t0_ns = static_cast<std::int64_t>(s0) * 50000000LL;
+      const std::int64_t t1_ns = static_cast<std::int64_t>(s1) * 50000000LL;
+
+      const state_ikfom before = kf.get_x();
+      const Eigen::Matrix3d R_wb = before.rot.toRotationMatrix();
+      const Eigen::Vector3d omega_world = R_wb * omega_body;
+      const Eigen::Vector3d a_world = omega_world.cross(Eigen::Vector3d(before.vel));
+      const Eigen::Vector3d f_body = R_wb.transpose() * (a_world - world_g);
+
+      fast_lio::ImuStepInput in;
+      in.h = kDt;
+      in.rotation = R_wb;
+      in.rate = omega_body;
+      in.specific_force = f_body;
+      S2 grav_s2 = before.grav;
+      grav_s2.S2_Mx(in.gravity_tangent, zero_s2);
+
+      fast_lio::ImuSamplePair pair;
+      pair.head = fast_lio::ImuSampleNoise{t0_ns, gyro_cov, force_cov};
+      pair.tail = fast_lio::ImuSampleNoise{t1_ns, gyro_cov, force_cov};
+
+      fast_lio::ExactImuStep23 step;
+      fast_lio::fillExactImuTransition23(in, step.phi);
+      step.qd.setZero();
+      fast_lio::addSampledReadingNoise23(step.phi, 2.0 * gyro_cov, 2.0 * force_cov, 1.0, step.qd);
+      step.qd += kf.consumeSampleFeedbackCrossBudget(t0_ns, step.qd, step.phi);
+
+      const bool was_armed = window.armed();
+      window.accumulateSubstep(in,
+                               pair,
+                               omega_body + Eigen::Vector3d(before.bg),
+                               f_body + Eigen::Vector3d(before.ba),
+                               zero_walks,
+                               step.phi,
+                               step.qd);
+      const fast_lio::ImuNominalStep nom =
+        fast_lio::propagateExactImuNominal(in, Eigen::Vector3d(before.pos), Eigen::Vector3d(before.vel), world_g);
+      kf.predict_exact_imu_step(nom.position, before.rot * SO3::exp(nom.turn), nom.velocity, step.phi, step.qd, kDt);
+
+      const state_ikfom & after = kf.get_x();
+      fast_lio::stageExportSubstep(compound,
+                                   cursor_ns,
+                                   t1_ns,
+                                   kf.predict_transition(),
+                                   kf.predict_step_noise(),
+                                   fast_lio::ExportStepEnd{after.pos, after.rot, after.vel, omega_body},
+                                   fast_lio::kConsiderThetaCols);
+
+      E.leftCols(next_col) = matMul(step.phi, E.leftCols(next_col));
+      const double xi_rho = Filter::gaitBiasDecay(kDt);
+      E.middleCols<3>(next_col) = std::sqrt(std::max(0.0, 1.0 - xi_rho * xi_rho)) * E.middleCols<3>(kColXi);
+      E.middleCols<3>(kColXi) *= xi_rho;
+      next_col += 3;
+      Eigen::MatrixXd B_g = step.phi.middleCols<3>(15);
+      B_g.middleRows<3>(15).setZero();
+      Eigen::MatrixXd B_a = step.phi.middleCols<3>(18);
+      B_a.middleRows<3>(18).setZero();
+      E.middleCols<3>(col_gyr(s0)) += 0.5 * kSigmaGyr * B_g;
+      E.middleCols<3>(col_gyr(s1)) += 0.5 * kSigmaGyr * B_g;
+      E.middleCols<3>(col_acc(s0)) += 0.5 * kSigmaAcc * B_a;
+      E.middleCols<3>(col_acc(s1)) += 0.5 * kSigmaAcc * B_a;
+
+      if (was_armed) {
+        const Eigen::Matrix3d half = expSO3(0.5 * kDt * omega_body);
+        const Eigen::Matrix3d D_mid = D_win * half;
+        Eigen::MatrixXd F_z = Eigen::MatrixXd::Identity(6, 6);
+        F_z.topLeftCorner<3, 3>() = expSO3(-kDt * omega_body);
+        F_z.bottomLeftCorner<3, 3>() = kDt * D_mid * makeSkew3(f_body) * expSO3(-0.5 * kDt * omega_body);
+        Eigen::MatrixXd G_zg = Eigen::MatrixXd::Zero(6, 3);
+        G_zg.topRows<3>() = -kDt * rightJacobianSO3(kDt * omega_body);
+        G_zg.bottomRows<3>() = -0.5 * kDt * kDt * D_mid * makeSkew3(f_body) * rightJacobianSO3(0.5 * kDt * omega_body);
+        Eigen::MatrixXd G_za = Eigen::MatrixXd::Zero(6, 3);
+        G_za.bottomRows<3>() = kDt * D_mid;
+        Z.leftCols(next_col) = matMul(F_z, Z.leftCols(next_col));
+        Z.middleCols<3>(col_gyr(s0)) += 0.5 * kSigmaGyr * G_zg;
+        Z.middleCols<3>(col_gyr(s1)) += 0.5 * kSigmaGyr * G_zg;
+        Z.middleCols<3>(col_acc(s0)) += 0.5 * kSigmaAcc * G_za;
+        Z.middleCols<3>(col_acc(s1)) += 0.5 * kSigmaAcc * G_za;
+        D_win = D_mid * half;
+      }
+    }
+    window.noteScan(false);
+    check_bound(frame);
+
+    const int end_sample = (frame + 1) * kSubstepsPerFrame;
+    const std::int64_t end_ns = static_cast<std::int64_t>(end_sample) * 50000000LL;
+    const double now_sec = (frame + 1) * 0.1;
+    kf.noteMeasurementImuStamp(end_ns);
+
+    if (frame == kReleaseFrame) {
+      const state_ikfom st = kf.get_x();
+      const Eigen::Matrix3d R_wi = st.rot.toRotationMatrix();
+      const fast_lio::SpecificForceEdge rel_edge = make_edge_at(end_sample, st);
+      ASSERT_TRUE(rel_edge.valid);
+      fast_lio::ReleaseVelocityParams rel_params;
+      rel_params.source = fast_lio::ReleaseVelocitySource::kLeg;
+      rel_params.leg_sigma = 0.005;
+      const fast_lio::ReleaseVelocityDecision dec =
+        fast_lio::releaseVelocity(Eigen::Vector3d(st.vel), R_wi, rel_edge, 0.01, true, rel_params);
+      ASSERT_EQ(dec.used, fast_lio::ReleaseVelocitySource::kLeg);
+      fast_lio::VelocityAssignment assign = fast_lio::releaseVelocityAssignment(dec, R_wi, rel_edge);
+      if (flip_kleg_persistent_sign) {
+        assign.persistent = -assign.persistent;
+      }
+      fast_lio::applyVelocityAssignment(kf, window, assign, now_sec);
+
+      Cov F_true = Cov::Identity();
+      F_true.middleRows<3>(12).setZero();
+      F_true.block<3, 3>(12, 3) = -R_wi * makeSkew3(rel_edge.velocity);
+      F_true.block<3, 3>(12, 15) = R_wi * makeSkew3(rel_edge.lever_arm);
+      E.leftCols(next_col) = matMul(F_true, E.leftCols(next_col));
+      E.block<3, 6>(12, kColRigid) += matMul(-R_wi, rel_edge.structure().leftCols<6>());
+      E.block<3, 3>(12, kColXi) += matMul(-R_wi, rel_edge.structure().rightCols<3>());
+      E.block<3, 3>(12, col_gyr(end_sample)) += kSigmaGyr * (R_wi * makeSkew3(rel_edge.lever_arm));
+      E.block<3, 3>(12, next_col) = -dec.sigma * R_wi;
+      next_col += 3;
+      check_bound(frame);
+    } else {
+      const state_ikfom st = kf.get_x();
+      const Eigen::Matrix3d R_wi = st.rot.toRotationMatrix();
+      fast_lio::WheelFit fit;
+      fit.samples = 6;
+      fit.v = kForwardSpeed;
+      fit.sample_max_vx = wheel_params.edge_sigma * wheel_params.edge_sigma;
+      fit.endpoint_bound_vx = fit.sample_max_vx;
+      fast_lio::WheelAngularEndpoint ang;
+      ang.status = fast_lio::WheelAngularStatus::kValid;
+      ang.raw = omega_body + Eigen::Vector3d(st.bg);
+      ang.covariance = gyro_cov;
+      ang.t0 = ang.t1 = now_sec;
+      ang.weights = Eigen::Vector2d(0.0, 1.0);
+      ang.first_stamp_ns = ang.last_stamp_ns = end_ns;
+      const auto wm = fast_lio::wheelMeasurement(
+        fit, std::nullopt, R_wi, Eigen::Vector3d(st.vel), Eigen::Vector3d(st.bg), ang, R_robot_to_imu, wheel_params);
+      ASSERT_TRUE(wm.has_value());
+      const fast_lio::WheelSplitRows rows = fast_lio::wheelSplitRows(*wm, fit, wheel_params, 0.0, 0.0);
+      const Cov recent = kf.wheelImuPrior(now_sec - 0.05, now_sec);
+      Filter::LinearUpdateStep<3> w_step;
+      ASSERT_TRUE(kf.update_split<3>(rows.rows,
+                                     rows.h,
+                                     Eigen::Vector3d::Zero(),
+                                     rows.own + 2.0 * rows.shared,
+                                     recent,
+                                     w_step,
+                                     nullptr,
+                                     &rows.persistent,
+                                     &rows.shared,
+                                     now_sec));
+      Cov discard;
+      kf.takeUpdateTransition(discard);
+      window.onSharedFeedback(
+        w_step.transition, w_step.gain.leftCols(rows.rows), rows.shared.topLeftCorner(rows.rows, rows.rows));
+
+      const Eigen::MatrixXd L = w_step.gain.leftCols(rows.rows);
+      Eigen::MatrixXd V_meas = Eigen::MatrixXd::Zero(rows.rows, max_cols);
+      V_meas.middleCols<6>(kColRigid) = rows.persistent.topLeftCorner(rows.rows, 6);
+      V_meas.middleCols<3>(kColXi) = rows.persistent.topRows(rows.rows).rightCols<3>();
+      V_meas.middleCols<3>(col_gyr(end_sample)) = kSigmaGyr * rows.h.block(0, 15, rows.rows, 3);
+      for (int r = 0; r < rows.rows; ++r) {
+        V_meas(r, next_col + r) = std::sqrt(rows.own(r, r));
+      }
+      next_col += rows.rows;
+      E.leftCols(next_col) = matMul(w_step.transition, E.leftCols(next_col)) - matMul(L, V_meas.leftCols(next_col));
+      check_bound(frame);
+    }
+
+    const state_ikfom st_end = kf.get_x();
+    const fast_lio::SpecificForceEdge edge_end = make_edge_at(end_sample, st_end);
+    ASSERT_TRUE(edge_end.valid);
+    if (frame == 0 || frame == 10 || frame == 20) {
+      window.restart(edge_end);
+      Z.setZero();
+      D_win.setIdentity();
+      win_has_kinematic_start = true;
+      win_start_imu_sample = end_sample;
+      win_start_own_col = next_col;
+      win_start_own_sqrt = lowerChol3(edge_end.covariance);
+      win_start_lever = edge_end.lever_arm;
+      next_col += 3;
+    } else if (frame == 9 || frame == 18 || frame == 29) {
+      ASSERT_TRUE(win_has_kinematic_start);
+      const fast_lio::SpecificForceClosure closure =
+        window.evaluateClosure(edge_end, win_params, Eigen::Vector3d(st_end.ba), Eigen::Vector3d(st_end.bg));
+      ASSERT_TRUE(closure.valid) << "frame=" << frame;
+      const Eigen::Matrix<double, 2, 23> H_grav = makeGravityClosureRows(closure, st_end);
+      Filter::LinearUpdateStep<2> g_step;
+      ASSERT_TRUE(kf.update_split<2>(2,
+                                     H_grav,
+                                     Eigen::Vector2d::Zero(),
+                                     closure.own_noise + 2.0 * closure.shared_noise,
+                                     window.dependentCovariance(),
+                                     g_step,
+                                     nullptr,
+                                     &closure.persistent_structure,
+                                     &closure.shared_noise,
+                                     now_sec));
+      Cov discard;
+      kf.takeUpdateTransition(discard);
+      window.onDependentUpdate(g_step.transition, g_step.gain, closure.shared_noise);
+
+      const Eigen::Matrix3d now_from_start = D_win.transpose();
+      const double mag = closure.net_force.norm();
+      const Eigen::Vector3d q_vec =
+        closure.duration * (now_from_start * (D_win * (closure.net_force + closure.linear_acceleration)) -
+                            closure.bias_map * Eigen::Vector3d(st_end.ba)) +
+        now_from_start * edge_end.atGyroBias(Eigen::Vector3d(st_end.bg)).velocity -
+        closure.duration * closure.linear_acceleration;
+      const Eigen::MatrixXd across = closure.basis.transpose() / (closure.duration * mag);
+      Eigen::MatrixXd rows_z = Eigen::MatrixXd::Zero(2, 6);
+      rows_z.leftCols<3>() = -matMul(across, makeSkew3(q_vec));
+      rows_z.rightCols<3>() = matMul(across, now_from_start);
+
+      Eigen::MatrixXd V_grav = Eigen::MatrixXd::Zero(2, max_cols);
+      V_grav.leftCols(next_col) = matMul(rows_z, Z.leftCols(next_col));
+      V_grav.middleCols<6>(kColRigid) += closure.persistent_structure.leftCols<6>();
+      V_grav.middleCols<3>(kColXi) += closure.persistent_structure.rightCols<3>();
+      V_grav.middleCols<3>(col_gyr(end_sample)) += kSigmaGyr * matMul(across, makeSkew3(edge_end.lever_arm));
+      V_grav.middleCols<3>(col_gyr(win_start_imu_sample)) -=
+        kSigmaGyr * matMul(across, now_from_start * makeSkew3(win_start_lever));
+      V_grav.middleCols<3>(win_start_own_col) += matMul(across, now_from_start * win_start_own_sqrt);
+      const Eigen::Matrix3d end_own_sqrt = lowerChol3(edge_end.covariance);
+      V_grav.middleCols<3>(next_col) -= matMul(across, end_own_sqrt);
+      next_col += 3;
+      V_grav.middleCols<2>(next_col) = win_params.noise_static * Eigen::Matrix2d::Identity();
+      next_col += 2;
+
+      E.leftCols(next_col) =
+        matMul(g_step.transition, E.leftCols(next_col)) - matMul(g_step.gain, V_grav.leftCols(next_col));
+      window.reset();
+      win_has_kinematic_start = false;
+      check_bound(frame);
+    }
+
+    Cov post_a;
+    Cov post_q;
+    Filter::CalibrationHistory post_b;
+    Filter::XiCross post_xi;
+    const auto rec = kf.takeLinearSteps(post_a, post_q, post_b, &post_xi);
+    if (!flip_kleg_persistent_sign) {
+      EXPECT_TRUE(rec.exact && !rec.lidar_closed && rec.stepped);
+      EXPECT_TRUE(companion.predictImu(compound));
+      fe::LiveStateMatrix live_a = fast_lio::exportLiveBlock(post_a);
+      live_a(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+      const fe::LiveXiMatrix live_xi = fast_lio::exportLiveXi(post_xi);
+      EXPECT_TRUE(companion.onLiveJosephStep(
+        live_a, fast_lio::exportLiveBlock(post_q), fast_lio::exportLiveTheta(post_b), &live_xi, rec.post_xi_decay));
+      const double pll_diff = (companion.storage().pLl() - fast_lio::exportLiveBlock(kf.get_P())).cwiseAbs().maxCoeff();
+      EXPECT_LT(pll_diff, 1e-14) << "frame=" << frame;
+      const double jl_diff =
+        (companion.storage().jL() - fast_lio::exportLiveTheta(*kf.calibrationHistory())).cwiseAbs().maxCoeff();
+      EXPECT_LT(jl_diff, 1e-14) << "frame=" << frame;
+      const double ml_diff =
+        (companion.storage().mL() - fast_lio::exportLiveXi(kf.gaitBiasCross())).cwiseAbs().maxCoeff();
+      EXPECT_LT(ml_diff, 1e-14) << "frame=" << frame;
+    }
+  }
+}
+
+ROUTE_A_TEST_NOINLINE void setupOracle3CalibratedScene(const Cov & P0,
+                                                       TimedLidar & model,
+                                                       fast_lio::fe::FixedMapSkfCompanion & companion,
+                                                       std::uint16_t & anchor_slot,
+                                                       Filter::CalibrationHistory & J_live_true)
+{
+  namespace fe = fast_lio::fe;
+  Filter::LidarThetaCovariance lidar_cov = 0.04 * Filter::LidarThetaCovariance::Identity();
+  model.filter.setLidarThetaCovariance(lidar_cov);
+  model.prior.thetaCov = model.filter.thetaCovariance();
+  model.prior.poseTheta = Eigen::MatrixXd::Zero(6, Filter::kConsiderThetaCols);
+  for (int r = 0; r < 6; ++r) {
+    model.prior.poseTheta(r, r) = 0.5;
+    model.prior.poseTheta(r, 6) = 0.1 * (r + 1);
+  }
+  model.prior.liveTheta = Eigen::MatrixXd::Zero(23, Filter::kConsiderThetaCols);
+  for (int i = 0; i < 17; ++i) {
+    const int f_idx = fast_lio::kExportLiveFromFilter[i];
+    for (int c = 0; c < 13; ++c) {
+      model.prior.liveTheta(f_idx, c) = 0.07 * std::sin(0.5 * (i + 1) + 0.8 * (c + 1));
+    }
+  }
+  model.equations.G.setZero();
+  model.equations.G(0, 0) = 1e-6;  // tiny information so P0's 1e-33 nullspace survives intact
+  model.update(P0);
+  ASSERT_NE(model.filter.calibrationHistory(), nullptr);
+  J_live_true = *model.filter.calibrationHistory();
+
+  fe::EndpointSummary ep0;
+  ep0.stamp = fe::ClockStamp{"steady", 1, 100000000LL};
+  ep0.construction = fe::EndpointConstruction::kCommittedFeScan;
+  const fe::Row6xLiveMatrix f_clone = fast_lio::exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd zero_l_clone = Eigen::MatrixXd::Zero(6, 13);
+  ASSERT_TRUE(companion.initialize(make13DCompanionConfig(),
+                                   fast_lio::exportLiveBlock(model.filter.get_P()),
+                                   fast_lio::exportLiveTheta(J_live_true),
+                                   ep0,
+                                   f_clone,
+                                   zero_l_clone));
+  const fe::SlotAllocResult alloc = companion.allocateInternalAnchor(f_clone, zero_l_clone);
+  ASSERT_EQ(alloc.status, fe::SlotAllocStatus::kOk);
+  anchor_slot = static_cast<std::uint16_t>(alloc.slot);
+  model.filter.restartLinearSteps();
+  model.filter.restartUpdateTransition();
+}
+
+ROUTE_A_TEST_NOINLINE void runOracle3SubcaseA(const Cov & P0)
+{
+  namespace fe = fast_lio::fe;
+  auto model_ptr = std::make_unique<TimedLidar>();
+  auto companion_ptr = std::make_unique<fe::FixedMapSkfCompanion>();
+  TimedLidar & model = *model_ptr;
+  fe::FixedMapSkfCompanion & companion = *companion_ptr;
+  std::uint16_t anchor_slot = 0;
+  Filter::CalibrationHistory J_live;
+  setupOracle3CalibratedScene(P0, model, companion, anchor_slot, J_live);
+  const Cov p_before = model.filter.get_P();
+
+  fast_lio::SpecificForceEdge leg(Eigen::Vector3d(0.35, -0.15, 0.05), 0.0, true);
+  leg.has_leg_kinematics = true;
+  leg.lever_arm = Eigen::Vector3d(0.18, -0.06, 0.12);
+  leg.rate_body = Eigen::Vector3d(0.05, -0.08, 0.30);
+  leg.forward_vel_body = Eigen::Vector3d(0.35, 0.0, 0.0);
+  leg.lever_sigma = 0.05;
+  leg.mount_sigma = 0.04;
+  leg.gyro_end_cov.setZero();  // pure Q_ext = 0, S_xi = 0 exact deterministic witness check
+
+  fast_lio::ReleaseVelocityDecision dec;
+  dec.used = fast_lio::ReleaseVelocitySource::kLeg;
+  dec.velocity = leg.velocity;
+  dec.sigma = 0.0;  // Q_ext = 0
+  const fast_lio::VelocityAssignment assign =
+    fast_lio::releaseVelocityAssignment(dec, Eigen::Matrix3d::Identity(), leg);
+  ASSERT_EQ(assign.kind, fast_lio::VelocityAssignment::Kind::kLinear);
+  ASSERT_TRUE(assign.noise.isZero(0.0));
+
+  fast_lio::ImuSpecificForceWindow win;
+  win.setEnabled(false);
+  fast_lio::applyVelocityAssignment(model.filter, win, assign, 1.0);
+
+  Cov a_post;
+  Cov q_post;
+  Filter::CalibrationHistory b_post;
+  const auto rec = model.filter.takeLinearSteps(a_post, q_post, b_post);
+  ASSERT_TRUE(rec.exact && rec.stepped && !rec.lidar_closed);
+  EXPECT_LE(a_post.cwiseAbs().rowwise().sum().maxCoeff(), 2.0);
+  EXPECT_GE(minEigenvalue23(q_post), -1e-16);
+
+  fe::LiveStateMatrix live_a = fast_lio::exportLiveBlock(a_post);
+  live_a(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+  ASSERT_TRUE(companion.onLiveJosephStep(live_a, fast_lio::exportLiveBlock(q_post), fast_lio::exportLiveTheta(b_post)));
+
+  Cov F_expected;
+  Cov Q_expected;
+  Filter::PersistentStructure9 S_expected;
+  fast_lio::velocityStateTransform(assign, F_expected, Q_expected, S_expected);
+  const Eigen::MatrixXd expected_p = matMul(matMul(F_expected, p_before), F_expected.transpose());
+  const Eigen::MatrixXd expected_j = matMul(F_expected, J_live) + b_post;
+  const double pll_diff =
+    (companion.storage().pLl() - fast_lio::exportLiveBlock(expected_p.topLeftCorner<23, 23>())).cwiseAbs().maxCoeff();
+  EXPECT_LT(pll_diff, 1e-14);
+  const Eigen::MatrixXd expected_plb = matMul(live_a, fast_lio::exportLiveBlock(p_before).leftCols<6>());
+  const Eigen::MatrixXd actual_plb =
+    companion.storage().pLb().middleCols<6>(fe::SkfPackedUpperStorage::poseOffset(anchor_slot));
+  const double plb_diff = (actual_plb - expected_plb).cwiseAbs().maxCoeff();
+  EXPECT_LT(plb_diff, 1e-14);
+  const double jl_diff =
+    (companion.storage().jL() - fast_lio::exportLiveTheta(expected_j.topLeftCorner<23, 13>())).cwiseAbs().maxCoeff();
+  EXPECT_LT(jl_diff, 1e-14);
+}
+
+ROUTE_A_TEST_NOINLINE void runOracle3SubcaseB(const Cov & P0)
+{
+  namespace fe = fast_lio::fe;
+  auto model_ptr = std::make_unique<TimedLidar>();
+  auto companion_ptr = std::make_unique<fe::FixedMapSkfCompanion>();
+  TimedLidar & model = *model_ptr;
+  fe::FixedMapSkfCompanion & companion = *companion_ptr;
+  std::uint16_t anchor_slot = 0;
+  Filter::CalibrationHistory J_live;
+  setupOracle3CalibratedScene(P0, model, companion, anchor_slot, J_live);
+  const std::uint64_t epoch_before = companion.exportEpoch();
+  const int anchors_before = companion.storage().activeInternalAnchorCount();
+
+  // Pre-LiDAR rank-2 scan-hole radial clamp under Q_ext = 0:
+  const fast_lio::VelocityAssignment clamp =
+    fast_lio::clampedVelocityAssignment(Eigen::Vector3d(1.5, -0.5, 0.2), Eigen::Vector3d(0.2, 0.1, 0.0), 0.4, 0.0);
+  ASSERT_EQ(clamp.kind, fast_lio::VelocityAssignment::Kind::kLinear);
+  Cov F_clamp;
+  Cov Q_clamp_unused;
+  Filter::PersistentStructure9 S_clamp;
+  fast_lio::velocityStateTransform(clamp, F_clamp, Q_clamp_unused, S_clamp);
+  const double clamp_vel_det = F_clamp.block<3, 3>(12, 12).determinant();
+  EXPECT_NEAR(clamp_vel_det, 0.0, 1e-15);
+
+  model.filter.apply_linear_state_transform(F_clamp, Cov::Zero());
+  EXPECT_TRUE(model.filter.preLidarStepsExact());
+  EXPECT_TRUE(model.filter.hasPreLidarStep());
+  EXPECT_LE(model.filter.preLidarTransition().cwiseAbs().rowwise().sum().maxCoeff(), 2.0);
+  EXPECT_GE(minEigenvalue23(model.filter.preLidarNoise()), -1e-16);
+
+  ASSERT_NE(model.filter.calibrationHistory(), nullptr);
+  const Filter::CalibrationHistory j_after_pre = *model.filter.calibrationHistory();
+
+  fe::LiveStateMatrix live_pre_a = fast_lio::exportLiveBlock(model.filter.preLidarTransition());
+  live_pre_a(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+  const Eigen::MatrixXd plb_before_lidar =
+    matMul(live_pre_a, companion.storage().pLb().middleCols<6>(fe::SkfPackedUpperStorage::poseOffset(anchor_slot)));
+  Eigen::MatrixXd live_anchor23 = Eigen::MatrixXd::Zero(23, 6);
+  for (std::size_t i = 0; i < fast_lio::kExportLiveFromFilter.size(); ++i) {
+    live_anchor23.row(fast_lio::kExportLiveFromFilter[i]) = plb_before_lidar.row(static_cast<Eigen::Index>(i));
+  }
+
+  model.equations.G.setZero();
+  model.equations.G(0, 0) = 4.0;
+  model.equations.G(5, 5) = 2.0;
+  model.equations.hit_slots = {anchor_slot};
+  model.equations.slot_G = {model.equations.G};
+  const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
+  model.prior.gamma = {I6};
+  model.prior.liveAnchor = live_anchor23;
+  model.prior.anchor = companion.storage().getBbBlock(anchor_slot, anchor_slot);
+  model.prior.thetaCov = model.filter.thetaCovariance();
+  model.prior.liveTheta = j_after_pre;
+  model.prior.anchorTheta = companion.storage().jB().middleRows<6>(fe::SkfPackedUpperStorage::poseOffset(anchor_slot));
+  model.prior.poseTheta = Eigen::MatrixXd::Zero(6, 13);
+  model.prior.poseTheta(0, 0) = 0.3;
+  model.prior.poseTheta(5, 6) = -0.2;
+  model.scan = lio_slam_core::LidarDeskewUpdate{};
+  model.prior.deskew = &model.scan;
+  model.close();
+
+  // Post-LiDAR wheel rigid step in the same scan record.
+  Eigen::Matrix<double, 1, 23> h_wheel = Eigen::Matrix<double, 1, 23>::Zero();
+  h_wheel(12) = 1.0;
+  Eigen::Matrix<double, 1, 9> s_wheel = Eigen::Matrix<double, 1, 9>::Zero();
+  s_wheel(0) = 0.25;
+  s_wheel(4) = -0.15;
+  Filter::LinearUpdateStep<1> w_step;
+  const Eigen::Matrix<double, 1, 1> r_wheel = Eigen::Matrix<double, 1, 1>::Constant(0.04);
+  const Eigen::Matrix<double, 1, 1> zero_res = Eigen::Matrix<double, 1, 1>::Zero();
+  ASSERT_TRUE(
+    model.filter.update_split<1>(1, h_wheel, zero_res, r_wheel, Cov::Zero(), w_step, nullptr, &s_wheel, nullptr, 2.0));
+
+  Cov pre_a;
+  Cov pre_q;
+  Filter::CalibrationHistory pre_b;
+  Cov post_a;
+  Cov post_q;
+  Filter::CalibrationHistory post_b;
+  const auto rec = model.filter.takeLinearSteps(pre_a, pre_q, pre_b, post_a, post_q, post_b);
+  ASSERT_TRUE(rec.exact && rec.pre_stepped && rec.lidar_closed && rec.stepped);
+  EXPECT_LE(pre_a.cwiseAbs().rowwise().sum().maxCoeff(), 2.0);
+  EXPECT_LE(post_a.cwiseAbs().rowwise().sum().maxCoeff(), 2.0);
+  EXPECT_GE(minEigenvalue23(pre_q), -1e-16);
+  EXPECT_GE(minEigenvalue23(post_q), -1e-16);
+
+  // Replay preStep -> LidarUpdate -> postStep into 13D Companion.
+  ASSERT_TRUE(
+    companion.onLiveJosephStep(live_pre_a, fast_lio::exportLiveBlock(pre_q), fast_lio::exportLiveTheta(pre_b)));
+  const auto & lu = model.filter.clusteredPoseUpdate();
+  fe::LidarUpdateWitness lw;
+  lw.aTop18 = fast_lio::exportLiveBlock(lu.aTop18);
+  lw.aTop18(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+  lw.hitSlots = {anchor_slot};
+  lw.wTop18 = Eigen::MatrixXd::Zero(18, 6);
+  for (std::size_t i = 0; i < fast_lio::kExportLiveFromFilter.size(); ++i) {
+    lw.wTop18.row(static_cast<Eigen::Index>(i)) = lu.wTop18.row(fast_lio::kExportLiveFromFilter[i]);
+  }
+  const Eigen::MatrixXd on_cal = matMul(lu.resetGain, model.prior.poseTheta);
+  lw.cThetaTop18 = fast_lio::exportLiveTheta(on_cal.topLeftCorner<23, 13>());
+  lw.qKTop18 = fast_lio::exportLiveBlock(lu.qKTop18);
+  ASSERT_TRUE(companion.onLidarClusterUpdate(lw));
+
+  fe::LiveStateMatrix live_post_a = fast_lio::exportLiveBlock(post_a);
+  live_post_a(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+  ASSERT_TRUE(
+    companion.onLiveJosephStep(live_post_a, fast_lio::exportLiveBlock(post_q), fast_lio::exportLiveTheta(post_b)));
+
+  EXPECT_EQ(companion.exportEpoch(), epoch_before);
+  EXPECT_EQ(companion.storage().activeInternalAnchorCount(), anchors_before);
+  const double pll_diff =
+    (companion.storage().pLl() - fast_lio::exportLiveBlock(model.filter.get_P())).cwiseAbs().maxCoeff();
+  EXPECT_LT(pll_diff, 1e-14);
+  const double jl_diff =
+    (companion.storage().jL() - fast_lio::exportLiveTheta(*model.filter.calibrationHistory())).cwiseAbs().maxCoeff();
+  EXPECT_LT(jl_diff, 1e-14);
+}
+
+ROUTE_A_TEST_NOINLINE void runOracle3SubcaseC()
+{
+  auto kf_ptr = std::make_unique<Filter>();
+  Filter & kf = *kf_ptr;
+  Cov p_init = 0.25 * Cov::Identity();
+  kf.change_P(p_init);
+  Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
+  h(12) = 1.0;
+  Eigen::Matrix<double, 1, 9> s = Eigen::Matrix<double, 1, 9>::Zero();
+  s(0) = 0.5;
+  Filter::LinearUpdateStep<1> step1;
+  const Eigen::Matrix<double, 1, 1> own = Eigen::Matrix<double, 1, 1>::Constant(0.05);
+  const Eigen::Matrix<double, 1, 1> zero_res = Eigen::Matrix<double, 1, 1>::Zero();
+  ASSERT_TRUE(kf.update_split<1>(1, h, zero_res, own, Cov::Zero(), step1, nullptr, &s, nullptr, 1.0));
+  EXPECT_DOUBLE_EQ(kf.wheelThetaScale(), 1.0);
+
+  Eigen::MatrixXd E_reacq = Eigen::MatrixXd::Zero(23, 3);
+  E_reacq(12, 0) = 0.5 * step1.transition(12, 12);
+  E_reacq.col(1) = -0.5 * step1.gain;  // w_0
+  E_reacq.col(2) = -std::sqrt(0.05) * step1.gain;
+
+  state_ikfom x_overwritten = kf.get_x();
+  kf.change_x(x_overwritten);
+  // Carbon P0-2A-1 / Astra P1-02: change_x folds J Sigma J^T into P_ and zeroes J while keeping
+  // calibration_known_ == true (so LiDAR registration is never permanently locked out), setting
+  // wheel_theta_reacquire_ = true for Split-CI sqrt(2) wheel recovery.
+  ASSERT_NE(kf.calibrationHistory(), nullptr);
+  EXPECT_TRUE(kf.calibrationHistory()->isZero(0.0));
+  const Eigen::MatrixXd I6 = Eigen::MatrixXd::Identity(6, 6);
+  const Eigen::MatrixXd wheel_prior_after_overwrite = kf.thetaCovariance().bottomRightCorner<6, 6>();
+  EXPECT_TRUE((wheel_prior_after_overwrite - I6).isZero(0.0));
+
+  // Reacquire on next wheel measurement reading the same eternal w_0!
+  Filter::LinearUpdateStep<1> step2;
+  ASSERT_TRUE(kf.update_split<1>(1, h, zero_res, own, Cov::Zero(), step2, nullptr, &s, nullptr, 2.0));
+  EXPECT_NEAR(kf.wheelThetaScale(), std::sqrt(2.0), 1e-15);
+  const Eigen::MatrixXd wheel_prior_after_reacquire = kf.thetaCovariance().bottomRightCorner<6, 6>();
+  EXPECT_TRUE((wheel_prior_after_reacquire - I6).isZero(0.0));
+
+  Eigen::MatrixXd E_after = Eigen::MatrixXd::Zero(23, 4);
+  E_after.leftCols(3) = matMul(step2.transition, E_reacq);
+  E_after.col(1) -= 0.5 * step2.gain;  // same w_0
+  E_after.col(3) = -std::sqrt(0.05) * step2.gain;
+  const Cov P_true = outerGram23(E_after);
+  EXPECT_GE(minEigenvalue23(kf.totalCovariance() - P_true), -1e-13);
+
+  kf.resetCalibration();
+  EXPECT_DOUBLE_EQ(kf.wheelThetaScale(), 1.0);
+}
+
+ROUTE_A_TEST_NOINLINE void runOracle4PureGaitBiasCounterexample()
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int kVelX = 12;
+  auto kf_ptr = std::make_unique<Filter>();
+  Filter & kf = *kf_ptr;
+  Cov p0 = Cov::Zero();
+  p0(kVelX, kVelX) = 1.0;
+  kf.change_P(p0);
+
+  Eigen::Matrix<double, 1, 23> h_fwd = Eigen::Matrix<double, 1, 23>::Zero();
+  h_fwd(kVelX) = 1.0;
+  Eigen::Matrix<double, 1, 9> s_xi_only = Eigen::Matrix<double, 1, 9>::Zero();
+  s_xi_only(6) = 1.0;
+
+  Filter::LinearUpdateStep<1> u1;
+  ASSERT_TRUE(
+    kf.update_split<1>(1, h_fwd, Scalar::Zero(), Scalar::Zero(), Cov::Zero(), u1, nullptr, &s_xi_only, nullptr, 0.0));
+  kf.predict_exact_step(kf.get_x(), Cov::Identity(), Cov::Zero());
+
+  Eigen::Matrix<double, 1, 23> h_rev = -h_fwd;
+  Filter::LinearUpdateStep<1> u2;
+  ASSERT_TRUE(
+    kf.update_split<1>(1, h_rev, Scalar::Zero(), Scalar::Zero(), Cov::Zero(), u2, nullptr, &s_xi_only, nullptr, 30.0));
+
+  Eigen::MatrixXd E = Eigen::MatrixXd::Zero(23, 3);
+  E(kVelX, 0) = 1.0;
+  E = matMul(u1.transition, E);
+  E.col(1) -= u1.gain;  // xi(0)
+  E = matMul(u2.transition, E);
+  E.col(2) -= u2.gain;  // xi(30) _|_ xi(0)
+  const Cov P_true = outerGram23(E);
+  EXPECT_GT(kf.totalCovariance()(kVelX, kVelX), 0.33);
+  EXPECT_NEAR(kf.totalCovariance()(kVelX, kVelX), P_true(kVelX, kVelX), 1e-15);
+  EXPECT_GE(minEigenvalue23(kf.totalCovariance() - P_true), -1e-13);
+}
+
+ROUTE_A_TEST_NOINLINE void runOracle4JointRigidAndGaitBiasUTurn()
+{
+  constexpr int kVelX = 12;
+  auto kf_ptr = std::make_unique<Filter>();
+  Filter & kf = *kf_ptr;
+  Cov p0 = Cov::Zero();
+  p0(kVelX, kVelX) = 1.0;
+  p0(kVelX + 1, kVelX + 1) = 0.5;
+  kf.change_P(p0);
+
+  Eigen::Matrix<double, 2, 23> h1 = Eigen::Matrix<double, 2, 23>::Zero();
+  h1(0, kVelX) = 1.0;
+  h1(1, kVelX + 1) = 1.0;
+  Eigen::Matrix<double, 2, 9> s_mixed = Eigen::Matrix<double, 2, 9>::Zero();
+  s_mixed(0, 0) = 0.65;
+  s_mixed(0, 3) = -0.35;
+  s_mixed(1, 1) = 0.45;
+  s_mixed(1, 5) = 0.30;
+  s_mixed(0, 6) = 0.80;
+  s_mixed(1, 7) = 0.60;
+  const Eigen::Matrix2d own = 0.02 * Eigen::Matrix2d::Identity();
+
+  Filter::LinearUpdateStep<2> u1;
+  ASSERT_TRUE(
+    kf.update_split<2>(2, h1, Eigen::Vector2d::Zero(), own, Cov::Zero(), u1, nullptr, &s_mixed, nullptr, 0.0));
+  ASSERT_NE(kf.calibrationHistory(), nullptr);
+  const double rigid_norm_after_fwd = kf.calibrationHistory()->rightCols<6>().norm();
+  ASSERT_GT(rigid_norm_after_fwd, 0.1);
+
+  kf.predict_exact_step(kf.get_x(), Cov::Identity(), Cov::Zero());
+
+  const Eigen::Matrix<double, 2, 23> h2 = -h1;
+  Filter::LinearUpdateStep<2> u2;
+  ASSERT_TRUE(
+    kf.update_split<2>(2, h2, Eigen::Vector2d::Zero(), own, Cov::Zero(), u2, nullptr, &s_mixed, nullptr, 30.0));
+
+  const double rigid_norm_after_uturn = kf.calibrationHistory()->rightCols<6>().norm();
+  EXPECT_LT(rigid_norm_after_uturn, 0.5 * rigid_norm_after_fwd);
+
+  Eigen::MatrixXd E = Eigen::MatrixXd::Zero(23, 18);
+  E(kVelX, 0) = 1.0;
+  E(kVelX + 1, 1) = std::sqrt(0.5);
+  E = matMul(u1.transition, E);
+  E.middleCols<6>(2) -= matMul(u1.gain, s_mixed.leftCols<6>());
+  E.middleCols<3>(8) -= matMul(u1.gain, s_mixed.rightCols<3>());
+  E.middleCols<2>(14) -= u1.gain * std::sqrt(0.02);
+
+  E = matMul(u2.transition, E);
+  E.middleCols<6>(2) -= matMul(u2.gain, s_mixed.leftCols<6>());
+  E.middleCols<3>(11) -= matMul(u2.gain, s_mixed.rightCols<3>());
+  E.middleCols<2>(16) -= u2.gain * std::sqrt(0.02);
+
+  const double rigid_diff = (kf.calibrationHistory()->rightCols<6>() - E.middleCols<6>(2)).cwiseAbs().maxCoeff();
+  EXPECT_LT(rigid_diff, 1e-14);
+  const Cov P_true = outerGram23(E);
+  EXPECT_GE(minEigenvalue23(kf.totalCovariance() - P_true), -1e-13);
+}
+
+ROUTE_A_TEST_NOINLINE void runOracle4Soak3600Frames()
+{
+  auto kf_ptr = std::make_unique<Filter>();
+  Filter & kf = *kf_ptr;
+  Cov p = 0.1 * Cov::Identity();
+  kf.change_P(p);
+  Cov q_step = Cov::Zero();
+  q_step.block<3, 3>(0, 0) = 1e-4 * Eigen::Matrix3d::Identity();
+  q_step.block<3, 3>(3, 3) = 1e-5 * Eigen::Matrix3d::Identity();
+  q_step.block<3, 3>(12, 12) = 2e-3 * Eigen::Matrix3d::Identity();
+
+  Cov phi_step = Cov::Identity();
+  phi_step.block<3, 3>(0, 12) = 0.1 * Eigen::Matrix3d::Identity();
+
+  Eigen::Matrix<double, 3, 23> H_soak = Eigen::Matrix<double, 3, 23>::Zero();
+  H_soak.block<3, 3>(0, 12).setIdentity();
+  Eigen::Matrix<double, 3, 9> S_soak = Eigen::Matrix<double, 3, 9>::Zero();
+  S_soak.block<3, 3>(0, 0) = 0.04 * Eigen::Matrix3d::Identity();
+  S_soak.block<3, 3>(0, 3) = 0.03 * Eigen::Matrix3d::Identity();
+  S_soak.block<3, 3>(0, 6) = Eigen::Vector3d(0.06, 0.04, 0.03).asDiagonal();
+  const Eigen::Matrix3d R_soak = 0.01 * Eigen::Matrix3d::Identity();
+
+  double trace_15s = 0.0;
+  double trace_30s = 0.0;
+  double trace_360s = 0.0;
+  double peak_early = 0.0;
+  double peak_late = 0.0;
+  for (int frame = 1; frame <= 3600; ++frame) {
+    const double now_sec = 0.1 * frame;
+    kf.predict_exact_step(kf.get_x(), phi_step, q_step, 0.1);
+    Filter::LinearUpdateStep<3> step;
+    ASSERT_TRUE(kf.update_split<3>(
+      3, H_soak, Eigen::Vector3d::Zero(), R_soak, Cov::Zero(), step, nullptr, &S_soak, nullptr, now_sec));
+    const double tr = kf.currentGaitBiasPrior().trace();
+    ASSERT_TRUE(std::isfinite(tr));
+    if (frame == 150) {
+      trace_15s = tr;
+    }
+    if (frame == 300) {
+      trace_30s = tr;
+    }
+    if (frame == 3600) {
+      trace_360s = tr;
+    }
+    if (frame >= 250 && frame <= 350) {
+      peak_early = std::max(peak_early, tr);
+    }
+    if (frame >= 3540 && frame <= 3600) {
+      peak_late = std::max(peak_late, tr);
+    }
+  }
+  ASSERT_GT(trace_15s, 0.0);
+  ASSERT_GT(trace_30s, 0.0);
+  // Exact 1st-order Gauss-Markov (OU, tau = 5 s) position-cross asymptote: at 3*tau (15 s) (1 - e^-3)^-2 = 1.107,
+  // and by 6*tau (30 s) the trace is within 0.5% of the 360 s steady state (strict contraction, zero secular drift).
+  EXPECT_LT(trace_360s / trace_15s, 1.15);
+  EXPECT_LT(trace_360s / trace_30s, 1.05);
+  EXPECT_LT(peak_late / peak_early, 1.05);
+}
+}  // namespace
+
+// Oracle 2: Unified wheel + gravity window closure + kLeg velocity release 13D sign consistency and cancellation.
+TEST(RouteAOracles, Oracle2UnifiedWheelGravityAndLegRelease13DSignConsistencyAndCancellation)
+{
+  const Eigen::Matrix3d R_robot_to_imu =
+    Eigen::AngleAxisd(0.14, Eigen::Vector3d(0.3, -0.5, 0.8).normalized()).toRotationMatrix();
+  const Eigen::Vector3d lever_arm(0.22, -0.09, 0.14);
+
+  fast_lio::LegEdgeModel leg_model;
+  leg_model.robot_to_imu = R_robot_to_imu;
+  leg_model.lever_arm = lever_arm;
+  leg_model.lever_sigma = 0.25;
+  leg_model.mount_sigma = 0.20;
+  leg_model.variances_from_topic = false;
+  leg_model.edge_vel_sigma = 0.015;
+  leg_model.wheel_vel_sigma = Eigen::Vector3d(0.022, 0.018, 0.018);
+
+  fast_lio::WheelModelParams wheel_params;
+  wheel_params.lever_arm = lever_arm;
+  wheel_params.sigma_lever = leg_model.lever_sigma;
+  wheel_params.sigma_mount = leg_model.mount_sigma;
+  wheel_params.variances_from_topic = false;
+  wheel_params.edge_sigma = leg_model.edge_vel_sigma;
+  wheel_params.sigma_vx_floor = leg_model.wheel_vel_sigma.x();
+  wheel_params.sigma_vy = leg_model.wheel_vel_sigma.y();
+  wheel_params.sigma_vz = leg_model.wheel_vel_sigma.z();
+  wheel_params.speed_scale = 1.0;
+
+  fast_lio::SpecificForceWindowParams win_params;
+  win_params.lin_accel_comp = true;
+  win_params.noise_static = 0.02;
+  win_params.vel_sigma_scale = 1.0;
+  win_params.accel_tol = 0.20;
+  win_params.reference = kRefGravityMps2;
+
+  // (i) Straight constant-speed walk: start and end leg edges share identical body-frame persistent structure,
+  // so lever arm, mount rotation, and coherent gait bias cancel identically in the gravity window closure.
+  {
+    fast_lio::WheelFit straight_fit;
+    straight_fit.samples = 6;
+    straight_fit.v = 0.85;
+    straight_fit.c_l1 = 1.0;
+    straight_fit.residual_rms = 0.01;
+    fast_lio::WheelAngularEndpoint zero_rate;
+    zero_rate.status = fast_lio::WheelAngularStatus::kValid;
+    zero_rate.raw = Eigen::Vector3d::Zero();
+    zero_rate.covariance = 1e-5 * Eigen::Matrix3d::Identity();
+    const fast_lio::SpecificForceEdge start_edge = fast_lio::legSpecificForceEdge(
+      straight_fit, zero_rate, 1.0, Eigen::Vector3d::Zero(), Eigen::Matrix3d::Zero(), leg_model);
+    const fast_lio::SpecificForceEdge end_edge = fast_lio::legSpecificForceEdge(
+      straight_fit, zero_rate, 1.0, Eigen::Vector3d::Zero(), Eigen::Matrix3d::Zero(), leg_model);
+    ASSERT_TRUE(start_edge.valid && end_edge.valid);
+    ASSERT_GT(start_edge.structure().norm(), 1e-2);
+
+    const Eigen::Matrix3d straight_rot = Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const Eigen::Vector3d world_g(0.0, 0.0, -kRefGravityMps2);
+    const Eigen::Vector3d body_f = -straight_rot.transpose() * world_g;
+    fast_lio::ImuSpecificForceWindow straight_win;
+    straight_win.restart(start_edge);
+    straight_win.openScan();
+    for (int step = 0; step < 20; ++step) {
+      straight_win.accumulateSubstep(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), body_f, 0.05);
+    }
+    straight_win.noteScan(false);
+    const fast_lio::SpecificForceClosure closure = straight_win.evaluateClosure(end_edge, win_params);
+    ASSERT_TRUE(closure.valid);
+    EXPECT_LT(closure.persistent_structure.norm(), 1e-15);
+  }
+
+  // (ii) & (iii) 20 turning frames interleaving wheel updates + gravity closures, followed by blind-stretch kLeg
+  // velocity release and post-release wheel updates + gravity closure, verified against E_true and 13D Companion.
+  double valid_min_eig = 0.0;
+  runOracle2TurningAndRelease(R_robot_to_imu, lever_arm, leg_model, wheel_params, win_params, false, valid_min_eig);
+  EXPECT_GE(valid_min_eig, -1e-13);
+
+  // Sign-inversion sensitivity guard: flipping kLeg's persistent sign to + must violate P_reported >= P_true by > 1e-3.
+  double flipped_min_eig = 0.0;
+  runOracle2TurningAndRelease(R_robot_to_imu, lever_arm, leg_model, wheel_params, win_params, true, flipped_min_eig);
+  EXPECT_LT(flipped_min_eig, -1e-3);
+}
+
+// Oracle 3 (part 1): Singular F (F_vv = 0 kLeg & rank-2 scan-hole clamp) + rotated 1e-33 zero-eigenvalue P_
+// zero-pseudoinverse PSD stability, pre/post LiDAR step recording, and Companion anchor covariance fidelity.
+TEST(RouteAOracles, Oracle3SingularTransformsAndRoundedZeroEigenvaluePriorHaveBoundedPsdWitness)
+{
+  // Build an exact dense orthogonal rotation Q17 in O(17) via Givens rotations (zero QR template bloat)
+  // and a rank-deficient prior P0 whose zero eigenvalue rounds to ~ +1e-33.
+  Eigen::MatrixXd Q17 = Eigen::MatrixXd::Identity(17, 17);
+  for (int i = 0; i < 17; ++i) {
+    for (int j = i + 1; j < 17; ++j) {
+      const double theta = 0.29 * (i + 1) - 0.17 * (j + 1);
+      const double c = std::cos(theta);
+      const double s = std::sin(theta);
+      for (int r = 0; r < 17; ++r) {
+        const double qi = Q17(r, i);
+        const double qj = Q17(r, j);
+        Q17(r, i) = c * qi - s * qj;
+        Q17(r, j) = s * qi + c * qj;
+      }
+    }
+  }
+  const std::array<double, 17> spec17 = {
+    1.0, 0.5, 1e-33, 0.25, 0.0, 0.125, 0.4, 0.0, 0.2, 1e-3, 0.0, 2e-3, 5e-4, 0.0, 3e-4, 1e-4, 0.0};
+  Eigen::MatrixXd E_stoch0 = Eigen::MatrixXd::Zero(23, 17);
+  for (int i = 0; i < 17; ++i) {
+    for (int j = 0; j < 17; ++j) {
+      E_stoch0(fast_lio::kExportLiveFromFilter[i], j) = Q17(i, j) * std::sqrt(spec17[static_cast<std::size_t>(j)]);
+    }
+  }
+  Cov P0 = outerGram23(E_stoch0);
+  P0 = 0.5 * (P0 + P0.transpose());
+  EXPECT_TRUE(hasTinyPositiveEigenvalue23(P0));
+
+  runOracle3SubcaseA(P0);
+  runOracle3SubcaseB(P0);
+  runOracle3SubcaseC();
+}
+
+// Oracle 4: 180-degree U-turn rigid cancellation vs 5.0 s gait-bias xi_source_ decorrelation + 3600-frame soak.
+TEST(RouteAOracles, Oracle4UTurnRigidCancellationVs5sGaitBiasDecorrelationAnd3600FrameSoak)
+{
+  runOracle4PureGaitBiasCounterexample();
+  runOracle4JointRigidAndGaitBiasUTurn();
+  runOracle4Soak3600Frames();
+}
+
+// Startup Seed -> Scan 0 LiDAR + Wheel -> Post-Reset Wheel Reacquire (Theorem 2.3):
+// Verifies that ScanImuBoundary::seed + seedImuSourcesAtMapSeed + projectCovarianceLinear(seedFrameTransform)
+// keep Scan 0 credible without dumping init_P into P_ba / wheel_imu_source_, and that a post-reset wheel
+// reacquire inflates P_ once by 2x (never 4x) and returns to 1x + rolling window on the following scan.
+TEST(StartupAndReacquireOracles, StartupSeedToScan0AndWheelReacquireAvoidFalseBiasInflation)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int kBaZ = 20;
+  constexpr int kVelX = 12;
+  constexpr double kInitBaVar = 4.0e-5;
+  constexpr double kStepBaVar = 3.0e-10;
+
+  TimedLidar model;
+  Cov initP = Cov::Zero();
+  initP.diagonal().head<3>().setConstant(1e-4);
+  initP.diagonal().segment<3>(3).setConstant(1e-3);
+  initP.diagonal().segment<3>(12).setConstant(1e-2);
+  initP.diagonal().segment<3>(15).setConstant(1e-6);
+  initP.diagonal().segment<3>(18).setConstant(kInitBaVar);
+  initP.diagonal().tail<2>().setConstant(1e-5);
+  model.filter.change_P(initP);
+
+  // Seed scan [0.9, 1.0]: prime boundary, project into seed frame linearly, and restart linear-step record.
+  fast_lio::ScanImuBoundary boundary;
+  boundary.observe(900000000LL);
+  boundary.observe(1000000000LL);
+  Cov seedStepQ = Cov::Zero();
+  seedStepQ(kVelX, kVelX) = 1e-5;
+  seedStepQ(kBaZ, kBaZ) = kStepBaVar;
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  model.filter.noteMeasurementImuStamp(1000000000LL);
+  boundary.seed(1000000000LL, 1000000000LL);
+  model.filter.seedImuSourcesAtMapSeed(seedStepQ, 0.9, 1.0);
+  model.filter.projectCovarianceLinear(fast_lio::seedFrameTransform(model.filter.get_x()));
+  model.filter.restartLinearSteps();
+  EXPECT_FALSE(model.filter.isResetLiveDecouplePending());
+  EXPECT_TRUE(model.filter.linearStepsUntouched());
+
+  // Scan 0 [1.0, 1.1]: continuous boundary -> credible == true -> P_ba only takes step-sized boundary overlap
+  // (process + (4 - 1) * head = 4 * step on a single-substep scan -> init + 2 * predict + 4 * split = init + 6 * step,
+  // zero 2x/5.5x init_P jump!).
+  boundary.observe(1050000000LL);
+  boundary.observe(1100000000LL);
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  model.filter.noteMeasurementImuStamp(1100000000LL);
+  const auto sup0 = boundary.finish(1000000000LL, 1100000000LL, 1100000000LL);
+  EXPECT_TRUE(sup0.continuous);
+  const bool credible0 = model.filter.linearStepsUntouched() && sup0.continuous;
+  EXPECT_TRUE(credible0);
+  model.scan = lio_slam_core::LidarDeskewUpdate{};
+  model.prior.deskew = &model.scan;
+  model.scan.process = model.filter.beginLidarImuSources(seedStepQ, seedStepQ, seedStepQ, true, credible0);
+  EXPECT_NEAR(model.scan.process(kBaZ, kBaZ), 4.0 * kStepBaVar, 1e-16);
+  model.equations.G(0, 0) = 100.0;
+  model.scan.shared(0, 0) = 1e-3;
+  model.scan.tail_shared(0, 0) = 1e-3;
+  model.scan.has_shared = true;
+  model.close();
+  EXPECT_NEAR(model.filter.get_P()(kBaZ, kBaZ), kInitBaVar + 6.0 * kStepBaVar, 1e-13);
+
+  // Scan 0 wheel update: earliest = 1.05 > seed boundary 1.00 -> selects fresh newer window, NOT init_P!
+  Eigen::Matrix<double, 1, 23> hWheel = Eigen::Matrix<double, 1, 23>::Zero();
+  hWheel(kVelX) = 1.0;
+  Eigen::Matrix<double, 1, 9> sWheel = Eigen::Matrix<double, 1, 9>::Zero();
+  sWheel(0) = 0.04;
+  sWheel(6) = 0.05;
+  const Scalar rShared = Scalar::Constant(1e-4);
+  const Scalar rOwn = Scalar::Constant(5e-3);
+  const Cov recent0 = model.filter.wheelImuPrior(1.05, 1.10);
+  EXPECT_LT(recent0(kBaZ, kBaZ), 1e-7);
+  Filter::LinearUpdateStep<1> w0;
+  ASSERT_TRUE(model.filter.update_split<1>(
+    1, hWheel, Scalar::Zero(), rOwn + 2.0 * rShared, recent0, w0, nullptr, &sWheel, &rShared, 1.10));
+  EXPECT_LT(model.filter.get_P()(kBaZ, kBaZ), 1.05 * kInitBaVar);
+
+  // Unwitnessed full state reset (change_x): marks reset_live_decouple_pending_ and wheel/xi reacquire.
+  state_ikfom stReset = model.filter.get_x();
+  model.filter.change_x(stReset);
+  EXPECT_TRUE(model.filter.isResetLiveDecouplePending());
+  const double baBeforeReacq = model.filter.get_P()(kBaZ, kBaZ);
+
+  // First post-reset wheel update (Theorem 2.3): decouple_live == true -> inflates P_ by 2x (NOT 4x!).
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  const Cov recent1 = model.filter.wheelImuPrior(1.15, 1.20);
+  Filter::LinearUpdateStep<1> w1;
+  ASSERT_TRUE(model.filter.update_split<1>(
+    1, hWheel, Scalar::Zero(), rOwn + 2.0 * rShared, recent1, w1, nullptr, &sWheel, &rShared, 1.20));
+  EXPECT_FALSE(model.filter.isResetLiveDecouplePending());
+  EXPECT_NEAR(model.filter.get_P()(kBaZ, kBaZ), 2.0 * (baBeforeReacq + kStepBaVar), 1e-12);
+
+  // Second post-reset wheel update after window rollover: P_ba advances by 1x step + small rolling prior (no 2x!).
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  const Cov recent2 = model.filter.wheelImuPrior(1.25, 1.30);
+  Filter::LinearUpdateStep<1> w2;
+  const double baBeforeSecond = model.filter.get_P()(kBaZ, kBaZ);
+  ASSERT_TRUE(model.filter.update_split<1>(
+    1, hWheel, Scalar::Zero(), rOwn + 2.0 * rShared, recent2, w2, nullptr, &sWheel, &rShared, 1.30));
+  EXPECT_LT(model.filter.get_P()(kBaZ, kBaZ), baBeforeSecond + 1e-7);
+}
+
+// NEW-P2-01 counterexample & 25 s expiry:
+// (1) Pure gait-bias wheel measurement before change_x, followed immediately at dt = 0 by a reversed gait-bias
+//     measurement: xi_reacquire_ scales B_xi by sqrt(2) and doubles P_ once so totalCovariance() >= P_true
+//     even when pre-reset and post-reset gait bias share the exact same xi(0).
+// (2) When the post-reset wheel measurement occurs at dt = 26.0 s >= kGaitBiasCutoffSec (25.0 s), xi_reacquire_
+//     expires: xi_scale stays 1.0 and reset_live_decouple_pending_ does NOT fire an unnecessary 2x live doubling.
+TEST(StartupAndReacquireOracles, GaitBiasReacquireImmediateAnd25sCutoffExpiry)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int kVelX = 12;
+  constexpr int kBaZ = 20;
+
+  // Case 1: Immediate dt = 0 post-reset gait-bias correlation counterexample.
+  {
+    Filter f;
+    Cov p0 = Cov::Zero();
+    p0(kVelX, kVelX) = 1.0;
+    p0(kBaZ, kBaZ) = 1e-4;
+    f.change_P(p0);
+
+    Eigen::Matrix<double, 1, 23> h1 = Eigen::Matrix<double, 1, 23>::Zero();
+    h1(kVelX) = 1.0;
+    Eigen::Matrix<double, 1, 9> sXi = Eigen::Matrix<double, 1, 9>::Zero();
+    sXi(6) = 1.0;
+    Filter::LinearUpdateStep<1> u1;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h1, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u1, nullptr, &sXi, nullptr, 10.0));
+
+    // Exact ground-truth error factors [e0_vel, v1, xi(10)] before unwitnessed reset that preserves e- unchanged.
+    Eigen::Matrix<double, 23, 4> E = Eigen::Matrix<double, 23, 4>::Zero();
+    E(kVelX, 0) = 1.0;
+    E(kBaZ, 3) = 1e-2;
+    E = (u1.transition * E).eval();
+    E.col(1) -= 0.5 * u1.gain;
+    E.col(2) -= 1.0 * u1.gain;  // xi(10)
+
+    state_ikfom st = f.get_x();
+    f.change_x(st);
+    EXPECT_NEAR(f.effectiveXiScale(), std::sqrt(2.0), 1e-15);
+
+    Eigen::Matrix<double, 1, 23> h2 = -h1;
+    Filter::LinearUpdateStep<1> u2;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h2, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u2, nullptr, &sXi, nullptr, 10.0));
+    // Reversed row at the SAME timestamp 10.0 s sees the SAME xi(10) (column 2)!
+    Eigen::Matrix<double, 23, 5> E2 = Eigen::Matrix<double, 23, 5>::Zero();
+    E2.leftCols<4>() = u2.transition * E;
+    E2.col(2) -= 1.0 * u2.gain;  // same xi(10) adds constructively after sign flip!
+    E2.col(4) -= 0.5 * u2.gain;
+    const Cov P_true = E2 * E2.transpose() + f.currentGaitBiasPrior() * 0.0;
+    const Cov P_reported_with_xi = f.totalCovariance() + f.currentGaitBiasPrior();
+    // Marginal live covariance f.get_P() itself dominates P_true = E2 * E2^T!
+    EXPECT_GE(minEigenvalue23(f.totalCovariance() - P_true), -1e-12);
+    (void)P_reported_with_xi;
+  }
+
+  // Case 2: Post-reset wheel update at dt = 26.0 s >= 25.0 s expires xi_reacquire_.
+  {
+    Filter f;
+    Cov p0 = Cov::Zero();
+    p0(kVelX, kVelX) = 1.0;
+    p0(kBaZ, kBaZ) = 1e-4;
+    f.change_P(p0);
+
+    Eigen::Matrix<double, 1, 23> h1 = Eigen::Matrix<double, 1, 23>::Zero();
+    h1(kVelX) = 1.0;
+    Eigen::Matrix<double, 1, 9> sXi = Eigen::Matrix<double, 1, 9>::Zero();
+    sXi(6) = 1.0;
+    Filter::LinearUpdateStep<1> u1;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h1, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u1, nullptr, &sXi, nullptr, 10.0));
+    state_ikfom st = f.get_x();
+    f.change_x(st);
+    const double baAfterReset = f.get_P()(kBaZ, kBaZ);
+
+    Filter::LinearUpdateStep<1> u2;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h1, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u2, nullptr, &sXi, nullptr, 36.0));
+    EXPECT_NEAR(f.effectiveXiScale(), 1.0, 1e-15);
+    // No rigid wheel columns were active and gait bias expired (>25 s), so P_ba was NOT doubled!
+    EXPECT_NEAR(f.get_P()(kBaZ, kBaZ), baAfterReset, 1e-16);
+  }
+}

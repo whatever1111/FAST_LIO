@@ -23,14 +23,14 @@ inline constexpr std::size_t kMaxInternalAnchors = 2;  // Stationary hold + runa
 inline constexpr int kPoseTangentDim = 6;
 inline constexpr int kPositionDim = 3;
 inline constexpr int kRotationDim = 3;
-inline constexpr int kLiveUpdateDim = 18;          // K_tilt == 0 => d_update == 18 always
-inline constexpr int kTiltStateDim = 12;           // ImuTiltReference Markov state dimension
-inline constexpr int kLiveDimStage1Levelled = 30;  // 18 main + 12 ImuTiltReference
-inline constexpr int kLiveDimStage2MainPose = 18;  // 18 main only
-inline constexpr int kMaxThetaCols = 32;           // Hard capacity; >32 is rejected, never truncated
-inline constexpr int kGaitBiasDim = 3;             // 3D Gauss-Markov gait velocity bias consider state
-inline constexpr double kGaitBiasTauSec = 5.0;     // 5 s gait bias correlation time constant
-inline constexpr double kGaitBiasCutoffSec = 25.0; // 5 * tau exact decorrelation cutoff
+inline constexpr int kLiveUpdateDim = 18;           // K_tilt == 0 => d_update == 18 always
+inline constexpr int kTiltStateDim = 12;            // ImuTiltReference Markov state dimension
+inline constexpr int kLiveDimStage1Levelled = 30;   // 18 main + 12 ImuTiltReference
+inline constexpr int kLiveDimStage2MainPose = 18;   // 18 main only
+inline constexpr int kMaxThetaCols = 32;            // Hard capacity; >32 is rejected, never truncated
+inline constexpr int kGaitBiasDim = 3;              // 3D Gauss-Markov gait velocity bias consider state
+inline constexpr double kGaitBiasTauSec = 5.0;      // 5 s gait bias correlation time constant
+inline constexpr double kGaitBiasCutoffSec = 25.0;  // 5 * tau exact decorrelation cutoff
 
 inline double gaitBiasDecay(double dtSec) noexcept
 {

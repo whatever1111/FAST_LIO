@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "degeneracy_policy.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "normal_noise_floor.hpp"
 #include "rp_consider.hpp"
 #include "use-ikfom.hpp"

@@ -6,6 +6,9 @@
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <Eigen/Eigen>
+#ifdef MP_EN
+#include <omp.h>
+#endif
 #include <pcl/common/io.h>
 #include <pcl/common/transforms.h>
 #include <pcl/kdtree/kdtree_flann.h>
@@ -28,6 +31,7 @@
 #include "engulf_release.hpp"
 #include "export_imu_substep.hpp"
 #include "gravity_align_kinematics.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "imu_consumption_policy.hpp"
 #include "imu_coverage_policy.hpp"
 #include "imu_exact_discretization.hpp"

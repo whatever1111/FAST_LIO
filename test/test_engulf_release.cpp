@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "engulf_release.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "use-ikfom.hpp"
 
 namespace

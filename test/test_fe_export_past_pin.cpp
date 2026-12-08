@@ -2,6 +2,7 @@
 // would hold had it been pinned on time. Two companions take the same scans; one pins on time, the other
 // afterwards, and every relative they then export is compared element by element.
 
+#include <Eigen/Cholesky>
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 

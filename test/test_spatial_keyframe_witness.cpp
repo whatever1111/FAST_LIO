@@ -1,6 +1,7 @@
 #include <Eigen/Cholesky>
 
 #include <cstring>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <gtest/gtest.h>
 #include <random>
@@ -8,6 +9,7 @@
 
 #include "frontend_export_witness.hpp"
 #include "frontend_measurement.hpp"
+#include "ikfom_esekf_extern.hpp"
 
 namespace
 {

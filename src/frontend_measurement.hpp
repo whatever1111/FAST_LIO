@@ -10,20 +10,26 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_solver.hpp>
+#include <fast_lio_interfaces/fe_export_v2/cluster_woodbury_types.hpp>
 #include <fstream>
+#include <memory>
 #include <robin_hood/robin_hood.h>
-#include <variant>
 #include <vector>
 
 #include "cached_plane.hpp"
 #include "export_imu_substep.hpp"
 #include "frontend_params.hpp"
 #include "frontend_point_types.hpp"
+#include "ikfom_esekf_extern.hpp"
 #include "ikfom_types.hpp"
 #include "map_backend_reference.hpp"
 #include "scan_coherent_pose_noise.hpp"
 
+namespace lio_slam_core
+{
+template<int Dim>
+class ClusterWoodburySolver;
+}  // namespace lio_slam_core
 namespace lio_slam_core::fe_export_v2
 {
 class SpatialKeyframeManager;
@@ -190,7 +196,8 @@ struct MeasurementClusters
   std::vector<VoxelCluster> voxel_cluster;
   std::uint64_t voxel_epoch = 0;
   std::uint64_t evaluation = 0;
-  std::variant<std::monostate, PoseSolver, ExtrinsicSolver> solver;
+  std::unique_ptr<PoseSolver> pose_solver;
+  std::unique_ptr<ExtrinsicSolver> extrinsic_solver;
   std::size_t capacity = 0;
   const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
   lio_slam_core::HitKeyframePrior keyframes;
@@ -237,8 +244,8 @@ class FrontendMeasurement
 public:
   /// params is the node's configuration, read from the first evaluation on: the node passes it before reading its
   /// parameters, and it must outlive this object.
-  explicit FrontendMeasurement(const FrontendParams & params) : params_(params) {}
-  ~FrontendMeasurement() = default;
+  explicit FrontendMeasurement(const FrontendParams & params);
+  ~FrontendMeasurement();
   FrontendMeasurement(const FrontendMeasurement &) = delete;
   FrontendMeasurement & operator=(const FrontendMeasurement &) = delete;
   FrontendMeasurement(FrontendMeasurement &&) = delete;

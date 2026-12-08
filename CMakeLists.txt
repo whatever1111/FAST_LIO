@@ -228,32 +228,35 @@ target_link_libraries(frontend_lidar_joint_adapter PUBLIC frontend_correlated_up
 target_compile_features(frontend_lidar_joint_adapter PUBLIC cxx_std_17)
 
 # ─────────── Test-only sanitizer instrumentation ───────────────────────────────
-# FASTLIO_TEST_SANITIZER is empty by default and then changes no target. With
-# -DFASTLIO_TEST_SANITIZER=thread, fastlio_test_sanitize() adds -fsanitize=thread to the compile
-# and link options of fastlio_mapping_test_component, of every test executable that links it and
-# of the negative control, and of nothing else: the global flags (CMAKE_CXX_FLAGS,
+# FASTLIO_TEST_SANITIZER is empty by default and then changes no target. Supported
+# non-empty values are "thread" (TSan) and "address,undefined" (ASan + UBSan + bounds-strict).
+# fastlio_test_sanitize() adds sanitizer compile and link options only to the instrumented
+# test targets and their non-production helper libraries: the global flags (CMAKE_CXX_FLAGS,
 # add_compile_options, link_libraries) and the production targets stay as they are.
-# The configuration exists for the front-end phase of the parent repository's
-# `tools/ci/run_local.sh sanitize tsan`, which builds only what that phase runs:
+# The configuration exists for the front-end phases of the parent repository's
+# `tools/ci/run_local.sh sanitize {tsan,asan}`, which build only what that phase runs:
 #   colcon build --packages-select fast_lio --cmake-target fastlio_test_sanitizer_suite \
-#     --cmake-args -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DFASTLIO_TEST_SANITIZER=thread
+#     --cmake-args -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DFASTLIO_TEST_SANITIZER=<mode>
 #   ctest -L '^fastlio_test_sanitizer$'    (the tests that suite builds; nothing else is built)
 # The suite compiles laserMapping.cpp once, instrumented: under the option the test component
 # does not wait for the two production targets, which the suite does not build.
 # fastlio_test_sanitizer.txt in the build directory lists the component, the selected test
 # executables and the negative control, for the phase's instrumentation check. The negative
-# control is a deliberate data race and not a CTest test: the phase runs it and requires TSan's
+# control is a deliberate defect (data race for thread, heap-buffer-overflow for
+# address,undefined) and not a CTest test: the phase runs it and requires the sanitizer's
 # report, so a build in which instrumentation silently did not happen cannot pass.
-set(FASTLIO_TEST_SANITIZER "" CACHE STRING "Instrument the node test component and its tests: empty or thread")
-set_property(CACHE FASTLIO_TEST_SANITIZER PROPERTY STRINGS "" thread)
+set(FASTLIO_TEST_SANITIZER "" CACHE STRING
+  "Instrument the node test component and tests: empty, thread, or address,undefined")
+set_property(CACHE FASTLIO_TEST_SANITIZER PROPERTY STRINGS "" "thread" "address,undefined")
 if(NOT FASTLIO_TEST_SANITIZER STREQUAL "")
-  if(NOT FASTLIO_TEST_SANITIZER STREQUAL "thread")
-    message(FATAL_ERROR "FASTLIO_TEST_SANITIZER must be empty or thread, not '${FASTLIO_TEST_SANITIZER}'")
+  if(NOT FASTLIO_TEST_SANITIZER STREQUAL "thread" AND NOT FASTLIO_TEST_SANITIZER STREQUAL "address,undefined")
+    message(FATAL_ERROR
+      "FASTLIO_TEST_SANITIZER must be empty, thread, or address,undefined, not '${FASTLIO_TEST_SANITIZER}'")
   endif()
   if(NOT BUILD_TESTING OR NOT USE_IVOX)
     message(FATAL_ERROR "FASTLIO_TEST_SANITIZER instruments the node test component: it needs BUILD_TESTING and USE_IVOX")
   endif()
-  message(STATUS "fast_lio: test component and its tests instrumented with -fsanitize=${FASTLIO_TEST_SANITIZER}")
+  message(STATUS "fast_lio: test component and tests instrumented with -fsanitize=${FASTLIO_TEST_SANITIZER}")
 endif()
 function(fastlio_test_sanitize target)
   if(FASTLIO_TEST_SANITIZER)
@@ -261,6 +264,12 @@ function(fastlio_test_sanitize target)
     target_link_options(${target} PRIVATE -fsanitize=${FASTLIO_TEST_SANITIZER})
     if(FASTLIO_TEST_SANITIZER STREQUAL "thread")
       target_compile_definitions(${target} PRIVATE EIGEN_DONT_PARALLELIZE)
+    elseif(FASTLIO_TEST_SANITIZER STREQUAL "address,undefined")
+      target_compile_options(${target} PRIVATE -fsanitize=bounds-strict)
+      # System libpcl_*.so is built with EIGEN_MALLOC_ALREADY_ALIGNED=1; match its plain-malloc
+      # Eigen allocator ABI so deallocating a cloud buffer allocated by libpcl does not read an
+      # unwritten alignment marker under ASan (see parent repository CMakeLists.txt).
+      target_compile_definitions(${target} PRIVATE EIGEN_MALLOC_ALREADY_ALIGNED=1)
     endif()
   endif()
 endfunction()
@@ -321,9 +330,15 @@ if(BUILD_TESTING)
     if(FASTLIO_TEST_SANITIZER)
       add_custom_target(fastlio_test_sanitizer_suite)
       add_dependencies(fastlio_test_sanitizer_suite fastlio_mapping_test_component)
-      add_executable(fastlio_tsan_negative_control test/tsan_negative_control.cpp)
-      fastlio_test_sanitize(fastlio_tsan_negative_control)
-      add_dependencies(fastlio_test_sanitizer_suite fastlio_tsan_negative_control)
+      if(FASTLIO_TEST_SANITIZER STREQUAL "thread")
+        set(FASTLIO_SANITIZER_NEGATIVE_CONTROL fastlio_tsan_negative_control)
+        add_executable(${FASTLIO_SANITIZER_NEGATIVE_CONTROL} test/tsan_negative_control.cpp)
+      else()
+        set(FASTLIO_SANITIZER_NEGATIVE_CONTROL fastlio_asan_negative_control)
+        add_executable(${FASTLIO_SANITIZER_NEGATIVE_CONTROL} test/asan_negative_control.cpp)
+      endif()
+      fastlio_test_sanitize(${FASTLIO_SANITIZER_NEGATIVE_CONTROL})
+      add_dependencies(fastlio_test_sanitizer_suite ${FASTLIO_SANITIZER_NEGATIVE_CONTROL})
     elseif(NOT FASTLIO_CUSTODY_LIBRARIES_ONLY)
       # The full FAST build serializes this heavy TU after both production targets.
       add_dependencies(fastlio_mapping_test_component fastlio_mapping fastlio_mapping_component)
@@ -396,6 +411,10 @@ if(BUILD_TESTING)
     target_compile_definitions(test_ros_pcd_writer PRIVATE FASTLIO_PCD_WRITER_TEST)
     # PCD writer thread: started by the component's construction, stopped and joined by its destruction.
     fastlio_test_sanitizer_select(test_ros_pcd_writer test_ros_pcd_writer)
+    if(FASTLIO_TEST_SANITIZER STREQUAL "address,undefined")
+      fastlio_test_sanitizer_select(test_ros_scan_bounds test_ros_scan_bounds)
+      fastlio_test_sanitizer_select(test_ros_imu_fault test_ros_imu_fault)
+    endif()
     # The stationary anchor on the production call chain. Each scenario activates the component in its own
     # forked child; like the scan fixtures it uses the broker's ROS domain and the real /Odometry endpoint.
     # One executable, one CTest entry per gtest suite ("suite:entry suffix:timeout in seconds"), so each entry
@@ -557,12 +576,14 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
       set_tests_properties(${contract_test} PROPERTIES
         REQUIRED_FILES "$<TARGET_FILE:${contract_target}>" LABELS "gtest")
     endforeach()
-    # The pipeline scenarios with the map worker on, and the reset that joins it.
-    foreach(worker_shard 0 1 2)
-      fastlio_test_sanitizer_select(
-        test_frontend_pipeline_contract_node_worker_shard${worker_shard}
-        test_frontend_pipeline_contract_node)
-    endforeach()
+    # The pipeline scenarios with the map worker on, and the reset that joins it (TSan).
+    if(FASTLIO_TEST_SANITIZER STREQUAL "thread")
+      foreach(worker_shard 0 1 2)
+        fastlio_test_sanitizer_select(
+          test_frontend_pipeline_contract_node_worker_shard${worker_shard}
+          test_frontend_pipeline_contract_node)
+      endforeach()
+    endif()
   endif()
   ament_add_gtest(test_cached_plane test/test_cached_plane.cpp)
   target_include_directories(test_cached_plane PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -865,6 +886,111 @@ ${sanitizer_tests}
   if(TARGET test_odom_covariance_contract)
     target_include_directories(test_odom_covariance_contract PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_odom_covariance_contract Eigen3::Eigen)
+  endif()
+
+  if(FASTLIO_TEST_SANITIZER STREQUAL "address,undefined")
+    # Under ASan+UBSan+bounds-strict at -g1 -O1 with ggc-min-heapsize=65536, these template-heavy
+    # companion and fixture TUs hit GCC 11 SSA/GC blowups while remaining sub-second at runtime
+    # under -O0. Keep src/laserMapping.cpp, test/test_rp_consider_filter.cpp and
+    # test/test_imu_0906_timing.cpp at -g1 -O1 so the 100k-point scan-bounds and 26k-step
+    # consider-filter runtime loops finish in <2 min instead of >8 min.
+    set_source_files_properties(
+      src/frontend_measurement.cpp
+      src/frontend_export_witness.cpp
+      src/frontend_correlated_update.cpp
+      src/frontend_consider_source_filter.cpp
+      src/frontend_lidar_joint_adapter.cpp
+      test/test_frontend_correlated_update.cpp
+      test/test_frontend_consider_source_filter.cpp
+      test/test_frontend_lidar_joint_adapter.cpp
+      test/test_spatial_keyframe_witness.cpp
+      test/test_normal_noise_floor.cpp
+      test/test_imu_process_validity.cpp
+      test/test_simple_update_tangent.cpp
+      test/test_wheel_measurement.cpp
+      test/test_gravity_align_kinematics.cpp
+      test/test_ros_scan_bounds.cpp
+      PROPERTIES COMPILE_OPTIONS "-O0" SKIP_PRECOMPILE_HEADERS ON
+    )
+    # Instrument the non-production math helper libraries and all standalone C++ unit tests
+    # so ASan + UBSan + bounds-strict cover iVox, ikd-Tree, preprocess, iEKF/consider math
+    # and every front-end policy alongside the node test component.
+    foreach(san_lib
+        frontend_correlated_update
+        frontend_consider_source_filter
+        frontend_lidar_joint_adapter)
+      fastlio_test_sanitize(${san_lib})
+    endforeach()
+    foreach(san_unit_test
+        test_cached_plane
+        test_correspondence_compaction
+        test_frontend_observation
+        test_frontend_source_contract
+        test_frontend_correlated_update
+        test_frontend_consider_source_filter
+        test_frontend_lidar_joint_adapter
+        test_reference_health_contract
+        test_imu_coverage_policy
+        test_imu_process_outcome
+        test_imu_consumption_policy
+        test_scan_time_policy
+        test_scan_history_policy
+        test_time_admission_accounting
+        test_time_admission_policy
+        test_lidar_custody_receiver
+        test_sequence_ledger
+        test_population_moments
+        test_imu_static_init_gate
+        test_plane_fit
+        test_simple_update_tangent
+        test_imu_process_validity
+        test_imu_0906_timing
+        test_preprocess_timing
+        test_rp_consider_filter
+        test_predict_manifold_transport
+        test_static_evidence
+        test_lost_recovery_policy
+        test_stationary_anchor_policy
+        test_reanchor_gate
+        test_runaway_watchdog
+        test_anchor_trace
+        test_degeneracy_policy
+        test_normal_noise_floor
+        test_wheel_measurement
+        test_voxel_downsample
+        test_delayed_map_insertion
+        test_ivox_layering
+        test_ivox_voxel_occupancy
+        test_map_reach
+        test_recovery_view_match
+        test_map_backend_reference
+        test_prior_map_load
+        test_zupt_policy
+        test_parked_hold
+        test_parked_map_write
+        test_timing_log_ring
+        test_imu_backlog_policy
+        test_gravity_align_kinematics
+        test_covariance_reset
+        test_correspondence_gate
+        test_imu_gap_prior
+        test_engulf_release
+        test_rp_consider
+        test_odom_covariance_contract)
+      if(TARGET ${san_unit_test})
+        fastlio_test_sanitize(${san_unit_test})
+        fastlio_test_sanitizer_select(${san_unit_test} ${san_unit_test})
+      endif()
+    endforeach()
+  endif()
+  if(FASTLIO_TEST_SANITIZER)
+    get_property(sanitizer_tests GLOBAL PROPERTY FASTLIO_TEST_SANITIZER_MANIFEST)
+    string(REPLACE ";" "\n" sanitizer_tests "${sanitizer_tests}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fastlio_test_sanitizer.txt" CONTENT
+      "component fastlio_mapping_test_component $<TARGET_FILE:fastlio_mapping_test_component>
+negative_control ${FASTLIO_SANITIZER_NEGATIVE_CONTROL} $<TARGET_FILE:${FASTLIO_SANITIZER_NEGATIVE_CONTROL}>
+${sanitizer_tests}
+")
   endif()
 endif()
 

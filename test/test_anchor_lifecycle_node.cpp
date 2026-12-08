@@ -731,7 +731,22 @@ public:
     if (error.empty() && scenario_.external_pose_ack >= 0) {
       pollfd ack{scenario_.external_pose_ack, POLLIN, 0};
       char received = 0;
-      if (!spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }) || ::read(ack.fd, &received, 1) != 1 || received != 'P')
+      // FrontendObservation is best-effort volatile (KeepLast 1 on the publisher): under host load
+      // the two initial warm-up frames can be dropped or emitted before the external observer's
+      // reader finishes bidirectional SEDP matching. Advance static warm-up scans until it acks.
+      for (int extra = 0; ::poll(&ack, 1, 0) == 0 && extra < kWarmupMaxScans; ++extra) {
+        if (spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }, 0.25))
+          break;
+        const fast_lio::AnchorScanRecord * record = nullptr;
+        error = sendAndWait(-1, &record);
+        if (!error.empty()) {
+          error = "warm-up ack retry: " + error;
+          break;
+        }
+        observe(-1, *record);
+      }
+      if (error.empty() &&
+          (!spinUntil([&] { return ::poll(&ack, 1, 0) == 1; }) || ::read(ack.fd, &received, 1) != 1 || received != 'P'))
         error = "independent DDS observer did not acknowledge a legal legacy and typed pose";
     }
     for (std::size_t i = 0; error.empty() && i < scenario_.steps.size(); ++i)
@@ -740,7 +755,9 @@ public:
       error = settle(true);
     if (error.empty() && scenario_.wait_for_reference_repeat) {
       const auto target = last_reference_state_;
-      if (target == 0 || !spinUntil([&] { return repeated_reference_states_.count(target) != 0; }))
+      repeat_clock_ += std::chrono::milliseconds(200);
+      error = runScanPath("reference repeat after advancing synthetic repeat clock");
+      if (error.empty() && (target == 0 || !spinUntil([&] { return repeated_reference_states_.count(target) != 0; })))
         error = "the final no-pose reference state was never actually repeated without input";
     }
     if (error.empty() && scenario_.final_scan_path && rclcpp::ok())
@@ -883,6 +900,9 @@ private:
       [this](std::uint8_t encoding, std::int64_t stamp, const std::array<std::uint8_t, 32> & id) {
         pose_publications_.push_back({encoding, stamp, id});
       };
+    fast_lio_test::referenceRepeatClock = [this] {
+      return repeat_clock_;
+    };
     if (scenario_.view_probe) {
       fast_lio_test::afterRecoveryViewMatch =
         [this](double end, int whole_eff, double whole_res, int view_eff, double view_res, std::size_t frames) {
@@ -975,6 +995,7 @@ private:
     fast_lio_test::afterPriorMapReset = {};
     fast_lio_test::afterRecoveryViewMatch = {};
     fast_lio_test::afterMapInsertion = {};
+    fast_lio_test::referenceRepeatClock = {};
   }
 
   const Step * stepAt(double end) const
@@ -1597,6 +1618,7 @@ private:
   std::int64_t next_imu_ns_ = kImuFirstNs;
   int scan_ = 0;
   int relocalizations_sent_ = 0;
+  std::chrono::steady_clock::time_point repeat_clock_{std::chrono::seconds(1)};
 };
 
 // ---------------------------------------------------------------------------
@@ -5190,12 +5212,8 @@ FaultPathResult runFaultPathChild(FaultPathMode mode, const std::string & policy
       executor->add_node(observer);
       const auto spin_for = [&](auto && pred, double sec = 5.0) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(sec);
-        while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
-          if (pred())
-            return true;
-          executor->spin_some();
-          std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+        while (rclcpp::ok() && !pred() && std::chrono::steady_clock::now() < deadline)
+          executor->spin_once(std::chrono::milliseconds(2));
         return pred();
       };
       if (!spin_for([&] {
@@ -5627,12 +5645,8 @@ TiltNodeResult runTiltMapNodeChild(bool reloc_pending_seed)
       executor->add_node(observer);
       const auto spin_for = [&](auto && pred, double sec = 5.0) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(sec);
-        while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
-          if (pred())
-            return true;
-          executor->spin_some();
-          std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+        while (rclcpp::ok() && !pred() && std::chrono::steady_clock::now() < deadline)
+          executor->spin_once(std::chrono::milliseconds(2));
         return pred();
       };
       if (!spin_for([&] {
@@ -7902,10 +7916,10 @@ TEST(AnchorLifecycleReference, FaultExitEndsTheScanWithAnIndependentDdsObserver)
       pollfd finished{stop[0], POLLIN, 0};
       while (::poll(&finished, 1, 0) == 0)
         executor.spin_once(std::chrono::milliseconds(10));
-      // Bounded drain of earlier in-flight frames; this is fixture hang protection, not a delivery SLA.
-      const auto drain = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-      while (std::chrono::steady_clock::now() < drain)
+      // Producer has already exited (runScenario waited for it); drain any packets already in the socket buffer.
+      for (int i = 0; i < 3; ++i)
         executor.spin_once(std::chrono::milliseconds(10));
+      executor.spin_some();
       std::ostringstream out;
       for (auto stamp : legacy)
         out << 'L' << ' ' << stamp << '\n';

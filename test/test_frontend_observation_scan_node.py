@@ -21,6 +21,7 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from fast_lio_interfaces.msg import FrontendObservation, ImuSample
 from nav_msgs.msg import Odometry
+from rcl_interfaces.srv import GetParameters
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu, PointCloud2, PointField
@@ -29,7 +30,7 @@ from sensor_msgs.msg import Imu, PointCloud2, PointField
 # lidar input is a plain PointCloud2 stream with the complete-sequence QoS class.
 STREAM_CONTRACT = {
     f"stream_contract.{stream}.{term}": value
-    for stream, burst in (("imu", "1000"), ("wheel_twist", "2000"), ("lidar", "5"))
+    for stream, burst in (("imu", "1000"), ("wheel_twist", "2000"), ("lidar", "32"))
     for term, value in (("rate_max_hz", "1.0"), ("burst", burst), ("lateness_ms", "0.0"))
 }
 # What the subject refuses to start without: those, and the lidar's range and angle noise.
@@ -149,21 +150,25 @@ def test_real_scans_idle_duplicate_rollback_restart():
     subscription = observer.create_subscription(FrontendObservation, prefix + "/typed", samples.append, qos(64, False))
     odom_subscription = observer.create_subscription(Odometry, prefix + "/odom", odometry.append, qos(32))
     imu = ImuStream(observer, prefix + "/imu", qos(1000))
-    lidar = observer.create_publisher(PointCloud2, prefix + "/points", qos(10))
+    lidar = observer.create_publisher(PointCloud2, prefix + "/points", qos(32))
     binary = Path(get_package_prefix("fast_lio")) / "lib/fast_lio/fastlio_mapping"
     domain = "fixture_scan_clock"
     records = []
-
-    def settle(seconds):
-        until = time.monotonic() + seconds
-        while time.monotonic() < until:
-            rclpy.spin_once(observer, executor=executor, timeout_sec=0.01)
 
     def wait(predicate, timeout=8.0):
         until = time.monotonic() + timeout
         while not predicate() and time.monotonic() < until:
             rclpy.spin_once(observer, executor=executor, timeout_sec=0.01)
         assert predicate(), "timed out waiting for real scan contract; inspect activation log and receipt"
+
+    def fence_subject(subject):
+        client = observer.create_client(GetParameters, f"/{subject}/get_parameters")
+        try:
+            wait(client.service_is_ready)
+            future = client.call_async(GetParameters.Request(names=["common.imu_topic"]))
+            wait(future.done)
+        finally:
+            observer.destroy_client(client)
 
     def activation(index, exercise_faults):
         samples.clear()
@@ -202,19 +207,19 @@ def test_real_scans_idle_duplicate_rollback_restart():
 
         def send_imu(through):
             nonlocal next_imu
+            sent = 0
             while next_imu <= through:
                 msg = Imu()
                 msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(next_imu, 1_000_000_000)
                 msg.linear_acceleration.z = 9.81
                 imu.publish(msg)
                 next_imu += 5_000_000
-                settle(0.001)
-            settle(0.05)
+                sent += 1
+            return sent
 
         def send_scan(start, offset=0.0):
             send_imu(start + 60_000_000)
             lidar.publish(cloud(start, offset))
-            settle(0.15)
 
         def completed_near(start):
             return next(
@@ -253,6 +258,7 @@ def test_real_scans_idle_duplicate_rollback_restart():
                     wait(lambda: subscription.get_publisher_count() == 1)
                 if hasattr(odom_subscription, "get_publisher_count"):
                     wait(lambda: odom_subscription.get_publisher_count() == 1)
+                fence_subject(f"scan_subject_{index}")
                 start = 10_000_000_000
                 record["warmup_issued_stamps_ns"] = []  # bounded by the fixed 15-scan input below
                 for warmup_index in range(15):
@@ -301,8 +307,9 @@ def test_real_scans_idle_duplicate_rollback_restart():
                 # Re-send the same scan end: consumed-scan guard must prevent a second completion.
                 odom_count = len(odometry)
                 lidar.publish(cloud(start, offset=100.0))
-                settle(0.2)
+                fence_subject(f"scan_subject_{index}")
                 send_imu(start + 700_000_000)
+                fence_subject(f"scan_subject_{index}")
                 wait(
                     lambda: samples and samples[-1].sample_sequence > zero.sample_sequence and not samples[-1].has_pose
                 )
@@ -326,7 +333,7 @@ def test_real_scans_idle_duplicate_rollback_restart():
                 assert blocked.completion_sequence == zero.completion_sequence
                 assert blocked.output_sequence == zero.output_sequence
                 assert bytes(blocked.source_instance) == identity
-                settle(0.15)
+                fence_subject(f"scan_subject_{index}")
                 assert len(odometry) == odom_count
                 record["checks"]["rollback"] = evidence(blocked)
                 return identity
@@ -367,9 +374,10 @@ def test_real_scans_idle_duplicate_rollback_restart():
                         file=sys.stderr,
                     )
                 else:
-                    assert shutdown_signal_sent and cleanup_error is None and not killed and process.returncode == 0, record
+                    assert shutdown_signal_sent and cleanup_error is None and not killed and process.returncode == 0, (
+                        record
+                    )
                     wait(lambda: imu.get_subscription_count() == lidar.get_subscription_count() == 0)
-                    settle(0.1)
 
     try:
         first = activation(0, True)

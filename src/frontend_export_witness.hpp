@@ -47,13 +47,19 @@ enum class CompanionFeedKind : std::uint8_t;
 struct PublishedCovarianceSteps
 {
   using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
+  using Sensitivity = Eigen::Matrix<double, kExportFilterDim, kConsiderThetaCols>;
   // The record holds everything that changed the covariance. False: the companion starts again from the scan.
   bool exact = false;
+  // What preceded the scan's clustered pose update, composed into one step P = A P A^T + Q; null when nothing did.
+  const Covariance * preTransition = nullptr;
+  const Covariance * preNoise = nullptr;
+  const Sensitivity * preTheta = nullptr;
   // The scan's clustered pose update, when one closed; the filter's own, read before its next update.
   const lio_slam_core::CollectiveSkfUpdate<6, kExportFilterDim> * lidarUpdate = nullptr;
   // What followed it composed into one step P = A P A^T + Q; null when nothing did.
   const Covariance * postTransition = nullptr;
   const Covariance * postNoise = nullptr;
+  const Sensitivity * postTheta = nullptr;
 };
 
 /// The main filter at a published scan's end, for the export producer.
@@ -62,7 +68,7 @@ struct PublishedFilterState
   using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
   fe::ScanImuCompound * imuSteps = nullptr;  // the scan's prediction steps; the producer takes them over
   const Covariance * covariance = nullptr;
-  const Eigen::Matrix<double, kExportFilterDim, 7> * calibrationHistory = nullptr;
+  const PublishedCovarianceSteps::Sensitivity * calibrationHistory = nullptr;
   PublishedCovarianceSteps steps;
   Eigen::Quaterniond rotationOdom = Eigen::Quaterniond::Identity();
   Eigen::Vector3d velocityOdom = Eigen::Vector3d::Zero();
@@ -147,10 +153,14 @@ public:
                        const PublishedFilterState * filter = nullptr);
   void onRetired(const std::vector<WritePoseKey> & retired);
   /// Lends the companion's keyframes to the measurement model for one scan's update, when the companion's
-  /// covariance is the filter's prior: it stands where imuSteps start and the filter says nothing but
-  /// predictions touched its covariance since (filterUntouched). Until endScanUpdate() the companion carries
-  /// out nothing.
-  void beginScanUpdate(FrontendMeasurement & measurement, const fe::ScanImuCompound & imuSteps, bool filterUntouched);
+  /// covariance is the filter's prior: it stands where imuSteps start and the filter's record up to the update
+  /// is exact (preExact), including any optional linear step composed before the update. Until endScanUpdate()
+  /// the companion carries out nothing.
+  void beginScanUpdate(FrontendMeasurement & measurement,
+                       const fe::ScanImuCompound & imuSteps,
+                       bool preExact,
+                       const PublishedCovarianceSteps::Covariance * preTrans = nullptr,
+                       const PublishedCovarianceSteps::Sensitivity * preTheta = nullptr);
   void endScanUpdate(FrontendMeasurement & measurement);
   void afterPublished(const FrontendMeasurement & measurement, PublishedWitnessScan scan, bool debug);
 #ifdef FASTLIO_TEST_HOOKS
@@ -207,5 +217,6 @@ private:
   // The scan whose seed the companion started from: its published feed brings only what followed the seed.
   std::uint64_t seededScanSeq_ = 0;
   bool seededScan_ = false;
+  bool fixedExtrinsicLedgerPresent_ = false;
 };
 }  // namespace fast_lio

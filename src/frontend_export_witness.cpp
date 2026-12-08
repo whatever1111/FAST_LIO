@@ -33,6 +33,15 @@ std::uint64_t onlineProducerBootId()
   const std::uint64_t id = (static_cast<std::uint64_t>(std::random_device{}()) << kHalfWidth) ^ bootNs;
   return id > kOfflineProducerBootId ? id : kOfflineProducerBootId + 1;
 }
+
+// A transition over the filter's error state as the companion takes it over its live state.
+template<typename Derived>
+fe::LiveStateMatrix liveTransition(const Eigen::MatrixBase<Derived> & filter)
+{
+  fe::LiveStateMatrix live = exportLiveBlock(filter);
+  live(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
+  return live;
+}
 }  // namespace
 
 bool offlineStepRequested()
@@ -49,22 +58,46 @@ fe::CompanionConfig exportCompanionConfig(const ExportProducerSetup & setup, con
   config.clockDomain = setup.clockDomain;
   config.liveSourcesWitnessed = !setup.extrinsicEstimated;
   config.bodyFrameAttitudeError = true;  // as exportPoseJacobian() reads the filter's attitude error
-  if (!setup.fixedExtrinsicLedger.present)
-    return config;
   fe::Hash256 digest{};
-  if (!fe::parseHash256Hex(setup.fixedExtrinsicLedger.refTag, digest))
+  if (setup.fixedExtrinsicLedger.present && !fe::parseHash256Hex(setup.fixedExtrinsicLedger.refTag, digest))
     throw std::invalid_argument("fe_calibration_ledger.ref_tag must be 64 hex digits");
-  config.thetaLayout = fe::makeFixedExtrinsicThetaLayout(digest, false, fe::SourceRelationship::kKnown);
+  if (setup.extrinsicEstimated)
+    return config;
+
+  fe::ThetaColumnGroup extrinsic;
+  extrinsic.kind = fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic;
+  extrinsic.headIndex = kPrimaryHeadIndex;
+  extrinsic.colOffset = 0;
+  extrinsic.colDim = static_cast<std::uint16_t>(fe::kPoseTangentDim);
+  extrinsic.calibrationRef = setup.fixedExtrinsicLedger.present
+                               ? fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic, digest)
+                               : fe::makeUnconfiguredLidarCalibrationRef(fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic);
+  extrinsic.relationship = fe::SourceRelationship::kKnown;
+  config.thetaLayout.push_back(extrinsic);
+
   // The scan's stamp, and every point's, moves with the head's time offset.
   fe::ThetaColumnGroup timeOffset;
   timeOffset.kind = fe::ThetaGroupKind::kHeadTimeOffset;
   timeOffset.headIndex = kPrimaryHeadIndex;
   timeOffset.colOffset = static_cast<std::uint16_t>(kTimeOffsetThetaCol);
   timeOffset.colDim = 1;
-  timeOffset.calibrationRef = fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset, digest);
+  timeOffset.calibrationRef = setup.fixedExtrinsicLedger.present
+                                ? fe::makeLedgerCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset, digest)
+                                : fe::makeUnconfiguredLidarCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset);
   timeOffset.relationship = fe::SourceRelationship::kKnown;
   config.thetaLayout.push_back(timeOffset);
-  config.thetaCols = static_cast<std::uint16_t>(kLedgerThetaCols);
+
+  // The wheel odometer's standardized rigid extrinsic (lever arm, then mounting rotation), weighed by unit I_6.
+  fe::ThetaColumnGroup wheelRigid;
+  wheelRigid.kind = fe::ThetaGroupKind::kWheelRigidExtrinsic;
+  wheelRigid.headIndex = 0;
+  wheelRigid.colOffset = static_cast<std::uint16_t>(kWheelRigidThetaOffset);
+  wheelRigid.colDim = static_cast<std::uint16_t>(kWheelRigidThetaCols);
+  wheelRigid.calibrationRef = fe::makeUnitWheelCalibrationRef();
+  wheelRigid.relationship = fe::SourceRelationship::kKnown;
+  config.thetaLayout.push_back(wheelRigid);
+
+  config.thetaCols = static_cast<std::uint16_t>(kConsiderThetaCols);
   return config;
 }
 
@@ -74,6 +107,7 @@ FrontendExportCompanionHost::~FrontendExportCompanionHost() = default;
 void FrontendExportCompanionHost::startProducer(rclcpp::Node & node, const ExportProducerSetup & setup)
 {
   fe::CompanionConfig config = exportCompanionConfig(setup, kfMgr_.config());
+  fixedExtrinsicLedgerPresent_ = setup.fixedExtrinsicLedger.present && !setup.extrinsicEstimated;
   const std::uint64_t bootId = setup.offlineStep ? kOfflineProducerBootId : onlineProducerBootId();
   worker_ = std::make_unique<CompanionAsyncWorker>();
   if (setup.clockDomain.empty()) {
@@ -94,19 +128,28 @@ void FrontendExportCompanionHost::startProducer(rclcpp::Node & node, const Expor
 
 void FrontendExportCompanionHost::beginScanUpdate(FrontendMeasurement & measurement,
                                                   const fe::ScanImuCompound & imuSteps,
-                                                  bool filterUntouched)
+                                                  bool preExact,
+                                                  const PublishedCovarianceSteps::Covariance * preTrans,
+                                                  const PublishedCovarianceSteps::Sensitivity * preTheta)
 {
   if (!worker_ || !worker_->config().liveSourcesWitnessed)
     return;
   *scanBorrow_ = worker_->acquireScanBorrow();
   const fe::FixedMapSkfCompanion * companion = scanBorrow_->companion();
-  if (!filterUntouched || companion == nullptr || imuSteps.substeps.empty() ||
+  if (!preExact || companion == nullptr || imuSteps.substeps.empty() ||
       imuSteps.tStartNs != companion->liveStateStampNs())
     return;
   fe::LiveStateMatrix transition = imuSteps.substeps.front().phiStep;
   for (std::size_t step = 1; step < imuSteps.substeps.size(); ++step)
     transition = (imuSteps.substeps[step].phiStep * transition).eval();
-  measurement.lendKeyframes(companion, transition);
+  if (preTrans != nullptr)
+    transition = (liveTransition(*preTrans) * transition).eval();
+  if (preTheta != nullptr) {
+    const fe::LiveThetaMatrix preLiveTheta = exportLiveTheta(*preTheta);
+    measurement.lendKeyframes(companion, transition, &preLiveTheta);
+  } else {
+    measurement.lendKeyframes(companion, transition);
+  }
 }
 
 void FrontendExportCompanionHost::endScanUpdate(FrontendMeasurement & measurement)
@@ -159,15 +202,6 @@ CalibrationPoseMatrix publishedCalibrationAsPoseError(const Eigen::Quaterniond &
                                 filter.velocityOdom,
                                 filter.angularVelocityBody);
 }
-
-// A transition over the filter's error state as the companion takes it over its live state.
-template<typename Derived>
-fe::LiveStateMatrix liveTransition(const Eigen::MatrixBase<Derived> & filter)
-{
-  fe::LiveStateMatrix live = exportLiveBlock(filter);
-  live(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
-  return live;
-}
 }  // namespace
 
 // The filter's state a feed stands at: the endpoint a consumer is given, how the live state moves it, the
@@ -179,16 +213,14 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
                                             const Eigen::Vector3d & posOdom,
                                             const PublishedFilterState & filter) const
 {
+  const int thetaCols = worker_->config().thetaCols;
   feed.endpoint.stamp.clockDomain = clockDomain_;
   feed.endpoint.stamp.clockEpoch = worker_->config().clockEpoch;
   feed.endpoint.stamp.ns = exportStampNs(stampSec);
-  if (worker_->config().thetaCols == kLedgerThetaCols) {
+  if (thetaCols == kConsiderThetaCols) {
     feed.calibrationUnknown = filter.calibrationHistory == nullptr;
-    if (filter.calibrationHistory) {
-      feed.resetJL.setZero(fe::kLiveDimStage2MainPose, kLedgerThetaCols);
-      for (std::size_t i = 0; i < kExportLiveFromFilter.size(); ++i)
-        feed.resetJL.row(i) = filter.calibrationHistory->row(kExportLiveFromFilter[i]);
-    }
+    if (filter.calibrationHistory != nullptr)
+      feed.resetJL = exportLiveTheta(*filter.calibrationHistory);
   }
   feed.endpoint.pOdomBase = posOdom;
   feed.endpoint.qOdomBase = filter.rotationOdom;
@@ -201,8 +233,8 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
   write.positionOdom = posOdom;
   write.rotationOdom = filter.rotationOdom;
   write.fWriteClone = feed.fBase;
-  write.lWriteTheta.setZero(fe::kPoseTangentDim, worker_->config().thetaCols);
-  if (write.lWriteTheta.cols() == kLedgerThetaCols) {
+  feed.prepareWriteTheta(thetaCols);
+  if (thetaCols == kConsiderThetaCols && fixedExtrinsicLedgerPresent_) {
     write.lWriteTheta.leftCols<fe::kPoseTangentDim>() =
       feed.fBase.leftCols<fe::kPoseTangentDim>() *
       publishedCalibrationAsPoseError(filter.rotationOdom, filter).leftCols<fe::kPoseTangentDim>();
@@ -211,22 +243,31 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
   write.useCompanionRelCovForRevisit = false;
 }
 
-// The filter's update of the scan and what followed it, over the companion's live state. The update's gain on
-// the pose is also its gain on the equivalent pose errors of the extrinsic and of the time offset.
+// The filter's update of the scan and what preceded or followed it, over the companion's live state. The update's
+// gain on the pose is also its gain on the equivalent pose errors of the extrinsic and of the time offset.
 void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
                                                   const FrontendMeasurement & measurement,
                                                   const PublishedFilterState & filter) const
 {
   const PublishedCovarianceSteps & steps = filter.steps;
   const int thetaCols = worker_->config().thetaCols;
+  feed.hasPreStep = steps.preTransition != nullptr && steps.preNoise != nullptr && !feed.afterSeed;
+  if (feed.hasPreStep) {
+    feed.preTransition = liveTransition(*steps.preTransition);
+    feed.preNoise = exportLiveBlock(*steps.preNoise);
+    if (thetaCols == kConsiderThetaCols && steps.preTheta != nullptr)
+      feed.preTheta = exportLiveTheta(*steps.preTheta);
+    else
+      feed.preTheta.setZero(fe::kLiveDimStage2MainPose, thetaCols);
+  }
   feed.hasPostStep = steps.postTransition != nullptr && steps.postNoise != nullptr;
   if (feed.hasPostStep) {
     feed.postTransition = liveTransition(*steps.postTransition);
     feed.postNoise = exportLiveBlock(*steps.postNoise);
-    feed.postTheta.setZero(fe::kLiveDimStage2MainPose, thetaCols);
-    if (thetaCols == kLedgerThetaCols && measurement.postCalibration())
-      for (std::size_t i = 0; i < kExportLiveFromFilter.size(); ++i)
-        feed.postTheta.row(i) = measurement.postCalibration()->row(kExportLiveFromFilter[i]);
+    if (thetaCols == kConsiderThetaCols && steps.postTheta != nullptr)
+      feed.postTheta = exportLiveTheta(*steps.postTheta);
+    else
+      feed.postTheta.setZero(fe::kLiveDimStage2MainPose, thetaCols);
   }
   feed.hasLidarUpdate = steps.lidarUpdate != nullptr && !feed.afterSeed;
   if (!feed.hasLidarUpdate)
@@ -237,17 +278,19 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
   witness.qKTop18 = exportLiveBlock(update.qKTop18);
   witness.hitSlots = measurement.poseEquations()->hit_slots;
   feed.prepareWitnessGain(witness.hitSlots.size());
-  witness.cThetaTop18.setZero(fe::kLiveUpdateDim, thetaCols);
-  // The calibration's pose sensitivity the update's gain considered, where it considered one.
-  const CalibrationPoseMatrix calibration =
-    measurement.calibrationConsidered() ? measurement.calibrationPoseSensitivity()
-                                        : publishedCalibrationAsPoseError(measurement.linearizationRotation(), filter);
-  const Eigen::Matrix<double, kExportFilterDim, kLedgerThetaCols> onCalibration = update.resetGain * calibration;
+  feed.prepareWitnessTheta(thetaCols);
   for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row) {
     witness.wTop18.row(static_cast<Eigen::Index>(row)) =
       update.wTop18.row(kExportLiveFromFilter[row]).head(witness.wTop18.cols());
-    if (thetaCols == kLedgerThetaCols)
-      witness.cThetaTop18.row(static_cast<Eigen::Index>(row)) = onCalibration.row(kExportLiveFromFilter[row]);
+  }
+  if (thetaCols == kConsiderThetaCols && fixedExtrinsicLedgerPresent_) {
+    // The calibration's pose sensitivity the update's gain considered, where it considered one.
+    const CalibrationPoseMatrix calibration =
+      measurement.calibrationConsidered()
+        ? measurement.calibrationPoseSensitivity()
+        : publishedCalibrationAsPoseError(measurement.linearizationRotation(), filter);
+    const Eigen::Matrix<double, kExportFilterDim, kLidarLedgerThetaCols> onCalibration = update.resetGain * calibration;
+    witness.cThetaTop18.leftCols<kLidarLedgerThetaCols>() = exportLiveTheta(onCalibration);
   }
   witness.unanchoredRows = measurement.unanchoredRows();
   witness.degraded = filter.degraded;

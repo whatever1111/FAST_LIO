@@ -219,6 +219,8 @@ struct MeasurementClusters
   // scan's state to this scan's prior. Null: no row has a keyframe.
   const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion = nullptr;
   lio_slam_core::fe_export_v2::LiveStateMatrix scan_transition;
+  lio_slam_core::fe_export_v2::LiveThetaMatrix pre_theta;
+  bool has_pre_theta = false;
   // The attitude the last evaluation's rows were linearised at.
   Eigen::Quaterniond linearization_rot = Eigen::Quaterniond::Identity();
 };
@@ -260,21 +262,22 @@ public:
                 const MeasurementOutputs & outputs);
 
   /// The evaluations from here on name each row's keyframe in this companion, whose covariance scanTransition
-  /// carries to the filter's prior; null ends the loan, and no row has a keyframe. Nothing read from an earlier
-  /// loan is kept.
+  /// (and optional pre-update parameter increment preTheta) carries to the filter's prior; null ends the loan,
+  /// and no row has a keyframe. Nothing read from an earlier loan is kept.
   void lendKeyframes(const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion,
-                     const lio_slam_core::fe_export_v2::LiveStateMatrix & scanTransition)
+                     const lio_slam_core::fe_export_v2::LiveStateMatrix & scanTransition,
+                     const lio_slam_core::fe_export_v2::LiveThetaMatrix * preTheta = nullptr)
   {
     clusters_.companion = companion;
     clusters_.scan_transition = scanTransition;
+    clusters_.has_pre_theta = preTheta != nullptr && preTheta->size() > 0;
+    if (clusters_.has_pre_theta)
+      clusters_.pre_theta = *preTheta;
     forgetKeyframeReads();
   }
 
   const MeasurementTelemetry & telemetry() const { return telemetry_; }
   void setDeskewUpdate(lio_slam_core::LidarDeskewUpdate * scan) { clusters_.keyframes.deskew = scan; }
-  using PostCalibration = Eigen::Matrix<double, 23, 7>;
-  void setPostCalibration(const PostCalibration * sensitivity) { post_calibration_ = sensitivity; }
-  const PostCalibration * postCalibration() const { return post_calibration_; }
   /// Each point's neighbours from its last search, for the map update.
   const std::vector<PointVector> & nearestPoints() const { return scratch_.Nearest_Points; }
   fast_lio::MapIdentityStatus identityStatus() const { return scratch_.identity_status; }
@@ -314,7 +317,6 @@ public:
   std::size_t committedEffectiveRows(std::uint32_t mapGeneration) const;
 
 private:
-  const PostCalibration * post_calibration_ = nullptr;
   // Reduces the rows to the normal equations of their clusters, with the pose error they all share in them
   // (scan_coherent_pose_noise.hpp; 6x6, position then the attitude in the body frame). end_rate is the body's
   // rate at the scan's end, which a time offset of the head moves the scan by.
@@ -322,7 +324,8 @@ private:
                         esekfom::dyn_share_datastruct<double> & data,
                         int rows,
                         const Eigen::Matrix<double, 6, 6> & shared_pose_error,
-                        const Eigen::Vector3d & end_rate);
+                        const Eigen::Vector3d & end_rate,
+                        double scan_duration);
   // Drops what the evaluations kept of the companion's keyframes, of the points' neighbours and of the pose the
   // update started from.
   void forgetKeyframeReads()

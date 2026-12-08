@@ -1695,4 +1695,35 @@ TEST(FrontendParameterContract, WheelVarianceTopic)
   EXPECT_EQ(effectiveValue(record, "wheel_odom_en"), "1");
 }
 
+TEST(FrontendParameterContract, FeExportResetSigmasFailClosedWhenNonPositive)
+{
+  const auto checkRejected =
+    [](const std::string & name, const std::string & key, const std::vector<rclcpp::Parameter> & overrides) {
+      ParameterCase c = overridesCase(name, Expect::kRejected);
+      for (const auto & parameter : overrides)
+        setOverride(c, parameter);
+      const auto res = runInChild([&c] { return recordCase(c); });
+      ASSERT_TRUE(res.ok()) << res.describe();
+      expectRefused(res.record, key);
+    };
+  checkRejected(
+    "negative_zupt_vel_reset_sigma", "zupt_vel_reset_sigma", {rclcpp::Parameter("zupt_vel_reset_sigma", -0.05)});
+  checkRejected(
+    "negative_guard_vel_reset_sigma", "guard_vel_reset_sigma", {rclcpp::Parameter("guard_vel_reset_sigma", -0.5)});
+  checkRejected("fe_export_zero_zupt_vel_reset_sigma",
+                "zupt_vel_reset_sigma",
+                {rclcpp::Parameter("publish.frontend_observation", true),
+                 rclcpp::Parameter("publish.frontend_clock_domain", std::string("fixture")),
+                 rclcpp::Parameter("guard_hole_en", true),
+                 rclcpp::Parameter("guard_vel_reset_sigma", 0.5),
+                 rclcpp::Parameter("zupt_vel_reset_sigma", 0.0)});
+  checkRejected("fe_export_zero_guard_vel_reset_sigma",
+                "guard_vel_reset_sigma",
+                {rclcpp::Parameter("publish.frontend_observation", true),
+                 rclcpp::Parameter("publish.frontend_clock_domain", std::string("fixture")),
+                 rclcpp::Parameter("guard_hole_en", true),
+                 rclcpp::Parameter("zupt_vel_reset_sigma", 0.05),
+                 rclcpp::Parameter("guard_vel_reset_sigma", 0.0)});
+}
+
 }  // namespace

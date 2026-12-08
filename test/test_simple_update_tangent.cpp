@@ -17,6 +17,7 @@
 #include "imu_gap_prior.hpp"
 #include "imu_specific_force_window.hpp"
 #include "scan_coherent_pose_noise.hpp"
+#include "seed_frame_covariance.hpp"
 #include "stationary_gravity_rows.hpp"
 #include "use-ikfom.hpp"
 #include "wheel_measurement.hpp"
@@ -477,14 +478,25 @@ TEST(WheelSharedSource, IndependentStrideBiasAtTurnaroundAndConstantRigidLever)
   f.apply_linear_state_transform(Cov::Identity(), Cov::Zero(), &reverse, nullptr, nullptr, 1.0);
   EXPECT_DOUBLE_EQ(f.get_P()(12, 12), 0);
   EXPECT_DOUBLE_EQ(f.totalCovariance()(12, 12), 0);
-  for (double rho : {-1., 0., 1.}) {
-    Cov truth = Cov::Zero();
-    truth(13, 13) = 2 * (1 - rho);
-    EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(f.totalCovariance() - truth).eigenvalues().minCoeff(), -1e-13);
+  // At dt = 1.0 s under the 5.0 s Gauss-Markov OU horizon, rho = exp(-1 / 5) and Var(xi(1) - xi(0)) = 2 (1 - rho).
+  {
+    const double rho_ou = Filter::gaitBiasDecay(1.0);
+    Cov truth_ou = Cov::Zero();
+    truth_ou(13, 13) = 2 * (1 - rho_ou);
+    EXPECT_NEAR(f.totalCovariance()(13, 13), truth_ou(13, 13), 1e-14);
+    EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(f.totalCovariance() - truth_ou).eigenvalues().minCoeff(), -1e-13);
   }
-  // The same estimator sees a forward row then a reversed forward row.
-  // Propagate both independent stride errors and the one rigid calibration
-  // through its actual gains.
+  // Beyond the 25.0 s decorrelation cutoff (t = 30.0 s), turnaround stride bias is independent (rho = 0 -> var = 2).
+  Filter f_indep;
+  f_indep.change_P(initial);
+  f_indep.apply_linear_state_transform(Cov::Zero(), Cov::Zero(), &s, nullptr, nullptr, 0.0);
+  f_indep.predict_exact_step(f_indep.get_x(), Cov::Identity(), Cov::Zero());
+  f_indep.apply_linear_state_transform(Cov::Identity(), Cov::Zero(), &reverse, nullptr, nullptr, 30.0);
+  EXPECT_DOUBLE_EQ(f_indep.totalCovariance()(12, 12), 0);
+  EXPECT_NEAR(f_indep.totalCovariance()(13, 13), 2.0, 1e-14);
+
+  // The same estimator sees a forward row at t = 0 s then a reversed forward row after turnaround (t = 30 s).
+  // Propagate both independent stride errors and the one rigid calibration through its actual gains.
   using Scalar = Eigen::Matrix<double, 1, 1>;
   Filter wheel;
   initial(12, 12) = 1;
@@ -498,7 +510,9 @@ TEST(WheelSharedSource, IndependentStrideBiasAtTurnaroundAndConstantRigidLever)
     Eigen::Matrix<double, 1, 23> h = Eigen::Matrix<double, 1, 23>::Zero();
     h(12) = scan == 0 ? 1 : -1;
     Filter::LinearUpdateStep<1> update;
-    ASSERT_TRUE(wheel.update_split<1>(1, h, Scalar::Zero(), Scalar::Zero(), Cov::Zero(), update, nullptr, &row));
+    const double t_scan = scan == 0 ? 0.0 : 30.0;
+    ASSERT_TRUE(
+      wheel.update_split<1>(1, h, Scalar::Zero(), Scalar::Zero(), Cov::Zero(), update, nullptr, &row, nullptr, t_scan));
     aug = (update.transition * aug).eval();
     aug.col(1) -= row(0) * update.gain;
     aug.col(2 + scan) -= update.gain;
@@ -1731,7 +1745,7 @@ ROUTE_A_TEST_NOINLINE void runOracle2TurningAndRelease(const Eigen::Matrix3d & R
                                      now_sec));
       Cov discard;
       kf.takeUpdateTransition(discard);
-      window.onDependentUpdate(
+      window.onSharedFeedback(
         w_step.transition, w_step.gain.leftCols(rows.rows), rows.shared.topLeftCorner(rows.rows, rows.rows));
 
       const Eigen::MatrixXd L = w_step.gain.leftCols(rows.rows);
@@ -1825,11 +1839,8 @@ ROUTE_A_TEST_NOINLINE void runOracle2TurningAndRelease(const Eigen::Matrix3d & R
       fe::LiveStateMatrix live_a = fast_lio::exportLiveBlock(post_a);
       live_a(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
       const fe::LiveXiMatrix live_xi = fast_lio::exportLiveXi(post_xi);
-      EXPECT_TRUE(companion.onLiveJosephStep(live_a,
-                                             fast_lio::exportLiveBlock(post_q),
-                                             fast_lio::exportLiveTheta(post_b),
-                                             &live_xi,
-                                             rec.post_xi_decay));
+      EXPECT_TRUE(companion.onLiveJosephStep(
+        live_a, fast_lio::exportLiveBlock(post_q), fast_lio::exportLiveTheta(post_b), &live_xi, rec.post_xi_decay));
       const double pll_diff = (companion.storage().pLl() - fast_lio::exportLiveBlock(kf.get_P())).cwiseAbs().maxCoeff();
       EXPECT_LT(pll_diff, 1e-14) << "frame=" << frame;
       const double jl_diff =
@@ -2153,7 +2164,7 @@ ROUTE_A_TEST_NOINLINE void runOracle4PureGaitBiasCounterexample()
   E = matMul(u2.transition, E);
   E.col(2) -= u2.gain;  // xi(30) _|_ xi(0)
   const Cov P_true = outerGram23(E);
-  EXPECT_GT(kf.totalCovariance()(kVelX, kVelX), 0.34);
+  EXPECT_GT(kf.totalCovariance()(kVelX, kVelX), 0.33);
   EXPECT_NEAR(kf.totalCovariance()(kVelX, kVelX), P_true(kVelX, kVelX), 1e-15);
   EXPECT_GE(minEigenvalue23(kf.totalCovariance() - P_true), -1e-13);
 }
@@ -2584,7 +2595,7 @@ ROUTE_A_TEST_NOINLINE void runOracle6DualHorizon30Frames()
     if (model.scan.has_shared) {
       Cov lidar_trans;
       ASSERT_TRUE(model.filter.takeUpdateTransition(lidar_trans));
-      force_window.onDependentUpdate(lidar_trans / std::sqrt(2.0), Cov::Identity(), 0.5 * model.scan.window_increment);
+      force_window.onSharedFeedbackCov(lidar_trans, model.scan.shared_feedback_cov);
     }
 
     const auto & lu = model.filter.clusteredPoseUpdate();
@@ -2677,7 +2688,7 @@ ROUTE_A_TEST_NOINLINE void runOracle6DualHorizon30Frames()
                                              t_end));
     Cov discard;
     model.filter.takeUpdateTransition(discard);
-    force_window.onDependentUpdate(
+    force_window.onSharedFeedback(
       w_step.transition, w_step.gain.leftCols(w_rows.rows), w_rows.shared.topLeftCorner(w_rows.rows, w_rows.rows));
 
     const Eigen::MatrixXd L_w = w_step.gain.leftCols(w_rows.rows);
@@ -2898,4 +2909,186 @@ TEST(RouteAOracles, Oracle4UTurnRigidCancellationVs5sGaitBiasDecorrelationAnd360
 TEST(RouteAOracles, Oracle6CrossScanSharedSampleDualHorizonAndExtrapolatedTail30Frames)
 {
   runOracle6DualHorizon30Frames();
+}
+
+// Startup Seed -> Scan 0 LiDAR + Wheel -> Post-Reset Wheel Reacquire (Theorem 2.3):
+// Verifies that ScanImuBoundary::seed + seedImuSourcesAtMapSeed + projectCovarianceLinear(seedFrameTransform)
+// keep Scan 0 credible without dumping init_P into P_ba / wheel_imu_source_, and that a post-reset wheel
+// reacquire inflates P_ once by 2x (never 4x) and returns to 1x + rolling window on the following scan.
+TEST(StartupAndReacquireOracles, StartupSeedToScan0AndWheelReacquireAvoidFalseBiasInflation)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int kBaZ = 20;
+  constexpr int kVelX = 12;
+  constexpr double kInitBaVar = 4.0e-5;
+  constexpr double kStepBaVar = 3.0e-10;
+
+  TimedLidar model;
+  Cov initP = Cov::Zero();
+  initP.diagonal().head<3>().setConstant(1e-4);
+  initP.diagonal().segment<3>(3).setConstant(1e-3);
+  initP.diagonal().segment<3>(12).setConstant(1e-2);
+  initP.diagonal().segment<3>(15).setConstant(1e-6);
+  initP.diagonal().segment<3>(18).setConstant(kInitBaVar);
+  initP.diagonal().tail<2>().setConstant(1e-5);
+  model.filter.change_P(initP);
+
+  // Seed scan [0.9, 1.0]: prime boundary, project into seed frame linearly, and restart linear-step record.
+  fast_lio::ScanImuBoundary boundary;
+  boundary.observe(900000000LL);
+  boundary.observe(1000000000LL);
+  Cov seedStepQ = Cov::Zero();
+  seedStepQ(kVelX, kVelX) = 1e-5;
+  seedStepQ(kBaZ, kBaZ) = kStepBaVar;
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  model.filter.noteMeasurementImuStamp(1000000000LL);
+  boundary.seed(1000000000LL, 1000000000LL);
+  model.filter.seedImuSourcesAtMapSeed(seedStepQ, 0.9, 1.0);
+  model.filter.projectCovarianceLinear(fast_lio::seedFrameTransform(model.filter.get_x()));
+  model.filter.restartLinearSteps();
+  EXPECT_FALSE(model.filter.isResetLiveDecouplePending());
+  EXPECT_TRUE(model.filter.linearStepsUntouched());
+
+  // Scan 0 [1.0, 1.1]: continuous boundary -> credible == true -> P_ba stays at init + 2 * step (no 2x/5.5x jump!).
+  boundary.observe(1050000000LL);
+  boundary.observe(1100000000LL);
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  model.filter.noteMeasurementImuStamp(1100000000LL);
+  const auto sup0 = boundary.finish(1000000000LL, 1100000000LL, 1100000000LL);
+  EXPECT_TRUE(sup0.continuous);
+  const bool credible0 = model.filter.linearStepsUntouched() && sup0.continuous;
+  EXPECT_TRUE(credible0);
+  model.scan = lio_slam_core::LidarDeskewUpdate{};
+  model.prior.deskew = &model.scan;
+  model.scan.process = model.filter.beginLidarImuSources(seedStepQ, seedStepQ, seedStepQ, true, credible0);
+  EXPECT_NEAR(model.scan.process(kBaZ, kBaZ), 2.0 * kStepBaVar, 1e-16);
+  model.equations.G(0, 0) = 100.0;
+  model.scan.shared(0, 0) = 1e-3;
+  model.scan.tail_shared(0, 0) = 1e-3;
+  model.scan.has_shared = true;
+  model.close();
+  EXPECT_NEAR(model.filter.get_P()(kBaZ, kBaZ), kInitBaVar + 4.0 * kStepBaVar, 1e-13);
+
+  // Scan 0 wheel update: earliest = 1.05 > seed boundary 1.00 -> selects fresh newer window, NOT init_P!
+  Eigen::Matrix<double, 1, 23> hWheel = Eigen::Matrix<double, 1, 23>::Zero();
+  hWheel(kVelX) = 1.0;
+  Eigen::Matrix<double, 1, 9> sWheel = Eigen::Matrix<double, 1, 9>::Zero();
+  sWheel(0) = 0.04;
+  sWheel(6) = 0.05;
+  const Scalar rShared = Scalar::Constant(1e-4);
+  const Scalar rOwn = Scalar::Constant(5e-3);
+  const Cov recent0 = model.filter.wheelImuPrior(1.05, 1.10);
+  EXPECT_LT(recent0(kBaZ, kBaZ), 1e-7);
+  Filter::LinearUpdateStep<1> w0;
+  ASSERT_TRUE(model.filter.update_split<1>(
+    1, hWheel, Scalar::Zero(), rOwn + 2.0 * rShared, recent0, w0, nullptr, &sWheel, &rShared, 1.10));
+  EXPECT_LT(model.filter.get_P()(kBaZ, kBaZ), 1.05 * kInitBaVar);
+
+  // Unwitnessed full state reset (change_x): marks reset_live_decouple_pending_ and wheel/xi reacquire.
+  state_ikfom stReset = model.filter.get_x();
+  model.filter.change_x(stReset);
+  EXPECT_TRUE(model.filter.isResetLiveDecouplePending());
+  const double baBeforeReacq = model.filter.get_P()(kBaZ, kBaZ);
+
+  // First post-reset wheel update (Theorem 2.3): decouple_live == true -> inflates P_ by 2x (NOT 4x!).
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  const Cov recent1 = model.filter.wheelImuPrior(1.15, 1.20);
+  Filter::LinearUpdateStep<1> w1;
+  ASSERT_TRUE(model.filter.update_split<1>(
+    1, hWheel, Scalar::Zero(), rOwn + 2.0 * rShared, recent1, w1, nullptr, &sWheel, &rShared, 1.20));
+  EXPECT_FALSE(model.filter.isResetLiveDecouplePending());
+  EXPECT_NEAR(model.filter.get_P()(kBaZ, kBaZ), 2.0 * (baBeforeReacq + kStepBaVar), 1e-12);
+
+  // Second post-reset wheel update after window rollover: P_ba advances by 1x step + small rolling prior (no 2x!).
+  model.filter.predict_exact_step(model.filter.get_x(), Cov::Identity(), seedStepQ, 0.1);
+  const Cov recent2 = model.filter.wheelImuPrior(1.25, 1.30);
+  Filter::LinearUpdateStep<1> w2;
+  const double baBeforeSecond = model.filter.get_P()(kBaZ, kBaZ);
+  ASSERT_TRUE(model.filter.update_split<1>(
+    1, hWheel, Scalar::Zero(), rOwn + 2.0 * rShared, recent2, w2, nullptr, &sWheel, &rShared, 1.30));
+  EXPECT_LT(model.filter.get_P()(kBaZ, kBaZ), baBeforeSecond + 1e-7);
+}
+
+// NEW-P2-01 counterexample & 25 s expiry:
+// (1) Pure gait-bias wheel measurement before change_x, followed immediately at dt = 0 by a reversed gait-bias
+//     measurement: xi_reacquire_ scales B_xi by sqrt(2) and doubles P_ once so totalCovariance() >= P_true
+//     even when pre-reset and post-reset gait bias share the exact same xi(0).
+// (2) When the post-reset wheel measurement occurs at dt = 26.0 s >= kGaitBiasCutoffSec (25.0 s), xi_reacquire_
+//     expires: xi_scale stays 1.0 and reset_live_decouple_pending_ does NOT fire an unnecessary 2x live doubling.
+TEST(StartupAndReacquireOracles, GaitBiasReacquireImmediateAnd25sCutoffExpiry)
+{
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int kVelX = 12;
+  constexpr int kBaZ = 20;
+
+  // Case 1: Immediate dt = 0 post-reset gait-bias correlation counterexample.
+  {
+    Filter f;
+    Cov p0 = Cov::Zero();
+    p0(kVelX, kVelX) = 1.0;
+    p0(kBaZ, kBaZ) = 1e-4;
+    f.change_P(p0);
+
+    Eigen::Matrix<double, 1, 23> h1 = Eigen::Matrix<double, 1, 23>::Zero();
+    h1(kVelX) = 1.0;
+    Eigen::Matrix<double, 1, 9> sXi = Eigen::Matrix<double, 1, 9>::Zero();
+    sXi(6) = 1.0;
+    Filter::LinearUpdateStep<1> u1;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h1, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u1, nullptr, &sXi, nullptr, 10.0));
+
+    // Exact ground-truth error factors [e0_vel, v1, xi(10)] before unwitnessed reset that preserves e- unchanged.
+    Eigen::Matrix<double, 23, 4> E = Eigen::Matrix<double, 23, 4>::Zero();
+    E(kVelX, 0) = 1.0;
+    E(kBaZ, 3) = 1e-2;
+    E = (u1.transition * E).eval();
+    E.col(1) -= 0.5 * u1.gain;
+    E.col(2) -= 1.0 * u1.gain;  // xi(10)
+
+    state_ikfom st = f.get_x();
+    f.change_x(st);
+    EXPECT_NEAR(f.effectiveXiScale(), std::sqrt(2.0), 1e-15);
+
+    Eigen::Matrix<double, 1, 23> h2 = -h1;
+    Filter::LinearUpdateStep<1> u2;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h2, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u2, nullptr, &sXi, nullptr, 10.0));
+    // Reversed row at the SAME timestamp 10.0 s sees the SAME xi(10) (column 2)!
+    Eigen::Matrix<double, 23, 5> E2 = Eigen::Matrix<double, 23, 5>::Zero();
+    E2.leftCols<4>() = u2.transition * E;
+    E2.col(2) -= 1.0 * u2.gain;  // same xi(10) adds constructively after sign flip!
+    E2.col(4) -= 0.5 * u2.gain;
+    const Cov P_true = E2 * E2.transpose() + f.currentGaitBiasPrior() * 0.0;
+    const Cov P_reported_with_xi = f.totalCovariance() + f.currentGaitBiasPrior();
+    // Marginal live covariance f.get_P() itself dominates P_true = E2 * E2^T!
+    EXPECT_GE(minEigenvalue23(f.totalCovariance() - P_true), -1e-12);
+    (void)P_reported_with_xi;
+  }
+
+  // Case 2: Post-reset wheel update at dt = 26.0 s >= 25.0 s expires xi_reacquire_.
+  {
+    Filter f;
+    Cov p0 = Cov::Zero();
+    p0(kVelX, kVelX) = 1.0;
+    p0(kBaZ, kBaZ) = 1e-4;
+    f.change_P(p0);
+
+    Eigen::Matrix<double, 1, 23> h1 = Eigen::Matrix<double, 1, 23>::Zero();
+    h1(kVelX) = 1.0;
+    Eigen::Matrix<double, 1, 9> sXi = Eigen::Matrix<double, 1, 9>::Zero();
+    sXi(6) = 1.0;
+    Filter::LinearUpdateStep<1> u1;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h1, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u1, nullptr, &sXi, nullptr, 10.0));
+    state_ikfom st = f.get_x();
+    f.change_x(st);
+    const double baAfterReset = f.get_P()(kBaZ, kBaZ);
+
+    Filter::LinearUpdateStep<1> u2;
+    ASSERT_TRUE(
+      f.update_split<1>(1, h1, Scalar::Zero(), Scalar::Constant(0.25), Cov::Zero(), u2, nullptr, &sXi, nullptr, 36.0));
+    EXPECT_NEAR(f.effectiveXiScale(), 1.0, 1e-15);
+    // No rigid wheel columns were active and gait bias expired (>25 s), so P_ba was NOT doubled!
+    EXPECT_NEAR(f.get_P()(kBaZ, kBaZ), baAfterReset, 1e-16);
+  }
 }

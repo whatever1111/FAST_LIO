@@ -150,8 +150,13 @@ struct CompanionFeed
   fe::LiveXiMatrix resetML;
   bool hasResetML = false;
   bool calibrationUnknown = false;
+  double lidarThetaScale = 1.0;
+  double wheelThetaScale = 1.0;
+  double xiScale = 1.0;
+  bool liveResetAlreadyDoubled = false;
   // Only a producer that witnesses every measurement update of the main filter feeds them.
   bool hasPreStep = false;
+  bool preDecoupledLivePrior = false;
   fe::LiveStateMatrix preTransition;
   fe::LiveStateMatrix preNoise;
   fe::LiveThetaMatrix preTheta;
@@ -195,6 +200,7 @@ struct CompanionFeed
   // What the main filter did to its covariance after that update, composed into one step P = A P A^T + Q;
   // postTheta is its part in the live state's sensitivity to the parameters.
   bool hasPostStep = false;
+  bool postDecoupledLivePrior = false;
   fe::LiveStateMatrix postTransition;
   fe::LiveStateMatrix postNoise;
   fe::LiveThetaMatrix postTheta;
@@ -230,12 +236,19 @@ struct CompanionFeed
   {
     kind = newKind;
     imu.substeps.clear();
+    lidarThetaScale = 1.0;
+    wheelThetaScale = 1.0;
+    xiScale = 1.0;
+    liveResetAlreadyDoubled = false;
     hasPreStep = false;
+    preDecoupledLivePrior = false;
     hasPreXi = false;
     preXiDecay = 1.0;
     hasLidarUpdate = false;
     lidarUpdate.unanchoredRows = false;
+    lidarUpdate.decoupledLivePrior = false;
     hasPostStep = false;
+    postDecoupledLivePrior = false;
     hasPostXi = false;
     postXiDecay = 1.0;
     afterSeed = false;
@@ -695,7 +708,8 @@ private:
                                                           feed.preNoise,
                                                           feed.preTheta,
                                                           feed.hasPreXi ? &feed.preXi : nullptr,
-                                                          feed.preXiDecay)) {
+                                                          feed.preXiDecay,
+                                                          feed.preDecoupledLivePrior)) {
         return false;
       }
       if (feed.hasLidarUpdate && !companion_.onLidarClusterUpdate(feed.lidarUpdate)) {
@@ -706,13 +720,15 @@ private:
                                                             feed.postNoise,
                                                             feed.postTheta,
                                                             feed.hasPostXi ? &feed.postXi : nullptr,
-                                                            feed.postXiDecay);
+                                                            feed.postXiDecay,
+                                                            feed.postDecoupledLivePrior);
   }
 
   void applyScan(CompanionFeed & feed)
   {
-    const bool follows = companion_.isInitialized() && !restartPending_ && !feed.forceRestart && followFilter(feed) &&
-                         companion_.onScanCommitted(feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint));
+    const bool follows =
+      companion_.isInitialized() && !restartPending_ && !feed.forceRestart && followFilter(feed) &&
+      companion_.onScanCommitted(feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint, feed.lidarThetaScale));
     if (!follows && !restartFrom(feed)) {
       return;
     }
@@ -732,7 +748,8 @@ private:
 
   // The endpoint's own sensitivity to the parameters: the primary head's time offset moves it along the
   // platform's motion when a calibration ledger weighs it; without one the group's column stays at zero.
-  const fe::JacobianThetaMatrix & endpointSensitivity(const fe::EndpointSummary & endpoint)
+  const fe::JacobianThetaMatrix & endpointSensitivity(const fe::EndpointSummary & endpoint,
+                                                      double lidarThetaScale = 1.0)
   {
     const fe::Hash256 unconfiguredTau = fe::makeUnconfiguredLidarCalibrationRef(fe::ThetaGroupKind::kHeadTimeOffset);
     for (const fe::ThetaColumnGroup & group : config_.thetaLayout) {
@@ -740,7 +757,7 @@ private:
         if (group.calibrationRef == unconfiguredTau) {
           lBase_.col(group.colOffset).setZero();
         } else {
-          lBase_.col(group.colOffset) = endpoint.timeJacobianOdom;
+          lBase_.col(group.colOffset) = lidarThetaScale * endpoint.timeJacobianOdom;
         }
       }
     }
@@ -809,8 +826,13 @@ private:
     const fe::LiveXiMatrix * resetMLPtr =
       (feed.hasResetML && feed.resetML.rows() == liveDim()) ? &feed.resetML : nullptr;
     if (!companion_.isInitialized()) {
-      return companion_.initialize(
-        config_, feed.livePLl, sensitivity, feed.endpoint, feed.fBase, endpointSensitivity(feed.endpoint), resetMLPtr);
+      return companion_.initialize(config_,
+                                   feed.livePLl,
+                                   sensitivity,
+                                   feed.endpoint,
+                                   feed.fBase,
+                                   endpointSensitivity(feed.endpoint, feed.lidarThetaScale),
+                                   resetMLPtr);
     }
     fe::EpochTransition change;
     change.kind = feed.kind == CompanionFeedKind::kScan ? fe::EpochTransitionKind::kResetFilterOnly
@@ -823,8 +845,12 @@ private:
     }
     change.resetEndpoint = feed.endpoint;
     change.resetFBaseLive = feed.fBase;
-    change.resetLBaseTheta = endpointSensitivity(feed.endpoint);
+    change.resetLBaseTheta = endpointSensitivity(feed.endpoint, feed.lidarThetaScale);
     change.unwitnessedHistory = feed.kind == CompanionFeedKind::kScan;
+    change.lidarThetaScale = feed.lidarThetaScale;
+    change.wheelThetaScale = feed.wheelThetaScale;
+    change.xiScale = feed.xiScale;
+    change.liveResetAlreadyDoubled = feed.liveResetAlreadyDoubled;
     return companion_.onEpochTransition(change);
   }
 

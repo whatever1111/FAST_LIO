@@ -252,7 +252,7 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
     prior.prepareAnchorSensitivity(6 * hits, 13);
     prior.prepareAnchorXi(6 * hits);
     prior.hasPreEpochAnchor = false;
-    prior.preEpochAnchorMask.clear();
+    prior.needsLivePreEpochDecoupling = false;
     for (int r = 0; r < hits; ++r) {
       const std::uint16_t slot = allSlots[static_cast<std::size_t>(r)];
       eq.hit_slots.push_back(slot);

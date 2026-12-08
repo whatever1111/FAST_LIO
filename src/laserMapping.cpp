@@ -4255,8 +4255,9 @@ private:
       const auto latest_raw = newestScanImuStamp();
       kf.noteMeasurementImuStamp(latest_raw);
       const double newest = static_cast<double>(latest_raw) / 1e9;
-      const double earliest =
-        model.slip_k != 0 ? std::min(angular.t0, lidar_end_time - model.slip_window_s) : angular.t0;
+      const double slip_earliest = step.first_slip_ns.has_value() ? 1e-9 * static_cast<double>(*step.first_slip_ns)
+                                                                  : lidar_end_time - model.slip_window_s;
+      const double earliest = model.slip_k != 0 ? std::min(angular.t0, slip_earliest) : angular.t0;
       const auto & recent = kf.wheelImuPrior(earliest, newest);
       const Filter::cov dependent = shared ? recent : Filter::cov::Zero().eval();
       const bool accepted = kf.update_split<3>(rows.rows,
@@ -4280,9 +4281,9 @@ private:
         kf.takeUpdateTransition(taken);
         auto & window = p_imu->specificForceWindow();
         if (window.enabled()) {
-          const Filter::cov increment = correction.transition * dependent * correction.transition.transpose() +
-                                        2 * correction.gain * rows.shared * correction.gain.transpose();
-          window.onDependentUpdate(correction.transition / std::sqrt(2.0), Filter::cov::Identity(), 0.5 * increment);
+          window.onSharedFeedback(correction.transition,
+                                  correction.gain.leftCols(rows.rows),
+                                  rows.shared.topLeftCorner(rows.rows, rows.rows));
         }
       }
       state_point = kf.get_x();  // re-read corrected state
@@ -5114,6 +5115,7 @@ private:
 #endif
     const bool kept_prior =
       rebuildLocalMapStorage(map_before, seed_scan_seq, admissionObserver(), prior_map_installed_, &seed_admitted);
+    primeImuBoundaryOnSeedScan();
     witnessRebuiltMap(seed_scan_seq, seed_admitted);
     map_reach_.noteWritten();                           // the rebuilt map is seeded from this scan
     fast_lio::resetParkedMapWrite(&parked_map_write_);  // nothing proves rest on the rebuilt map yet
@@ -5828,6 +5830,10 @@ private:
     filter.angularVelocityBody = p_imu->lastDeskewAngularVelocity();
     filter.lidarPositionImu = state_point.offset_T_L_I;
     filter.lidarRotationImu = state_point.offset_R_L_I;
+    filter.lidarThetaScale = kf.effectiveLidarThetaScale();
+    filter.wheelThetaScale = kf.effectiveWheelThetaScale();
+    filter.xiScale = kf.effectiveXiScale();
+    filter.liveResetAlreadyDoubled = !kf.isResetLiveDecouplePending();
     return filter;
   }
 
@@ -5867,22 +5873,41 @@ private:
     recordSeedWitness(seedScanSeq, prior_map_installed_, seedAdmitted);
   }
 
+  void primeImuBoundaryOnSeedScan()
+  {
+    const std::int64_t end_ns = fast_lio::exportStampNs(lidar_end_time);
+    if (lidar_imu_boundary_.previous_end == end_ns)
+      return;
+    for (const auto & sample : Measures.imu) {
+      if (validImuForConsumption(sample))
+        lidar_imu_boundary_.observe(rclcpp::Time(sample->header.stamp).nanoseconds());
+    }
+    const std::int64_t latest_raw = std::max(newestScanImuStamp(), p_imu->initLastImuNs());
+    kf.noteMeasurementImuStamp(latest_raw);
+    lidar_imu_boundary_.seed(end_ns, latest_raw);
+    const auto & steps = p_imu->exportSubsteps();
+    const auto seed_tail = !steps.substeps.empty() ? fast_lio::scanProcessNoise(steps) : decltype(kf)::cov(kf.get_P());
+    kf.seedImuSourcesAtMapSeed(seed_tail, Measures.lidar_beg_time, 1e-9 * static_cast<double>(latest_raw));
+  }
+
   // The seed that defines the odometry frame (fast_lio::OdometryFrameDefinition) carries the filter's covariance
   // into that frame, once, before anything reads it.
   void defineOdometryFrameBySeed(bool priorInstalled)
   {
     if (odometry_frame_.seedDefines(fast_lio::mapBackendHoldsPoints(ikdtree), priorInstalled)) {
-      fast_lio::SeedFrameMatrix seeded = fast_lio::seedFrameCovariance(kf.get_x(), kf.get_P());
-      kf.change_P(seeded);
+      kf.projectCovarianceLinear(fast_lio::seedFrameTransform(kf.get_x()));
     }
   }
 
   void writeInitialSeed(bool add, bool priorInstalled)
   {
+    primeImuBoundaryOnSeedScan();
     if (!add) {
       fast_lio::buildScanMap(ikdtree, feats_down_world->points, lifecycle_scan_seq);
       defineOdometryFrameBySeed(priorInstalled);
       recordSeedWitness(lifecycle_scan_seq, priorInstalled);
+      if (fast_lio::mapBackendHoldsPoints(ikdtree))
+        kf.restartLinearSteps();
       return;
     }
     // Over an installed prior every seed point can land in an occupied cell. A seed the map admitted no
@@ -5890,7 +5915,10 @@ private:
     const auto sizeBefore = static_cast<std::size_t>(ikdtree.size());
     fast_lio::addScanSeed(ikdtree, feats_down_world->points, lifecycle_scan_seq);
     defineOdometryFrameBySeed(priorInstalled);
-    recordSeedWitness(lifecycle_scan_seq, priorInstalled, static_cast<std::size_t>(ikdtree.size()) > sizeBefore);
+    const bool admitted = static_cast<std::size_t>(ikdtree.size()) > sizeBefore;
+    recordSeedWitness(lifecycle_scan_seq, priorInstalled, admitted);
+    if (admitted && fast_lio::mapBackendHoldsPoints(ikdtree))
+      kf.restartLinearSteps();
   }
 
   void consumeRetiredWritePoses()
@@ -5928,6 +5956,8 @@ private:
     scan.filter = exportFilterState();
     scan.filter.imuSteps = &p_imu->exportSubsteps();
     scan.filter.steps.exact = record.exact;
+    scan.filter.steps.preDecoupledLive = record.pre_decoupled_live;
+    scan.filter.steps.postDecoupledLive = record.post_decoupled_live;
     if (record.pre_stepped) {
       scan.filter.steps.preTransition = &preTransition;
       scan.filter.steps.preNoise = &preNoise;
@@ -6015,6 +6045,16 @@ private:
     std::optional<state_ikfom> before;
     if (degeneracy_debug)
       before = kf.get_x();
+    if (closure.valid && closure.all_static) {
+      bool rate_measured = false;
+      const bool levelled = levelAndMeasureStaticWindow(p, closure, rate_measured);
+      if (before)
+        logGravityClosure(closure, *before, levelled);
+      if (!rate_measured)
+        measureZeroRate(p, closure);
+      window.finishClosure();
+      return;
+    }
     const bool levelled = closure.valid && levelToSpecificForce(p, closure);
     if (before)
       logGravityClosure(closure, *before, levelled);
@@ -6225,6 +6265,113 @@ private:
                          closure.up,
                          model.predicted);
     return true;
+  }
+
+  // Fuses the 2-row static specific-force direction and 3-row static gyro-bias measurement of one closed resting
+  // window into a single 5-row dependentUpdate<5> so P + G is consumed once without sequential 2x G compounding.
+  bool levelAndMeasureStaticWindow(const fast_lio::FrontendParams & p,
+                                   fast_lio::SpecificForceClosure & closure,
+                                   bool & rate_measured)
+  {
+    rate_measured = false;
+    constexpr double kMaxChord = 0.5;
+    constexpr int kGyroBias = decltype(state_ikfom::bg)::IDX;
+    const fast_lio::StationaryGravityRows model = fast_lio::specificForceRows(kf.get_x(), closure.bias_map);
+    if ((closure.up - model.predicted).norm() > kMaxChord) {
+      closure.reject = fast_lio::GravityClosureReject::kChordGate;
+      return false;
+    }
+    const V3D bias(kf.get_x().bg);
+    Eigen::Matrix<double, 5, 23> H5 = Eigen::Matrix<double, 5, 23>::Zero();
+    H5.topRows<2>() = closure.basis.transpose() * model.jacobian;
+    H5.block<2, 3>(0, kGyroBias) += closure.gyro_bias_rows;
+    H5.block<3, 3>(2, kGyroBias).setIdentity();
+    Eigen::Matrix<double, 5, 1> residual5;
+    residual5.head<2>() = closure.basis.transpose() * (closure.up - model.predicted) + closure.residual_offset;
+    residual5.tail<3>() = closure.mean_rate - bias;
+    Eigen::Matrix<double, 5, 5> own5 = Eigen::Matrix<double, 5, 5>::Zero();
+    own5.topLeftCorner<2, 2>() = closure.own_noise;
+    Eigen::Matrix<double, 5, 5> shared5 = Eigen::Matrix<double, 5, 5>::Zero();
+    const double a = std::sqrt(std::max(0.0, closure.shared_noise.trace()));
+    const double b = std::max(0.0, closure.duration) * std::sqrt(std::max(0.0, closure.rate_noise.trace()));
+    if (a > 0.0 && b > 0.0) {
+      const double alpha = b / a;
+      shared5.topLeftCorner<2, 2>() = (1.0 + alpha) * closure.shared_noise;
+      shared5.bottomRightCorner<3, 3>() = (1.0 + 1.0 / alpha) * closure.rate_noise;
+    } else {
+      shared5.topLeftCorner<2, 2>() = closure.shared_noise;
+      shared5.bottomRightCorner<3, 3>() = closure.rate_noise;
+    }
+    Eigen::Matrix<double, 5, 9> persist5 = Eigen::Matrix<double, 5, 9>::Zero();
+    persist5.topRows<2>() = closure.persistent_structure;
+    EkfUpdateDiagnostics diagnostics;
+    EkfUpdateDiagnostics * const recorded = p.kalman_channel_diag_en ? &diagnostics : nullptr;
+    std::optional<state_ikfom> before;
+    Eigen::Matrix<double, 23, 23> covarianceBefore = Eigen::Matrix<double, 23, 23>::Zero();
+    if (p.kalman_channel_diag_en) {
+      before = kf.get_x();
+      covarianceBefore = kf.get_P();
+    }
+    if (!p_imu->dependentUpdate<5>(kf, 5, H5, residual5, own5, shared5, recorded, &persist5)) {
+      closure.reject = fast_lio::GravityClosureReject::kUnobservable;
+      return false;
+    }
+    rate_measured = true;
+    state_point = kf.get_x();
+    if (before) {
+      writeKalmanChannel("gravity", *before, state_point, covarianceBefore, diagnostics, closure.up, model.predicted);
+      writeKalmanChannel("zero_rate", *before, state_point, covarianceBefore, diagnostics, closure.mean_rate, bias);
+    }
+    return true;
+  }
+
+  lio_slam_core::LidarDeskewUpdate prepareLidarDeskewUpdate(const state_ikfom & state_before_update)
+  {
+    lio_slam_core::LidarDeskewUpdate deskew_update;
+    const auto & steps = p_imu->exportSubsteps();
+    for (const auto & sample : Measures.imu)
+      if (validImuForConsumption(sample))
+        lidar_imu_boundary_.observe(rclcpp::Time(sample->header.stamp).nanoseconds());
+    const auto latest_raw = newestScanImuStamp();
+    kf.noteMeasurementImuStamp(latest_raw);
+    const auto support =
+      lidar_imu_boundary_.finish(steps.tStartNs, fast_lio::exportStampNs(lidar_end_time), latest_raw);
+    const bool credible = kf.linearStepsUntouched() && support.continuous;
+    const auto process = fast_lio::scanProcessNoise(steps);
+    const auto head = fast_lio::scanProcessNoise(steps, nullptr, fast_lio::ScanImuBoundary::none, support.head_end);
+    const auto tail = support.fresh_tail ? fast_lio::scanProcessNoise(steps, nullptr, support.tail_start) : process;
+    deskew_update.process = kf.beginLidarImuSources(process, head, tail, support.fresh_tail, credible);
+    if (credible && support.fresh_tail)
+      deskew_update.tail_start =
+        std::max(0.0, static_cast<double>(support.tail_start - fast_lio::exportStampNs(Measures.lidar_beg_time)) / 1e9);
+    deskew_update.duration = lidar_end_time - Measures.lidar_beg_time;
+    deskew_update.gyro_psd = p_imu->cov_gyr.maxCoeff();
+    deskew_update.accel_psd = p_imu->cov_acc.maxCoeff();
+    deskew_update.raiseEffectiveSamplePsd(p_imu->scanEffectiveGyrPsd(), p_imu->scanEffectiveAccPsd());
+    const std::size_t n_down = feats_down_body->points.size();
+    if (point_world_displacement_.size() < n_down)
+      point_world_displacement_.resize(n_down);
+    bool any_world_disp = false;
+    for (std::size_t i = 0; i < n_down; ++i) {
+      Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+      const double t_off_s = static_cast<double>(feats_down_body->points[i].curvature) * 1e-3;
+      if (p_imu->sampleWorldDisplacementFromScanStartOffset(t_off_s, dp)) {
+        point_world_displacement_[i] = dp;
+        any_world_disp = true;
+      } else {
+        const double clamped_t = deskew_update.duration > 0.0 ? std::clamp(t_off_s, 0.0, deskew_update.duration) : 0.0;
+        point_world_displacement_[i] = (clamped_t - deskew_update.duration) * V3D(state_before_update.vel);
+      }
+    }
+    deskew_update.point_world_displacement = any_world_disp ? &point_world_displacement_ : nullptr;
+    deskew_update.deskew_rot_end = state_before_update.rot.toRotationMatrix();
+    deskew_update.has_deskew_rot_end = true;
+    deskew_update.live_calibration = kf.calibrationHistory();
+    deskew_update.lidar_theta_scale = kf.effectiveLidarThetaScale();
+    deskew_update.lidar_theta_reacquire_pending = kf.isLidarThetaReacquirePending();
+    deskew_update.reset_live_decouple_pending = kf.isResetLiveDecouplePending();
+    deskew_update.pre_step_decoupled_live = kf.isPreLidarDecoupledLive();
+    return deskew_update;
   }
 
   void markPublishedRecord()
@@ -6799,47 +6946,7 @@ private:
                                      has_pre_step ? &kf.preLidarXi() : nullptr,
                                      has_pre_step ? kf.preLidarXiDecay() : 1.0);
       p_imu->followFilterUpdates(kf);
-      lio_slam_core::LidarDeskewUpdate deskew_update;
-      const auto & steps = p_imu->exportSubsteps();
-      for (const auto & sample : Measures.imu)
-        if (validImuForConsumption(sample))
-          lidar_imu_boundary_.observe(rclcpp::Time(sample->header.stamp).nanoseconds());
-      const auto latest_raw = newestScanImuStamp();
-      kf.noteMeasurementImuStamp(latest_raw);
-      const auto support =
-        lidar_imu_boundary_.finish(steps.tStartNs, fast_lio::exportStampNs(lidar_end_time), latest_raw);
-      const bool credible = kf.linearStepsUntouched() && support.continuous;
-      const auto process = fast_lio::scanProcessNoise(steps);
-      const auto head = fast_lio::scanProcessNoise(steps, nullptr, fast_lio::ScanImuBoundary::none, support.head_end);
-      const auto tail = support.fresh_tail ? fast_lio::scanProcessNoise(steps, nullptr, support.tail_start) : process;
-      deskew_update.process = kf.beginLidarImuSources(process, head, tail, support.fresh_tail, credible);
-      if (credible && support.fresh_tail)
-        deskew_update.tail_start = std::max(
-          0.0, static_cast<double>(support.tail_start - fast_lio::exportStampNs(Measures.lidar_beg_time)) / 1e9);
-      deskew_update.duration = lidar_end_time - Measures.lidar_beg_time;
-      deskew_update.gyro_psd = p_imu->cov_gyr.maxCoeff();
-      deskew_update.accel_psd = p_imu->cov_acc.maxCoeff();
-      deskew_update.raiseEffectiveSamplePsd(p_imu->scanEffectiveGyrPsd(), p_imu->scanEffectiveAccPsd());
-      const std::size_t n_down = feats_down_body->points.size();
-      if (point_world_displacement_.size() < n_down)
-        point_world_displacement_.resize(n_down);
-      bool any_world_disp = false;
-      for (std::size_t i = 0; i < n_down; ++i) {
-        Eigen::Vector3d dp = Eigen::Vector3d::Zero();
-        const double t_off_s = static_cast<double>(feats_down_body->points[i].curvature) * 1e-3;
-        if (p_imu->sampleWorldDisplacementFromScanStartOffset(t_off_s, dp)) {
-          point_world_displacement_[i] = dp;
-          any_world_disp = true;
-        } else {
-          const double clamped_t =
-            deskew_update.duration > 0.0 ? std::clamp(t_off_s, 0.0, deskew_update.duration) : 0.0;
-          point_world_displacement_[i] = (clamped_t - deskew_update.duration) * V3D(state_before_update.vel);
-        }
-      }
-      deskew_update.point_world_displacement = any_world_disp ? &point_world_displacement_ : nullptr;
-      deskew_update.deskew_rot_end = state_before_update.rot.toRotationMatrix();
-      deskew_update.has_deskew_rot_end = true;
-      deskew_update.live_calibration = kf.calibrationHistory();
+      lio_slam_core::LidarDeskewUpdate deskew_update = prepareLidarDeskewUpdate(state_before_update);
       measurement_.setDeskewUpdate(&deskew_update);
       kf.updateLidarScan(LASER_POINT_COV,
                          solve_H_time,
@@ -6856,9 +6963,7 @@ private:
         if (!kf.takeUpdateTransition(transition))
           window.onFilterStepUnknown();
         else if (window.enabled()) {
-          // onDependentUpdate doubles both operands. Here Q is already expressed
-          // in the final state tangent and includes both halves of the row noise.
-          window.onDependentUpdate(transition / std::sqrt(2.0), Cov::Identity(), 0.5 * deskew_update.window_increment);
+          window.onSharedFeedbackCov(transition, deskew_update.shared_feedback_cov);
         }
       }
       exportWitness_.endScanUpdate(measurement_);

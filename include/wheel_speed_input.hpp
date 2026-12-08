@@ -111,8 +111,9 @@ struct WheelStep
 {
   WheelOutcome outcome = WheelOutcome::kNoSample;
   WheelRingRead ring;
-  std::optional<double> phi;  ///< the scan's slip regressor, whether or not k needs it
-  std::optional<std::int64_t> last_slip_ns;  ///< populated only for a regressor entering the observation
+  std::optional<double> phi;                  ///< the scan's slip regressor, whether or not k needs it
+  std::optional<std::int64_t> first_slip_ns;  ///< earliest IMU sample entering the slip regressor
+  std::optional<std::int64_t> last_slip_ns;   ///< populated only for a regressor entering the observation
   double phi_variance = 0.0;
   std::optional<WheelMeasurement> measurement;
   WheelAngularEndpoint angular;
@@ -222,10 +223,12 @@ public:
                                        std::optional<std::int64_t> after_imu_stamp_ns = std::nullopt,
                                        std::optional<std::int64_t> * last_used = nullptr,
                                        double * variance = nullptr,
-                                       double forward_bias_psd = 0.0) const
+                                       double forward_bias_psd = 0.0,
+                                       std::optional<std::int64_t> * first_used = nullptr) const
   {
     double sum = 0.0;
     std::size_t count = 0;
+    std::optional<std::int64_t> first;
     std::optional<std::int64_t> last;
     double sum_variance = 0, stamp_sigma = 0;
     double walk = 0.0, previous = t_end - window_s;
@@ -233,6 +236,8 @@ public:
       const double t = static_cast<double>(sample.stamp_ns) / 1e9;
       if (!(t >= t_end - window_s && t <= t_end) || (after_imu_stamp_ns && sample.stamp_ns <= *after_imu_stamp_ns))
         continue;
+      if (!first)
+        first = sample.stamp_ns;
       if (last != sample.stamp_ns) {
         walk += static_cast<double>(count) * count * (t - previous);
         previous = t;
@@ -245,6 +250,8 @@ public:
       last = sample.stamp_ns;
     }
     const bool valid = count && std::isfinite(sum) && std::isfinite(phi0) && std::isfinite(window_s) && window_s >= 0;
+    if (first_used)
+      *first_used = valid ? first : std::nullopt;
     if (last_used)
       *last_used = valid ? last : std::nullopt;
     if (variance && valid) {
@@ -282,7 +289,8 @@ public:
                              after_imu_stamp_ns,
                              params.slip_k != 0.0 ? &out.last_slip_ns : nullptr,
                              &out.phi_variance,
-                             params.forward_bias_psd);
+                             params.forward_bias_psd,
+                             params.slip_k != 0.0 ? &out.first_slip_ns : nullptr);
     if (!ring.fit) {
       if (ring.fit_status == WheelFitStatus::kNoSample) {
         ++counts_.no_sample;

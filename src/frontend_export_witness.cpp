@@ -162,11 +162,8 @@ void FrontendExportCompanionHost::beginScanUpdate(FrontendMeasurement & measurem
     preLiveTheta = exportLiveTheta(*preTheta);
   if (hasPreXi)
     preLiveXi = exportLiveXi(*preXi);
-  measurement.lendKeyframes(companion,
-                            transition,
-                            hasPreTheta ? &preLiveTheta : nullptr,
-                            scanXiDecay,
-                            hasPreXi ? &preLiveXi : nullptr);
+  measurement.lendKeyframes(
+    companion, transition, hasPreTheta ? &preLiveTheta : nullptr, scanXiDecay, hasPreXi ? &preLiveXi : nullptr);
 }
 
 void FrontendExportCompanionHost::endScanUpdate(FrontendMeasurement & measurement)
@@ -213,11 +210,11 @@ namespace
 CalibrationPoseMatrix publishedCalibrationAsPoseError(const Eigen::Quaterniond & rotationOdom,
                                                       const PublishedFilterState & filter)
 {
-  return calibrationAsPoseError(rotationOdom.toRotationMatrix(),
-                                filter.lidarRotationImu.toRotationMatrix(),
-                                filter.lidarPositionImu,
-                                filter.velocityOdom,
-                                filter.angularVelocityBody);
+  return filter.lidarThetaScale * calibrationAsPoseError(rotationOdom.toRotationMatrix(),
+                                                         filter.lidarRotationImu.toRotationMatrix(),
+                                                         filter.lidarPositionImu,
+                                                         filter.velocityOdom,
+                                                         filter.angularVelocityBody);
 }
 }  // namespace
 
@@ -243,6 +240,10 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
   if (feed.hasResetML) {
     feed.resetML = exportLiveXi(*filter.gaitBiasCross);
   }
+  feed.lidarThetaScale = filter.lidarThetaScale;
+  feed.wheelThetaScale = filter.wheelThetaScale;
+  feed.xiScale = filter.xiScale;
+  feed.liveResetAlreadyDoubled = filter.liveResetAlreadyDoubled;
   feed.endpoint.pOdomBase = posOdom;
   feed.endpoint.qOdomBase = filter.rotationOdom;
   feed.endpoint.timeJacobianOdom << filter.velocityOdom, filter.rotationOdom * filter.angularVelocityBody;
@@ -259,7 +260,7 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
     write.lWriteTheta.leftCols<fe::kPoseTangentDim>() =
       feed.fBase.leftCols<fe::kPoseTangentDim>() *
       publishedCalibrationAsPoseError(filter.rotationOdom, filter).leftCols<fe::kPoseTangentDim>();
-    write.lWriteTheta.col(kTimeOffsetThetaCol) = feed.endpoint.timeJacobianOdom;
+    write.lWriteTheta.col(kTimeOffsetThetaCol) = filter.lidarThetaScale * feed.endpoint.timeJacobianOdom;
   }
   write.useCompanionRelCovForRevisit = false;
 }
@@ -273,6 +274,7 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
   const PublishedCovarianceSteps & steps = filter.steps;
   const int thetaCols = worker_->config().thetaCols;
   feed.hasPreStep = steps.preTransition != nullptr && steps.preNoise != nullptr && !feed.afterSeed;
+  feed.preDecoupledLivePrior = feed.hasPreStep && steps.preDecoupledLive;
   if (feed.hasPreStep) {
     feed.preTransition = liveTransition(*steps.preTransition);
     feed.preNoise = exportLiveBlock(*steps.preNoise);
@@ -286,6 +288,7 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
     feed.preXiDecay = steps.preXiDecay;
   }
   feed.hasPostStep = steps.postTransition != nullptr && steps.postNoise != nullptr;
+  feed.postDecoupledLivePrior = feed.hasPostStep && steps.postDecoupledLive;
   if (feed.hasPostStep) {
     feed.postTransition = liveTransition(*steps.postTransition);
     feed.postNoise = exportLiveBlock(*steps.postNoise);
@@ -305,6 +308,7 @@ void FrontendExportCompanionHost::fillFilterSteps(CompanionFeed & feed,
   fe::LidarUpdateWitness & witness = feed.lidarUpdate;
   witness.aTop18 = liveTransition(update.aTop18);
   witness.qKTop18 = exportLiveBlock(update.qKTop18);
+  witness.decoupledLivePrior = update.decoupledLivePrior;
   witness.hitSlots = measurement.poseEquations()->hit_slots;
   feed.prepareWitnessGain(witness.hitSlots.size());
   feed.prepareWitnessTheta(thetaCols);

@@ -1,6 +1,5 @@
 laser_mapping:
   ros__parameters:
-    feature_extract_enable: false
     point_filter_num: 3
     max_iteration: 3
     nn_refresh_gate_en: false
@@ -14,7 +13,6 @@ laser_mapping:
       lid_topic: /lio/points
       imu_topic: /lio/imu
       imu_input_type: standard
-      time_sync_en: false
       time_offset_lidar_to_imu: 0.0
       imu_time_offset: 0.0
     preprocess:
@@ -24,11 +22,10 @@ laser_mapping:
       timestamp_unit: 0
       scan_rate: 10
     mapping:
-      acc_cov: 5.0e-5
-      gyr_cov: 2.5e-5
-      b_acc_cov: 5.0e-7
-      b_gyr_cov: 5.0e-7
-      fov_degree: 360.0
+      acc_cov: 5.0e-05
+      gyr_cov: 2.5e-05
+      b_acc_cov: 5.0e-07
+      b_gyr_cov: 5.0e-07
       det_range: 60.0
       extrinsic_est_en: true
       extrinsic_T:
@@ -63,10 +60,11 @@ laser_mapping:
     - 0.0
     - 0.0
     - 0.0
-    prior_map_pinned: false
     prior_map_align: as_delivered
     prior_map_voxel: 0.0
     prior_map_freeze: false
+    zupt_vel_reset_sigma: 0.05
+    guard_vel_reset_sigma: 0.5
     wheel_odom_en: false
     wheel_topic: /lio/wheel_twist
     wheel_speed_scale: 1.0
@@ -83,15 +81,12 @@ laser_mapping:
     - 0.0
     - 0.0
     - 1.0
-    ground_recover_en: true
-    ground_recover_scan_band: 0.15
-    ground_recover_min_inliers: 100
-    ground_recover_max_residual: 1.0
-    ground_recover_max_rows: 4000
-    ground_recover_sector_tol: 0.25
-    canopy_near_range: 20.0
-    canopy_ground_z: -0.47
-    canopy_ground_halfband: 0.8
     pcd_save:
       pcd_save_en: false
       interval: -1
+    fe_calibration_ledger:
+      present: false
+      ref_tag: ''
+      trans_m: 0.0
+      rot_deg: 0.0
+      tau_s: 0.0

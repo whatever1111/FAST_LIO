@@ -24,8 +24,8 @@ laser_mapping:
       max_scan_duration_s: 0.2
     mapping:
       acc_cov: 2.3e-05
-      gyr_cov: 2.5e-07
-      b_acc_cov: 1.0e-07
+      gyr_cov: 2.85e-07
+      b_acc_cov: 3.0e-09
       b_gyr_cov: 2.0e-10
       det_range: 60.0
       extrinsic_est_en: false
@@ -43,6 +43,7 @@ laser_mapping:
       - 0.0
       - 0.0
       - 1.0
+      init_ba_cov: 4.0e-05
     publish:
       path_en: false
       effect_map_en: false
@@ -67,22 +68,24 @@ laser_mapping:
     prior_map_align: as_delivered
     prior_map_voxel: 0.0
     prior_map_freeze: false
+    zupt_vel_reset_sigma: 0.05
+    guard_vel_reset_sigma: 0.5
     wheel_odom_en: true
     wheel_topic: /wheel_odom/twist
     wheel_speed_scale: 1.0
     wheel_vel_noise_vx: 0.075
     wheel_vel_noise_vy: 0.15
-    wheel_vel_noise_vz: 0.2
+    wheel_vel_noise_vz: 0.12
     wheel_extrinsic_R:
-    - 1.0
+    - 0.99992633
     - 0.0
-    - 0.0
-    - 0.0
-    - 1.0
-    - 0.0
-    - 0.0
+    - -0.01213847
     - 0.0
     - 1.0
+    - 0.0
+    - 0.01213847
+    - 0.0
+    - 0.99992633
     pcd_save:
       pcd_save_en: false
       interval: -1
@@ -103,7 +106,7 @@ laser_mapping:
     zupt_acc_span_ratio: 0.02
     zupt_wheel_speed_thresh: 0.05
     zupt_wheel_max_age: 0.5
-    zupt_parked_hold_en: true
+    zupt_parked_hold_en: false
     zupt_parked_hold_scans: 3
     zupt_hold_pos_noise: 0.05
     zupt_hold_rot_noise: 0.02
@@ -139,9 +142,10 @@ laser_mapping:
     gravity_align_en: true
     gravity_align_window_s: 1.0
     gravity_align_mag_ref: 9.81
-    gravity_align_noise_static: 0.0008
+    gravity_align_noise_static: 0.0
     gravity_align_lin_accel_comp: true
     gravity_align_vel_sigma_scale: 1.0
+    gravity_align_leg_vel_sigma: 0.045
     gravity_align_leg_lever_arm:
     - 0.3238
     - 0.0
@@ -156,6 +160,7 @@ laser_mapping:
     - 0.0
     - 0.2793
     wheel_lever_sigma: 0.04
+    wheel_mount_sigma: 0.005
     lidar_noise:
       range_sigma_m: 0.015
       angle_sigma_deg: 0.05003

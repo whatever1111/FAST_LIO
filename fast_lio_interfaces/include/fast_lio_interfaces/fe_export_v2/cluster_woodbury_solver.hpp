@@ -606,8 +606,9 @@ struct LidarDeskewUpdate
 {
   using Cov = Eigen::Matrix<double, 23, 23>;
   using ScoreCov = Eigen::Matrix<double, 12, 12>;
-  Cov process = Cov::Zero();           // current scan, in the propagated tangent
-  Cov window_increment = Cov::Zero();  // final reset tangent, populated only at closure
+  Cov process = Cov::Zero();              // current scan, in the propagated tangent
+  Cov window_increment = Cov::Zero();     // final reset tangent, populated only at closure
+  Cov shared_feedback_cov = Cov::Zero();  // gain * sharedNoise * gain^T in the final reset tangent
   ScoreCov independent = ScoreCov::Zero(), shared = ScoreCov::Zero();
   ScoreCov tail_shared = ScoreCov::Zero();
   double tail_start = 0;
@@ -615,6 +616,10 @@ struct LidarDeskewUpdate
   double duration = 0, gyro_psd = 0, accel_psd = 0;
   bool closed = false, has_shared = false;
   const Eigen::Matrix<double, 23, 13> * live_calibration = nullptr;
+  double lidar_theta_scale = 1.0;
+  bool lidar_theta_reacquire_pending = false;
+  bool reset_live_decouple_pending = false;
+  bool pre_step_decoupled_live = false;
   // Optional per-point world displacement p_world(t_i) - p_world(T) indexed by downsampled point index,
   // and the predicted scan-end rotation R_0 under which the cloud was deskewed (p' = q + R_0^T delta_p).
   const std::vector<Eigen::Vector3d> * point_world_displacement = nullptr;
@@ -654,11 +659,11 @@ struct HitKeyframePrior
   // Cross-covariance Cov(e_anchor, xi) of each hit keyframe with the 3D Gauss-Markov gait bias (6 k x 3),
   // carried through the LiDAR gain back into the live state's gait cross-covariance.
   Eigen::Matrix<double, Eigen::Dynamic, fe_export_v2::kGaitBiasDim> anchorXi;
-  // True when at least one hit anchor predates the current export epoch (e.g. after a filter-only change_x
-  // reset), so live and anchor errors share unknown correlation and Split-CI protects the update.
+  // True when at least one hit anchor predates the current export epoch.
   bool hasPreEpochAnchor = false;
-  // Per-hit-slot mask (size == gamma.size()): 1 for pre-epoch anchors, 0 for current-epoch anchors.
-  std::vector<std::uint8_t> preEpochAnchorMask;
+  // True only on the single scan in an export epoch that decouples the live state's post-reset covariance
+  // from pre-epoch anchors (or LiDAR calibration reacquire) when not already doubled earlier in the epoch.
+  bool needsLivePreEpochDecoupling = false;
   LidarDeskewUpdate * deskew = nullptr;
 
   void prepareAnchorBlocks(Eigen::Index live_rows, Eigen::Index cols)
@@ -767,6 +772,7 @@ struct CollectiveSkfUpdate
   Eigen::Matrix<double, ActiveDim, ActiveDim> rowNoise = Eigen::Matrix<double, ActiveDim, ActiveDim>::Identity();
   Eigen::Matrix<double, ActiveDim, ActiveDim> sharedNoise = Eigen::Matrix<double, ActiveDim, ActiveDim>::Zero();
   Eigen::Matrix<double, ActiveDim, ActiveDim> tailNoise = Eigen::Matrix<double, ActiveDim, ActiveDim>::Zero();
+  bool decoupledLivePrior = false;
 };
 
 // T for the keyframes of eq, in their order. poseTransport is applied to every gamma first: the caller's
@@ -975,6 +981,7 @@ void closeCollectiveWitness(const Eigen::Matrix<double, LiveDim, LiveDim> & rese
   for (Eigen::Index col = 0; col < out.anchor.cols; col += 6)
     out.wTop18.template middleCols<6>(col).noalias() = -resetK * out.anchor.transform.template middleCols<6>(col);
   out.qKTop18.noalias() = resetK * out.rowNoise * resetK.transpose();
+  out.decoupledLivePrior = false;
 }
 
 // The live covariance after the closed update, in Joseph form, from the prior the gain was solved against:

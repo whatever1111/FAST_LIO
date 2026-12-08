@@ -279,7 +279,7 @@ void applyVelocityAssignment(Filter & kf, Window & window, const VelocityAssignm
     kf.takeUpdateTransition(taken);
     Eigen::Matrix<double, 23, 3> velocity_columns = Eigen::Matrix<double, 23, 3>::Zero();
     velocity_columns.middleRows<3>(imu_step_detail::kVel).setIdentity();
-    window.onDependentUpdate(transition, velocity_columns, a.shared);
+    window.onSharedFeedback(transition, velocity_columns, a.shared);
   }
 }
 

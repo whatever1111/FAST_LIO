@@ -116,6 +116,7 @@ public:
   fast_lio::ImuGapSummary gap_summary;
 
   double lastProcessedEnd() const { return scan_consumption_.lastEnd(); }
+  std::int64_t initLastImuNs() const noexcept { return init_last_imu_ns_; }
   /// Whether the IMU-gap prior carries a scan with no IMU sample at all (gap_params.empty_scans): the filter is
   /// initialised, and the IMU silence up to the scan end is inside the coverage limit.
   bool bridgesEmptyScan(double lidar_end_time) const
@@ -712,6 +713,9 @@ void ImuProcess::Reset()
   stale_output_reuse_count_ = 0;
   frame_tail_counts_ = {};
   b_first_frame_ = true;
+  init_first_imu_stamp_ = 0.0;
+  init_last_imu_stamp_ = 0.0;
+  init_last_imu_ns_ = std::numeric_limits<std::int64_t>::min();
   init_static_gate_.reset();
   acc_s_last = Zero3d;
 }

@@ -207,6 +207,8 @@ public:
     slotToActivePos_.assign(capSz, kInvalidSlotIndex);
     slotKind_.assign(capSz, SlotKind::kFree);
     slotIsTrackerPin_.assign(capSz, 0);
+    slotScaledMask_.assign(capSz, 0);
+    activeScaleMask_ = 0;
 
     nKf_ = 0;
     nPin_ = 0;
@@ -248,6 +250,8 @@ public:
     std::fill(slotToActivePos_.begin(), slotToActivePos_.end(), kInvalidSlotIndex);
     std::fill(slotKind_.begin(), slotKind_.end(), SlotKind::kFree);
     std::fill(slotIsTrackerPin_.begin(), slotIsTrackerPin_.end(), static_cast<std::uint8_t>(0));
+    std::fill(slotScaledMask_.begin(), slotScaledMask_.end(), static_cast<std::uint8_t>(0));
+    activeScaleMask_ = 0;
     nKf_ = 0;
     nPin_ = 0;
     nTrackerPin_ = 0;
@@ -570,6 +574,7 @@ public:
     activeSlots_.push_back(slot);
     slotKind_[slot] = kind;
     slotIsTrackerPin_[slot] = (kind == SlotKind::kPinnedBase && isTrackerPin) ? 1 : 0;
+    slotScaledMask_[slot] = activeScaleMask_;
     if (kind == SlotKind::kSpatialKeyframe) {
       ++nKf_;
     } else if (kind == SlotKind::kPinnedBase) {
@@ -581,6 +586,75 @@ public:
       ++nInternal_;
     }
     return {static_cast<std::int32_t>(slot), SlotAllocStatus::kOk};
+  }
+
+  static constexpr std::uint8_t kLidarThetaScaledBit = 1u << 0;
+  static constexpr std::uint8_t kWheelThetaScaledBit = 1u << 1;
+  static constexpr std::uint8_t kXiScaledBit = 1u << 2;
+
+  void applyIdempotentResetScales(bool lidarScaled, bool wheelScaled, bool xiScaled) noexcept
+  {
+    if (!configured_) {
+      return;
+    }
+    const double s2 = std::sqrt(2.0);
+    if (lidarScaled) {
+      activeScaleMask_ |= kLidarThetaScaledBit;
+    }
+    if (wheelScaled) {
+      activeScaleMask_ |= kWheelThetaScaledBit;
+    }
+    if (xiScaled) {
+      activeScaleMask_ |= kXiScaledBit;
+    } else {
+      activeScaleMask_ = static_cast<std::uint8_t>(activeScaleMask_ & ~kXiScaledBit);
+    }
+    for (const std::uint16_t s : activeSlots_) {
+      const Eigen::Index off = poseOffset(s);
+      if (lidarScaled && !(slotScaledMask_[s] & kLidarThetaScaledBit) && dTheta_ >= 7) {
+        jB_.block<kPoseTangentDim, 7>(off, 0) *= s2;
+        slotScaledMask_[s] |= kLidarThetaScaledBit;
+      }
+      if (wheelScaled && !(slotScaledMask_[s] & kWheelThetaScaledBit) && dTheta_ > 7) {
+        jB_.block(off, 7, kPoseTangentDim, dTheta_ - 7) *= s2;
+        slotScaledMask_[s] |= kWheelThetaScaledBit;
+      }
+      if (xiScaled && !(slotScaledMask_[s] & kXiScaledBit)) {
+        mB_.middleRows<kPoseTangentDim>(off) *= s2;
+        slotScaledMask_[s] |= kXiScaledBit;
+      } else if (!xiScaled && mB_.middleRows<kPoseTangentDim>(off).isZero(0.0)) {
+        slotScaledMask_[s] = static_cast<std::uint8_t>(slotScaledMask_[s] & ~kXiScaledBit);
+      }
+    }
+  }
+
+  template<typename IsPreEpochSlot>
+  void scalePartitionStochasticBlocks(bool targetPreEpoch, double factor, IsPreEpochSlot && isPreEpoch) noexcept
+  {
+    if (!configured_ || !std::isfinite(factor)) {
+      return;
+    }
+    if (!targetPreEpoch) {
+      pLl_ *= factor;
+      for (const std::uint16_t s : activeSlots_) {
+        if (!isPreEpoch(s)) {
+          pLb_.middleCols<kPoseTangentDim>(poseOffset(s)) *= factor;
+        }
+      }
+    }
+    for (std::size_t i = 0; i < activeSlots_.size(); ++i) {
+      const std::uint16_t si = activeSlots_[i];
+      if (isPreEpoch(si) != targetPreEpoch) {
+        continue;
+      }
+      for (std::size_t j = i; j < activeSlots_.size(); ++j) {
+        const std::uint16_t sj = activeSlots_[j];
+        if (isPreEpoch(sj) != targetPreEpoch) {
+          continue;
+        }
+        setBbBlock(si, sj, factor * getBbBlock(si, sj));
+      }
+    }
   }
 
   bool addAdditionalSlotDiagonalCovariance(std::uint16_t slot, const Matrix6d & qAdd) noexcept
@@ -712,6 +786,7 @@ public:
     slotToActivePos_[slot] = kInvalidSlotIndex;
     slotKind_[slot] = SlotKind::kFree;
     slotIsTrackerPin_[slot] = 0;
+    slotScaledMask_[slot] = 0;
     freeList_.push_back(slot);
 
     if (kind == SlotKind::kSpatialKeyframe) {
@@ -983,6 +1058,8 @@ private:
   std::vector<std::int32_t> slotToActivePos_;
   std::vector<SlotKind> slotKind_;
   std::vector<std::uint8_t> slotIsTrackerPin_;
+  std::vector<std::uint8_t> slotScaledMask_;
+  std::uint8_t activeScaleMask_ = 0;
 
   int nKf_ = 0;
   int nPin_ = 0;

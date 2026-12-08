@@ -3,6 +3,7 @@
 #include <cstring>
 #include <fast_lio_interfaces/fe_export_v2/fixed_map_skf_companion.hpp>
 #include <gtest/gtest.h>
+#include <random>
 #include <sstream>
 
 #include "frontend_export_witness.hpp"
@@ -839,12 +840,8 @@ TEST(SpatialKeyframeWitness, BorrowedCompanionDropsUnanchoredSelfMapRowsBeforeSo
   ep.construction = fe::EndpointConstruction::kCommittedFeScan;
   const fe::Row6xLiveMatrix fBase = exportPoseJacobian(Eigen::Quaterniond::Identity());
   const Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
-  ASSERT_TRUE(companion.initialize(exportCompanionConfig(setup, fe::B2CappedConfig::schemeBeta()),
-                                   pZero,
-                                   jSeed,
-                                   ep,
-                                   fBase,
-                                   lBase));
+  ASSERT_TRUE(companion.initialize(
+    exportCompanionConfig(setup, fe::B2CappedConfig::schemeBeta()), pZero, jSeed, ep, fBase, lBase));
   fe::MapWriteWitness commit;
   commit.writeKey = {1, gen, static_cast<std::uint8_t>(MapPointOrigin::kScanSeed)};
   commit.scanTimeSec = 0.1;
@@ -887,8 +884,15 @@ TEST(SpatialKeyframeWitness, BorrowedCompanionDropsUnanchoredSelfMapRowsBeforeSo
     scan->body[16 + i] = orphanPatch[i];
     scan->body[16 + i].z += 0.005f;
   }
+  lio_slam_core::LidarDeskewUpdate deskew;
+  deskew.lidar_theta_scale = scan->filter.effectiveLidarThetaScale();
+  deskew.lidar_theta_reacquire_pending = scan->filter.isLidarThetaReacquirePending();
+  deskew.reset_live_decouple_pending = scan->filter.isResetLiveDecouplePending();
+  deskew.pre_step_decoupled_live = scan->filter.isPreLidarDecoupledLive();
+  scan->measurement.setDeskewUpdate(&deskew);
   double solveTime = 0.0;
   scan->filter.update_iterated_dyn_share_modified(0.001, solveTime);
+  scan->measurement.setDeskewUpdate(nullptr);
   ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
   EXPECT_NEAR((*scan->filter.calibrationHistory())(2, 7), 1.0, 1e-12);
   EXPECT_GE(scan->filter.totalCovariance()(2, 2), 1.0 - 1e-11);
@@ -1013,6 +1017,10 @@ TEST(SpatialKeyframeWitness, StandstillZeroSigmaAndChangeXRecoverWithPreEpochSpl
   tr.resetPLl = exportLiveBlock(scan->filter.get_P());
   tr.resetJL = exportLiveTheta(*scan->filter.calibrationHistory());
   tr.resetML = exportLiveXi(scan->filter.gaitBiasCross());
+  tr.lidarThetaScale = scan->filter.effectiveLidarThetaScale();
+  tr.wheelThetaScale = scan->filter.effectiveWheelThetaScale();
+  tr.xiScale = scan->filter.effectiveXiScale();
+  tr.liveResetAlreadyDoubled = !scan->filter.isResetLiveDecouplePending();
   tr.resetEndpoint = ep2;
   tr.resetFBaseLive = fBase;
   tr.resetLBaseTheta = lBase;
@@ -1036,8 +1044,15 @@ TEST(SpatialKeyframeWitness, StandstillZeroSigmaAndChangeXRecoverWithPreEpochSpl
     scan->body[i] = scan->patch[static_cast<std::size_t>(i) % scan->patch.size()];
     scan->body[i].z += 0.005f;
   }
+  lio_slam_core::LidarDeskewUpdate deskew;
+  deskew.lidar_theta_scale = scan->filter.effectiveLidarThetaScale();
+  deskew.lidar_theta_reacquire_pending = scan->filter.isLidarThetaReacquirePending();
+  deskew.reset_live_decouple_pending = scan->filter.isResetLiveDecouplePending();
+  deskew.pre_step_decoupled_live = scan->filter.isPreLidarDecoupledLive();
+  scan->measurement.setDeskewUpdate(&deskew);
   double solveTime = 0.0;
   scan->filter.update_iterated_dyn_share_modified(0.001, solveTime);
+  scan->measurement.setDeskewUpdate(nullptr);
   EXPECT_EQ(scan->effective, 32);
   ASSERT_NE(scan->filter.calibrationHistory(), nullptr);
   // True z error is still e_z = w_0 (variance 1.0) because both live state and pre-epoch Anchor 1 share w_0.
@@ -1055,10 +1070,12 @@ TEST(SpatialKeyframeWitness, StandstillZeroSigmaAndChangeXRecoverWithPreEpochSpl
   lw.hitSlots = eq->hit_slots;
   lw.wTop18 = Eigen::MatrixXd::Zero(fe::kLiveUpdateDim, fe::kPoseTangentDim);
   for (std::size_t r = 0; r < kExportLiveFromFilter.size(); ++r) {
-    lw.wTop18.row(static_cast<Eigen::Index>(r)) = lu.wTop18.row(kExportLiveFromFilter[r]).leftCols<fe::kPoseTangentDim>();
+    lw.wTop18.row(static_cast<Eigen::Index>(r)) =
+      lu.wTop18.row(kExportLiveFromFilter[r]).leftCols<fe::kPoseTangentDim>();
   }
   lw.cThetaTop18 = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
   lw.qKTop18 = exportLiveBlock(lu.qKTop18);
+  lw.decoupledLivePrior = lu.decoupledLivePrior;
   ASSERT_TRUE(companion.onLidarClusterUpdate(lw));
   EXPECT_EQ(companion.checkPinPreconditions(ep2.stamp), fe::PinError::kTargetBeforeCheckpointHorizon);
   EXPECT_LT((companion.storage().pLl() - exportLiveBlock(scan->filter.get_P())).cwiseAbs().maxCoeff(), 1e-13);
@@ -1078,7 +1095,8 @@ TEST(SpatialKeyframeWitness, OpticalLeverUsesFixedDeskewRotationNotIterateRotati
   scan->params.extrinsic_est_en = false;
   scan->start(true, false);
 
-  // Put iterate state at R_i = Rz(90 deg), pos = (10, 0, 0) (patch centerX = 10.0), while deskew_rot_end is fixed R_0 = I.
+  // Put iterate state at R_i = Rz(90 deg), pos = (10, 0, 0) (patch centerX = 10.0), while deskew_rot_end is fixed R_0 =
+  // I.
   const Eigen::Matrix3d R_i = Eigen::AngleAxisd(0.5 * M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
   state_ikfom st = scan->filter.get_x();
   st.pos = Eigen::Vector3d(10.0, 0.0, 0.0);
@@ -1103,11 +1121,11 @@ TEST(SpatialKeyframeWitness, OpticalLeverUsesFixedDeskewRotationNotIterateRotati
   scan->body[0].z = 50.0f;
   scan->body[0].curvature = 0.0f;
   // Indices 1..15: R_i * (0, -1, 1) = (1, 0, 1), patch around x in [-0.3, 0.3], y in [-0.3, 0.3], z = 1.0 ->
-  // use patch center shifted by choosing q = (-1.0, -0.05*(i-8), 1.0) + Delta_p = (1, 0, 0) -> p' = (0, -0.05*(i-8), 1),
-  // R_i * p' = (0.05*(i-8), 0, 1) on the patch, and for i=1 with q=(-1, -0.2, 1):
-  // Let's also set R_0 = I, Delta_p = (1, 0, 0), p' = (0, -0.1, 1) -> q = p' - R_0^T Delta_p = (-1, -0.1, 1),
-  // R_i * p' = (0.1, 0, 1.0) on patch (n = +e_z, R_i^T n = e_z),
-  // exact opticalLever = q x e_z = (-0.1, +1.0, 0) (vs buggy p' - R_i^T Delta_p = (0, +0.9, 1) -> (0.9, 0, 0)!).
+  // use patch center shifted by choosing q = (-1.0, -0.05*(i-8), 1.0) + Delta_p = (1, 0, 0) -> p' = (0, -0.05*(i-8),
+  // 1), R_i * p' = (0.05*(i-8), 0, 1) on the patch, and for i=1 with q=(-1, -0.2, 1): Let's also set R_0 = I, Delta_p =
+  // (1, 0, 0), p' = (0, -0.1, 1) -> q = p' - R_0^T Delta_p = (-1, -0.1, 1), R_i * p' = (0.1, 0, 1.0) on patch (n =
+  // +e_z, R_i^T n = e_z), exact opticalLever = q x e_z = (-0.1, +1.0, 0) (vs buggy p' - R_i^T Delta_p = (0, +0.9, 1) ->
+  // (0.9, 0, 0)!).
   for (int i = 1; i < kTotal; ++i) {
     scan->body[i].x = 0.0f;
     scan->body[i].y = -0.1f;
@@ -1157,7 +1175,8 @@ TEST(SpatialKeyframeWitness, WheelUpdateUsesExplicitNowSecNotFutureImuWatermark)
   Eigen::Matrix<double, 1, 9> s = Eigen::Matrix<double, 1, 9>::Zero();
   s(6) = -1.0;
   Filter::LinearUpdateStep<1> u1;
-  ASSERT_TRUE(kf.update_split<1>(1, h, Scalar::Zero(), Scalar::Constant(0.01), Cov::Zero(), u1, nullptr, &s, nullptr, 100.000));
+  ASSERT_TRUE(
+    kf.update_split<1>(1, h, Scalar::Zero(), Scalar::Constant(0.01), Cov::Zero(), u1, nullptr, &s, nullptr, 100.000));
   const double m1 = kf.gaitBiasCross()(12, 0);
   ASSERT_GT(std::abs(m1), 0.1);
 
@@ -1165,7 +1184,8 @@ TEST(SpatialKeyframeWitness, WheelUpdateUsesExplicitNowSecNotFutureImuWatermark)
   // (still inside the cutoff, rho = exp(-24.995 / 5.0) > 0).
   kf.noteMeasurementImuStamp(125010000000LL);
   Filter::LinearUpdateStep<1> u2;
-  ASSERT_TRUE(kf.update_split<1>(1, h, Scalar::Zero(), Scalar::Constant(0.01), Cov::Zero(), u2, nullptr, &s, nullptr, 124.995));
+  ASSERT_TRUE(
+    kf.update_split<1>(1, h, Scalar::Zero(), Scalar::Constant(0.01), Cov::Zero(), u2, nullptr, &s, nullptr, 124.995));
   const double expectedRho = Filter::gaitBiasDecay(24.995);
   ASSERT_GT(expectedRho, 0.0);
   const double expectedM2 = u2.transition(12, 12) * (expectedRho * m1) - u2.gain(12, 0) * (-1.0);
@@ -1186,5 +1206,487 @@ TEST(SpatialKeyframeWitness, ReconfiguringToNoLedgerZeroesStaleLidarThetaPrior)
   kf.setLidarThetaCovariance(Filter::LidarThetaCovariance::Zero());
   EXPECT_TRUE(kf.thetaCovariance().topLeftCorner<7, 7>().isZero(0.0));
   EXPECT_TRUE((kf.thetaCovariance().bottomRightCorner<6, 6>() - Eigen::Matrix<double, 6, 6>::Identity()).isZero(0.0));
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define WITNESS_ORACLE_NOINLINE __attribute__((noinline))
+#else
+#define WITNESS_ORACLE_NOINLINE
+#endif
+
+WITNESS_ORACLE_NOINLINE void runPostReset200ScanOracleRegime(bool wheelBeforeFirstLidar)
+{
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+  using Scalar = Eigen::Matrix<double, 1, 1>;
+  constexpr int kScans = 200;
+  constexpr int kBaZ = 20;
+  constexpr int kVelX = 12;
+  constexpr double kDt = 0.1;
+  constexpr double kInitBa = 4.0e-5;
+  constexpr double kStepBa = 3.0e-10;
+
+  FrontendParams::CalibrationLedger ledgerCfg;
+  ledgerCfg.present = true;
+  ledgerCfg.ref_tag = "e965c12151b24a37bdbb7802db1bb9f67d003cd1d9e5f8a36b0d1ce8f6b9a3e7";
+  ledgerCfg.trans_m = 0.01;
+  ledgerCfg.rot_deg = 0.2;
+  ledgerCfg.tau_s = 0.001;
+
+  ExportProducerSetup setup;
+  setup.clockDomain = "test_t2_3_200scan";
+  setup.extrinsicEstimated = false;
+  setup.fixedExtrinsicLedger = {true, ledgerCfg.ref_tag, ledgerCfg.trans_m, ledgerCfg.rot_deg, ledgerCfg.tau_s};
+  const fe::CompanionConfig cfg = exportCompanionConfig(setup, fe::B2CappedConfig::schemeBeta());
+  fe::FixedMapSkfCompanion companion;
+
+  Filter kf;
+  struct EvalCtx
+  {
+    lio_slam_core::SaturatedLidarNormalEquations<6> * eq = nullptr;
+    lio_slam_core::HitKeyframePrior * prior = nullptr;
+  } ctx;
+  std::array<double, 23> eps{};
+  kf.init_dyn_share_context(
+    nullptr,
+    nullptr,
+    nullptr,
+    [](void * raw, state_ikfom &, esekfom::dyn_share_datastruct<double> & d) {
+      auto * c = static_cast<EvalCtx *>(raw);
+      d.valid = true;
+      d.pose_equations = c->eq;
+      d.keyframes = c->prior;
+    },
+    &ctx,
+    1,
+    eps.data());
+  Filter::LidarThetaCovariance lidarCov = Filter::LidarThetaCovariance::Zero();
+  constexpr double kDegToRad = M_PI / 180.0;
+  lidarCov.diagonal().head<3>().setConstant(ledgerCfg.trans_m * ledgerCfg.trans_m);
+  lidarCov.diagonal().segment<3>(3).setConstant(std::pow(ledgerCfg.rot_deg * kDegToRad, 2));
+  lidarCov(6, 6) = ledgerCfg.tau_s * ledgerCfg.tau_s;
+  kf.setLidarThetaCovariance(lidarCov);
+
+  Cov p0 = Cov::Zero();
+  p0.diagonal().head<3>().setConstant(4e-4);
+  p0.diagonal().segment<3>(3).setConstant(4e-4);
+  p0.diagonal().segment<3>(12).setConstant(1e-2);
+  p0.diagonal().segment<3>(15).setConstant(1e-6);
+  p0.diagonal().segment<3>(18).setConstant(kInitBa);
+  p0.diagonal().tail<2>().setConstant(1e-5);
+  kf.change_P(p0);
+  kf.resetCalibration();
+
+  // Exact ground-truth factor matrix: columns 0..12 = Theta_13, columns 13..15 = current OU xi(t),
+  // columns 16.. = independent unit-normal stochastic factors.
+  const int maxCols = 16 + 23 + 23 + kScans * (23 + 6 + 1 + 3) + 64;
+  Eigen::MatrixXd E_live = Eigen::MatrixXd::Zero(23, maxCols);
+  Eigen::MatrixXd E_anchor1 = Eigen::MatrixXd::Zero(6, maxCols);
+  Eigen::MatrixXd E_anchor2 = Eigen::MatrixXd::Zero(6, maxCols);
+  Eigen::MatrixXd E_anchor3 = Eigen::MatrixXd::Zero(6, maxCols);
+  for (int c = 0; c < 13; ++c) {
+    // Standardized Theta columns in E carry sqrt(thetaCov(c, c)).
+  }
+  Eigen::VectorXd thetaSqrt(13);
+  for (int c = 0; c < 13; ++c)
+    thetaSqrt(c) = std::sqrt(kf.thetaCovariance()(c, c));
+
+  int nextCol = 16;
+  for (int i = 0; i < 23; ++i) {
+    if (p0(i, i) > 0.0)
+      E_live(i, nextCol++) = std::sqrt(p0(i, i));
+  }
+
+  // Pre-reset Epoch 1 updates: activate all 3 groups (7D LiDAR ledger, 6D wheel rigid, 3D gait bias xi)
+  // before cloning pre-epoch Anchor 1 and triggering kResetFilterOnly.
+  Filter::CalibrationHistory bPre = Filter::CalibrationHistory::Zero();
+  bPre(0, 0) = 0.8;
+  bPre(2, 2) = -0.6;
+  bPre(5, 5) = 0.4;
+  bPre(0, 6) = 1.2;
+  kf.applyLinearStep(Cov::Identity(), Cov::Zero(), &bPre);
+  for (int c = 0; c < 7; ++c)
+    E_live.col(c) += bPre.col(c) * thetaSqrt(c);
+
+  const fe::Row6xLiveMatrix fBase = exportPoseJacobian(Eigen::Quaterniond::Identity());
+  Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
+  lBase(0, 0) = 1.0;
+  lBase(2, 2) = 1.0;
+  lBase(5, 5) = 1.0;
+  lBase(0, 6) = 0.5;
+  fe::EndpointSummary ep1{};
+  ep1.stamp = fe::ClockStamp{setup.clockDomain, 1, 1000000000LL};
+  ep1.pOdomBase = Eigen::Vector3d::Zero();
+  ep1.qOdomBase = Eigen::Quaterniond::Identity();
+  ep1.construction = fe::EndpointConstruction::kCommittedFeScan;
+  ASSERT_NE(kf.calibrationHistory(), nullptr);
+  ASSERT_TRUE(companion.initialize(
+    cfg, exportLiveBlock(kf.get_P()), exportLiveTheta(*kf.calibrationHistory()), ep1, fBase, lBase));
+
+  kf.restartLinearSteps();
+  Eigen::Matrix<double, 1, 23> hWheel = Eigen::Matrix<double, 1, 23>::Zero();
+  hWheel(kVelX) = 1.0;
+  Eigen::Matrix<double, 1, 9> sWheel = Eigen::Matrix<double, 1, 9>::Zero();
+  sWheel(0) = 0.04;
+  sWheel(3) = -0.02;
+  sWheel(6) = 0.08;
+  const Scalar rWheel = Scalar::Constant(0.01);
+  Filter::LinearUpdateStep<1> wPre;
+  ASSERT_TRUE(kf.update_split<1>(1, hWheel, Scalar::Zero(), rWheel, Cov::Zero(), wPre, nullptr, &sWheel, nullptr, 1.0));
+  E_live.leftCols(nextCol) = wPre.transition * E_live.leftCols(nextCol);
+  E_live.col(7) -= wPre.gain * sWheel(0) * thetaSqrt(7);
+  E_live.col(10) -= wPre.gain * sWheel(3) * thetaSqrt(10);
+  E_live.col(13) -= wPre.gain * sWheel(6);  // xi_x(1.0)
+  E_live.col(nextCol++) = -wPre.gain * std::sqrt(rWheel(0, 0));
+  {
+    Cov preT, preQ, postT, postQ;
+    Filter::CalibrationHistory preTh, postTh;
+    Filter::XiCross preXi, postXi;
+    const auto rec = kf.takeLinearSteps(preT, preQ, preTh, postT, postQ, postTh, &preXi, &postXi);
+    ASSERT_TRUE(rec.stepped);
+    fe::LiveStateMatrix postA18 = exportLiveBlock(postT);
+    postA18(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
+    const fe::LiveXiMatrix postXi18 = exportLiveXi(postXi);
+    ASSERT_TRUE(companion.onLiveJosephStep(
+      postA18, exportLiveBlock(postQ), exportLiveTheta(postTh), &postXi18, rec.post_xi_decay));
+  }
+
+  fe::MapWriteWitness write1;
+  write1.writeKey = {1, 1, static_cast<std::uint8_t>(MapPointOrigin::kScanSeed)};
+  write1.scanTimeSec = 1.0;
+  write1.positionOdom = Eigen::Vector3d::Zero();
+  write1.rotationOdom = Eigen::Quaterniond::Identity();
+  write1.fWriteClone = fBase;
+  write1.lWriteTheta = lBase;
+  ASSERT_EQ(companion.onMapWriteCommitted(write1).decision.action, fe::AnchorAction::kCreateNewAnchor);
+  const std::uint16_t slot1 = companion.keyframeManager().lookupWriteBatchShortCov(write1.writeKey)->anchorSlot;
+  // Exact factor representation of Anchor 1's pose error: kappa_1 = E_live.topRows<6>() + lBase * Theta.
+  E_anchor1.leftCols(nextCol) = E_live.topRows<6>().leftCols(nextCol);
+  for (int c = 0; c < 7; ++c)
+    E_anchor1.col(c) += lBase.col(c) * thetaSqrt(c);
+
+  // Trigger unwitnessed filter-only reset (change_x): live error preserves pre-reset E_live (worst-case
+  // adversarial correlation rho = +1 with Anchor 1!) plus an independent reset perturbation within the folded P_.
+  state_ikfom stReset = kf.get_x();
+  kf.change_x(stReset);
+  const double pBaAfterReset = kf.get_P()(kBaZ, kBaZ);
+
+  if (wheelBeforeFirstLidar) {
+    // Regime B: wheel update runs BEFORE kResetFilterOnly / first pre-epoch LiDAR hit!
+    Filter::LinearUpdateStep<1> wReacq;
+    ASSERT_TRUE(
+      kf.update_split<1>(1, hWheel, Scalar::Zero(), rWheel, Cov::Zero(), wReacq, nullptr, &sWheel, nullptr, 1.05));
+    const double rho0 = Filter::gaitBiasDecay(0.05);
+    const double inn0 = std::sqrt(std::max(0.0, 1.0 - rho0 * rho0));
+    E_live.col(nextCol) = inn0 * E_live.col(13);
+    E_anchor1.col(nextCol) = inn0 * E_anchor1.col(13);
+    nextCol++;
+    E_live.col(13) *= rho0;
+    E_anchor1.col(13) *= rho0;
+    E_live.leftCols(nextCol) = wReacq.transition * E_live.leftCols(nextCol);
+    E_live.col(7) -= wReacq.gain * sWheel(0) * thetaSqrt(7);
+    E_live.col(10) -= wReacq.gain * sWheel(3) * thetaSqrt(10);
+    E_live.col(13) -= wReacq.gain * sWheel(6);
+    E_live.col(nextCol++) = -wReacq.gain * std::sqrt(rWheel(0, 0));
+  }
+
+  fe::EndpointSummary epReset = ep1;
+  epReset.stamp.ns = 1050000000LL;
+  fe::EpochTransition tr;
+  tr.kind = fe::EpochTransitionKind::kResetFilterOnly;
+  tr.resetPLl = exportLiveBlock(kf.get_P());
+  tr.resetJL = exportLiveTheta(*kf.calibrationHistory());
+  tr.resetML = exportLiveXi(kf.gaitBiasCross());
+  tr.lidarThetaScale = kf.effectiveLidarThetaScale();
+  tr.wheelThetaScale = kf.effectiveWheelThetaScale();
+  tr.xiScale = kf.effectiveXiScale();
+  tr.liveResetAlreadyDoubled = !kf.isResetLiveDecouplePending();
+  tr.resetEndpoint = epReset;
+  tr.resetFBaseLive = fBase;
+  tr.resetLBaseTheta = kf.effectiveLidarThetaScale() * lBase;
+  ASSERT_TRUE(companion.onEpochTransition(tr));
+  ASSERT_EQ(companion.exportEpoch(), 2U);
+
+  std::uint16_t slot2 = lio_slam_core::kNoAnchorSlot;
+  std::uint16_t slot3 = lio_slam_core::kNoAnchorSlot;
+  bool hasAnchor2 = false;
+  bool hasAnchor3 = false;
+
+  Cov qStep = Cov::Zero();
+  qStep.diagonal().head<3>().setConstant(2e-5);
+  qStep.diagonal().segment<3>(3).setConstant(1e-5);
+  qStep.diagonal().segment<3>(12).setConstant(1e-4);
+  qStep.diagonal().segment<3>(15).setConstant(2e-9);
+  qStep.diagonal().segment<3>(18).setConstant(kStepBa);
+  qStep.diagonal().tail<2>().setConstant(1e-8);
+
+  Cov phiStep = Cov::Identity();
+  phiStep(0, 12) = kDt;
+  phiStep(1, 13) = kDt;
+  phiStep(2, 14) = kDt;
+  phiStep(3, 15) = -kDt;
+  phiStep(4, 16) = -kDt;
+  phiStep(5, 17) = -kDt;
+  phiStep(12, 18) = -kDt;
+  phiStep(13, 19) = -kDt;
+  phiStep(14, 20) = -kDt;
+
+  for (int k = 0; k < kScans; ++k) {
+    const double tNow = 1.15 + k * kDt;
+    kf.restartLinearSteps();
+
+    // 1. IMU prediction + OU gait shift.
+    const double rhoStep = Filter::gaitBiasDecay(kDt);
+    const double innStep = std::sqrt(std::max(0.0, 1.0 - rhoStep * rhoStep));
+    E_live.col(nextCol) = innStep * E_live.col(13);
+    E_anchor1.col(nextCol) = innStep * E_anchor1.col(13);
+    if (hasAnchor2)
+      E_anchor2.col(nextCol) = innStep * E_anchor2.col(13);
+    if (hasAnchor3)
+      E_anchor3.col(nextCol) = innStep * E_anchor3.col(13);
+    nextCol++;
+    E_live.col(13) *= rhoStep;
+    E_anchor1.col(13) *= rhoStep;
+    if (hasAnchor2)
+      E_anchor2.col(13) *= rhoStep;
+    if (hasAnchor3)
+      E_anchor3.col(13) *= rhoStep;
+
+    kf.predict_exact_step(kf.get_x(), phiStep, qStep, kDt);
+    E_live.leftCols(nextCol) = phiStep * E_live.leftCols(nextCol);
+    for (int i = 0; i < 23; ++i) {
+      if (qStep(i, i) > 0.0)
+        E_live(i, nextCol++) = std::sqrt(qStep(i, i));
+    }
+    fe::LiveStateMatrix livePhi = exportLiveBlock(phiStep);
+    livePhi(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
+    ASSERT_TRUE(
+      companion.onLiveJosephStep(livePhi, exportLiveBlock(qStep), fe::LiveThetaMatrix::Zero(18, 13), nullptr, rhoStep));
+
+    // 2. Clustered LiDAR update: scans 0..99 hit pre-epoch Anchor 1 (+ current-epoch Anchor 2 once created);
+    //    scans 100..199 hit current-epoch Anchor 2 (+ Anchor 3 once created).
+    std::vector<std::uint16_t> hitSlots;
+    if (k < 100) {
+      hitSlots.push_back(slot1);
+      if (hasAnchor2)
+        hitSlots.push_back(slot2);
+    } else {
+      ASSERT_TRUE(hasAnchor2);
+      hitSlots.push_back(slot2);
+      if (hasAnchor3)
+        hitSlots.push_back(slot3);
+    }
+    std::sort(hitSlots.begin(), hitSlots.end());
+
+    lio_slam_core::SaturatedLidarNormalEquations<6> eq;
+    eq.G.setZero();
+    eq.b.setZero();
+    eq.hit_slots = hitSlots;
+    eq.slot_G.clear();
+    for (std::size_t h = 0; h < hitSlots.size(); ++h) {
+      fe::Matrix6d gBlk = fe::Matrix6d::Zero();
+      gBlk.diagonal() << 40.0, 35.0, 50.0, 30.0, 30.0, 45.0;
+      if (h == 1)
+        gBlk *= 0.6;
+      eq.slot_G.push_back(gBlk);
+      eq.G += gBlk;
+    }
+
+    lio_slam_core::LidarDeskewUpdate deskew;
+    deskew.lidar_theta_scale = kf.effectiveLidarThetaScale();
+    deskew.lidar_theta_reacquire_pending = kf.isLidarThetaReacquirePending();
+    deskew.reset_live_decouple_pending = kf.isResetLiveDecouplePending();
+    deskew.pre_step_decoupled_live = kf.isPreLidarDecoupledLive();
+
+    lio_slam_core::HitKeyframePrior prior;
+    prior.deskew = &deskew;
+    const auto & st = companion.storage();
+    const auto hits = static_cast<Eigen::Index>(hitSlots.size());
+    prior.gamma.assign(hitSlots.size(), fe::Matrix6d::Identity());
+    prior.prepareAnchorBlocks(23, 6 * hits);
+    prior.prepareAnchorSensitivity(6 * hits, 13);
+    prior.prepareAnchorXi(6 * hits);
+    prior.thetaCov = kf.thetaCovariance();
+    prior.liveTheta = *kf.calibrationHistory();
+    prior.poseTheta = Eigen::MatrixXd::Zero(6, 13);
+    prior.poseTheta.leftCols<7>() = deskew.lidar_theta_scale * lBase.leftCols<7>();
+
+    bool anyPreEpoch = false;
+    for (Eigen::Index r = 0; r < hits; ++r) {
+      const std::uint16_t s = hitSlots[static_cast<std::size_t>(r)];
+      const auto * rec = companion.keyframeManager().anchorRecord(s);
+      if (rec != nullptr && rec->bornExportEpoch < companion.exportEpoch())
+        anyPreEpoch = true;
+      const Eigen::Index sOff = fe::SkfPackedUpperStorage::poseOffset(s);
+      prior.anchorXi.middleRows<6>(6 * r) = st.mB().middleRows<6>(sOff);
+      prior.anchorTheta.middleRows<6>(6 * r) = st.jB().middleRows<6>(sOff);
+      const auto liveBlk = st.pLb().block<fe::kLiveUpdateDim, 6>(0, sOff);
+      for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
+        prior.liveAnchor.block<1, 6>(kExportLiveFromFilter[row], 6 * r) = liveBlk.row(static_cast<Eigen::Index>(row));
+      for (Eigen::Index c = r; c < hits; ++c) {
+        prior.anchor.block<6, 6>(6 * r, 6 * c) = st.getBbBlock(s, hitSlots[static_cast<std::size_t>(c)]);
+      }
+    }
+    const bool decouplePre = anyPreEpoch && !companion.isPreEpochAnchorsDecoupled();
+    const bool lidarReacq = deskew.lidar_theta_reacquire_pending && deskew.reset_live_decouple_pending;
+    const bool decoupleLive = (decouplePre || lidarReacq) && deskew.reset_live_decouple_pending;
+    prior.hasPreEpochAnchor = anyPreEpoch;
+    prior.needsLivePreEpochDecoupling = decoupleLive;
+    if (anyPreEpoch || decoupleLive) {
+      for (Eigen::Index r = 0; r < hits; ++r) {
+        const bool preR =
+          companion.keyframeManager().anchorRecord(hitSlots[static_cast<std::size_t>(r)])->bornExportEpoch <
+          companion.exportEpoch();
+        if (preR)
+          prior.liveAnchor.middleCols<6>(6 * r).setZero();
+        else if (decoupleLive)
+          prior.liveAnchor.middleCols<6>(6 * r) *= 2.0;
+        for (Eigen::Index c = r; c < hits; ++c) {
+          const bool preC =
+            companion.keyframeManager().anchorRecord(hitSlots[static_cast<std::size_t>(c)])->bornExportEpoch <
+            companion.exportEpoch();
+          auto blk = prior.anchor.block<6, 6>(6 * r, 6 * c);
+          if (preR != preC)
+            blk.setZero();
+          else if ((preR && decouplePre) || (!preR && decoupleLive))
+            blk *= 2.0;
+        }
+      }
+    }
+
+    ctx.eq = &eq;
+    ctx.prior = &prior;
+    double solveTime = 0.0;
+    kf.update_iterated_dyn_share_modified(0.001, solveTime);
+
+    const auto & lu = kf.clusteredPoseUpdate();
+    const auto stat = lio_slam_core::whitenLidarStatistic(eq);
+    // Exact ground-truth update of E_live: e+ = A e - sum_r W_r kappa_r - K_z (C * lBase * Theta_7 + n_z)
+    Eigen::MatrixXd nextE = lu.aTop18 * E_live.leftCols(nextCol);
+    for (std::size_t h = 0; h < hitSlots.size(); ++h) {
+      const Eigen::MatrixXd & anchorF = (hitSlots[h] == slot1)   ? E_anchor1
+                                        : (hitSlots[h] == slot2) ? E_anchor2
+                                                                 : E_anchor3;
+      nextE -= lu.wTop18.middleCols<6>(static_cast<Eigen::Index>(6 * h)) * anchorF.leftCols(nextCol);
+    }
+    E_live.leftCols(nextCol) = nextE;
+    const Eigen::Matrix<double, 23, 6> kModes = lu.gain * stat.modes;
+    for (int c = 0; c < 7; ++c)
+      E_live.col(c) -= kModes * lBase.col(c) * thetaSqrt(c);
+    for (int m = 0; m < 6; ++m)
+      E_live.col(nextCol++) = -lu.gain.col(m);
+
+    // Mirror LiDAR witness into Companion (including post-reacquire scale sync).
+    companion.applyResetPartitionScales(
+      kf.effectiveLidarThetaScale(), kf.effectiveWheelThetaScale(), kf.effectiveXiScale());
+    fe::LidarUpdateWitness lw;
+    lw.aTop18 = exportLiveBlock(lu.aTop18);
+    lw.aTop18(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
+    lw.hitSlots = hitSlots;
+    lw.wTop18 = Eigen::MatrixXd::Zero(fe::kLiveUpdateDim, 6 * hits);
+    for (std::size_t row = 0; row < kExportLiveFromFilter.size(); ++row)
+      lw.wTop18.row(static_cast<Eigen::Index>(row)) = lu.wTop18.row(kExportLiveFromFilter[row]).leftCols(6 * hits);
+    lw.cThetaTop18 = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
+    const Eigen::Matrix<double, 23, 7> onCal = lu.resetGain * (kf.effectiveLidarThetaScale() * lBase.leftCols<7>());
+    lw.cThetaTop18.leftCols<7>() = exportLiveTheta(onCal);
+    lw.qKTop18 = exportLiveBlock(lu.qKTop18);
+    lw.decoupledLivePrior = lu.decoupledLivePrior;
+    ASSERT_TRUE(companion.onLidarClusterUpdate(lw)) << "scan=" << k;
+
+    // 3. Post-LiDAR wheel update on every even scan.
+    if (k % 2 == 0) {
+      Filter::LinearUpdateStep<1> wStep;
+      ASSERT_TRUE(
+        kf.update_split<1>(1, hWheel, Scalar::Zero(), rWheel, Cov::Zero(), wStep, nullptr, &sWheel, nullptr, tNow));
+      E_live.leftCols(nextCol) = wStep.transition * E_live.leftCols(nextCol);
+      E_live.col(7) -= wStep.gain * sWheel(0) * thetaSqrt(7);
+      E_live.col(10) -= wStep.gain * sWheel(3) * thetaSqrt(10);
+      E_live.col(13) -= wStep.gain * sWheel(6);
+      E_live.col(nextCol++) = -wStep.gain * std::sqrt(rWheel(0, 0));
+
+      companion.applyResetPartitionScales(
+        kf.effectiveLidarThetaScale(), kf.effectiveWheelThetaScale(), kf.effectiveXiScale());
+      Cov preT, preQ, postT, postQ;
+      Filter::CalibrationHistory preTh, postTh;
+      Filter::XiCross preXi, postXi;
+      const auto rec = kf.takeLinearSteps(preT, preQ, preTh, postT, postQ, postTh, &preXi, &postXi);
+      ASSERT_TRUE(rec.stepped);
+      fe::LiveStateMatrix postA18 = exportLiveBlock(postT);
+      postA18(kExportUnusedLiveState, kExportUnusedLiveState) = 1.0;
+      const fe::LiveXiMatrix postXi18 = exportLiveXi(postXi);
+      ASSERT_TRUE(companion.onLiveJosephStep(postA18,
+                                             exportLiveBlock(postQ),
+                                             exportLiveTheta(postTh),
+                                             rec.post_has_xi ? &postXi18 : nullptr,
+                                             rec.post_xi_decay,
+                                             rec.post_decoupled_live));
+    }
+
+    // Create current-epoch Anchor 2 at k == 1 and Anchor 3 at k == 100.
+    if (k == 1 || k == 100) {
+      fe::MapWriteWitness wr;
+      wr.writeKey = {
+        static_cast<std::uint64_t>(10 + k), 1, static_cast<std::uint8_t>(MapPointOrigin::kScanIncremental)};
+      wr.scanTimeSec = tNow;
+      wr.positionOdom = Eigen::Vector3d((k == 1) ? 3.5 : 8.0, 0.0, 0.0);
+      wr.rotationOdom = Eigen::Quaterniond::Identity();
+      wr.fWriteClone = fBase;
+      wr.lWriteTheta = kf.effectiveLidarThetaScale() * lBase;
+      ASSERT_EQ(companion.onMapWriteCommitted(wr).decision.action, fe::AnchorAction::kCreateNewAnchor);
+      const std::uint16_t created = companion.keyframeManager().lookupWriteBatchShortCov(wr.writeKey)->anchorSlot;
+      Eigen::MatrixXd & dst = (k == 1) ? E_anchor2 : E_anchor3;
+      dst.leftCols(nextCol) = E_live.topRows<6>().leftCols(nextCol);
+      for (int c = 0; c < 7; ++c)
+        dst.col(c) += lBase.col(c) * thetaSqrt(c);
+      if (k == 1) {
+        slot2 = created;
+        hasAnchor2 = true;
+      } else {
+        slot3 = created;
+        hasAnchor3 = true;
+      }
+    }
+
+    // Verify exact Companion <-> esekf parity, analytical Loewner dominance, and linear O(k) P_ba walk on EVERY scan!
+    ASSERT_NE(kf.calibrationHistory(), nullptr);
+    EXPECT_LT((companion.storage().pLl() - exportLiveBlock(kf.get_P())).cwiseAbs().maxCoeff(), 1e-11)
+      << "regime=" << wheelBeforeFirstLidar << " scan=" << k;
+    EXPECT_LT((companion.storage().jL() - exportLiveTheta(*kf.calibrationHistory())).cwiseAbs().maxCoeff(), 1e-11)
+      << "regime=" << wheelBeforeFirstLidar << " scan=" << k;
+    EXPECT_LT((companion.storage().mL() - exportLiveXi(kf.gaitBiasCross())).cwiseAbs().maxCoeff(), 1e-11)
+      << "regime=" << wheelBeforeFirstLidar << " scan=" << k;
+
+    const Cov pTrue = E_live.leftCols(nextCol) * E_live.leftCols(nextCol).transpose();
+    const double minEig = Eigen::SelfAdjointEigenSolver<Cov>(kf.totalCovariance() - pTrue).eigenvalues().minCoeff();
+    EXPECT_GE(minEig, -1e-11) << "regime=" << wheelBeforeFirstLidar << " scan=" << k;
+    EXPECT_LE(kf.get_P()(kBaZ, kBaZ), 2.0 * pBaAfterReset + (k + 5.0) * 2.0 * kStepBa + 1e-12)
+      << "regime=" << wheelBeforeFirstLidar << " scan=" << k;
+  }
+
+  // 4096-trial Monte-Carlo check at scan 199 against reported totalCovariance().
+  constexpr int kTrials = 4096;
+  std::mt19937_64 rng(wheelBeforeFirstLidar ? 20261209ULL : 20261208ULL);
+  std::normal_distribution<double> stdNorm(0.0, 1.0);
+  Eigen::MatrixXd zMat(nextCol, kTrials);
+  for (int j = 0; j < kTrials; ++j) {
+    for (int i = 0; i < nextCol; ++i)
+      zMat(i, j) = stdNorm(rng);
+  }
+  const Eigen::MatrixXd samples = E_live.leftCols(nextCol) * zMat;
+  const Cov pMc = (samples * samples.transpose()) / static_cast<double>(kTrials);
+  const Cov pTrueFinal = E_live.leftCols(nextCol) * E_live.leftCols(nextCol).transpose();
+  const double maxTrueDiag = pTrueFinal.diagonal().maxCoeff();
+  EXPECT_LT((pMc - pTrueFinal).cwiseAbs().maxCoeff(), 0.12 * maxTrueDiag);
+  EXPECT_GE(Eigen::SelfAdjointEigenSolver<Cov>(kf.totalCovariance() - pMc).eigenvalues().minCoeff(),
+            -0.08 * maxTrueDiag);
+  kf.clear_dyn_share_context();
+}
+
+// T2-3 / NEW-P1-01 / FOLLOWUP-P2-01: 200-scan post-kResetFilterOnly multi-step matrix + 4096-trial MC oracle
+// covering both Regime A (LiDAR hits pre-epoch anchor before wheel) and Regime B (wheel decouples live first).
+TEST(SpatialKeyframeWitness, PostReset200ScanMultiStepOracleLoewnerDominanceAndBoundedness)
+{
+  runPostReset200ScanOracleRegime(false);
+  runPostReset200ScanOracleRegime(true);
 }
 }  // namespace

@@ -84,6 +84,20 @@ struct ScanImuBoundary
   static constexpr Stamp none = std::numeric_limits<Stamp>::min();
   std::array<Stamp, 3> latest{none, none, none};
   Stamp previous_end = none, previous_raw = none, first_new = none;
+  void reset() noexcept
+  {
+    latest = {none, none, none};
+    previous_end = none;
+    previous_raw = none;
+    first_new = none;
+  }
+  void seed(Stamp end_ns, Stamp last_raw_ns) noexcept
+  {
+    latest = {none, none, last_raw_ns};
+    previous_end = end_ns;
+    previous_raw = last_raw_ns;
+    first_new = none;
+  }
   void observe(Stamp stamp)
   {
     if (stamp <= latest[2])

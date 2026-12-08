@@ -57,6 +57,7 @@ struct PublishedCovarianceSteps
   const Sensitivity * preTheta = nullptr;
   const XiCross * preXi = nullptr;
   double preXiDecay = 1.0;
+  bool preDecoupledLive = false;
   // The scan's clustered pose update, when one closed; the filter's own, read before its next update.
   const lio_slam_core::CollectiveSkfUpdate<6, kExportFilterDim> * lidarUpdate = nullptr;
   // What followed it composed into one step P = A P A^T + Q; null when nothing did.
@@ -65,6 +66,7 @@ struct PublishedCovarianceSteps
   const Sensitivity * postTheta = nullptr;
   const XiCross * postXi = nullptr;
   double postXiDecay = 1.0;
+  bool postDecoupledLive = false;
 };
 
 /// The main filter at a published scan's end, for the export producer.
@@ -91,6 +93,10 @@ struct PublishedFilterState
   // The scan was pinned to, or pulled toward, the pose of its parked anchor: a past state of the filter whose
   // error the covariance does not relate to the present one.
   bool unmodelledAnchor = false;
+  double lidarThetaScale = 1.0;
+  double wheelThetaScale = 1.0;
+  double xiScale = 1.0;
+  bool liveResetAlreadyDoubled = false;
 };
 
 struct PublishedWitnessScan

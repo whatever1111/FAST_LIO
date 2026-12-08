@@ -928,6 +928,8 @@ inline bool FixedMapSkfCompanion::initialize(const CompanionConfig & cfg,
   thetaCapacityExceeded_ = false;
   priorMapActive_ = cfg.priorMapActive;
   touchedPreEpochAnchor_ = false;
+  preEpochAnchorsDecoupled_ = true;
+  liveResetAlreadyDoubled_ = true;
   exportEpoch_ = 1;
   coordinateEpoch_ = 1;
   mapGeneration_ = 1;
@@ -1217,14 +1219,27 @@ inline bool FixedMapSkfCompanion::onLidarClusterUpdate(const LidarUpdateWitness 
     return false;
   }
 
+  const auto isPreEpochSlot = [this](std::uint16_t slot) noexcept {
+    const SpatialAnchorRecord * rec = kfMgr_.anchorRecord(slot);
+    return rec != nullptr && rec->bornExportEpoch < exportEpoch_;
+  };
+
   // Detect hits on pre-epoch anchors retained after ResetFilterOnly / non-continuous recovery.
   bool hitPreEpoch = false;
   for (const std::uint16_t slot : witness.hitSlots) {
-    const SpatialAnchorRecord * rec = kfMgr_.anchorRecord(slot);
-    if (rec != nullptr && rec->bornExportEpoch < exportEpoch_) {
+    if (isPreEpochSlot(slot)) {
       hitPreEpoch = true;
       break;
     }
+  }
+
+  if (witness.decoupledLivePrior) {
+    storage_.scalePartitionStochasticBlocks(/*targetPreEpoch=*/false, 2.0, isPreEpochSlot);
+    liveResetAlreadyDoubled_ = true;
+  }
+  if (hitPreEpoch && !preEpochAnchorsDecoupled_) {
+    storage_.scalePartitionStochasticBlocks(/*targetPreEpoch=*/true, 2.0, isPreEpochSlot);
+    preEpochAnchorsDecoupled_ = true;
   }
 
   const auto kHit = static_cast<int>(witness.hitSlots.size());
@@ -1261,10 +1276,21 @@ inline bool FixedMapSkfCompanion::onLiveJosephStep(const LiveStateMatrix & aPost
                                                    const LiveStateMatrix & qPost,
                                                    const LiveThetaMatrix & bThetaPost,
                                                    const LiveXiMatrix * bXiPost,
-                                                   double xiDecay)
+                                                   double xiDecay,
+                                                   bool decoupledLivePrior)
 {
-  if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched() ||
-      !storage_.predict(aPost, qPost, bThetaPost, bXiPost, xiDecay)) {
+  if (!initialized_ || thetaCapacityExceeded_ || storage_.isOverflowLatched()) {
+    return false;
+  }
+  if (decoupledLivePrior) {
+    const auto isPreEpochSlot = [this](std::uint16_t slot) noexcept {
+      const SpatialAnchorRecord * rec = kfMgr_.anchorRecord(slot);
+      return rec != nullptr && rec->bornExportEpoch < exportEpoch_;
+    };
+    storage_.scalePartitionStochasticBlocks(/*targetPreEpoch=*/false, 2.0, isPreEpochSlot);
+    liveResetAlreadyDoubled_ = true;
+  }
+  if (!storage_.predict(aPost, qPost, bThetaPost, bXiPost, xiDecay)) {
     return false;
   }
   // A base pinned at a past stamp runs through this step as it does through a prediction of no duration.
@@ -1532,6 +1558,45 @@ inline void FixedMapSkfCompanion::finishEpochTransition(const EpochTransition & 
   pushCurrentCheckpoint();
 }
 
+inline void FixedMapSkfCompanion::applyResetPartitionScales(const EpochTransition & transition) noexcept
+{
+  bool hasPreAnchors = false;
+  bool anyPreLidar = false;
+  bool anyPreWheel = false;
+  bool anyPreXi = false;
+  const int dTheta = storage_.thetaDim();
+  for (const std::uint16_t s : storage_.activeSlots()) {
+    const SpatialAnchorRecord * rec = kfMgr_.anchorRecord(s);
+    if (rec == nullptr || rec->bornExportEpoch >= exportEpoch_) {
+      continue;
+    }
+    hasPreAnchors = true;
+    const Eigen::Index off = storage_.poseOffset(s);
+    if (dTheta >= 7 && !storage_.jB().block<kPoseTangentDim, 7>(off, 0).isZero(0.0)) {
+      anyPreLidar = true;
+    }
+    if (dTheta > 7 && !storage_.jB().block(off, 7, kPoseTangentDim, dTheta - 7).isZero(0.0)) {
+      anyPreWheel = true;
+    }
+    if (!storage_.mB().middleRows<kPoseTangentDim>(off).isZero(0.0)) {
+      anyPreXi = true;
+    }
+  }
+  const bool resetJLZeroLidar =
+    !transition.resetJL.has_value() || transition.resetJL->cols() < 7 || transition.resetJL->leftCols<7>().isZero(0.0);
+  const bool resetJLZeroWheel = !transition.resetJL.has_value() || transition.resetJL->cols() <= 7 ||
+                                transition.resetJL->rightCols(transition.resetJL->cols() - 7).isZero(0.0);
+  const bool resetMLZero = !transition.resetML.has_value() || transition.resetML->isZero(0.0);
+  const bool lidarScaled = transition.lidarThetaScale.has_value() ? (*transition.lidarThetaScale > 1.0 + 1e-9)
+                                                                  : (anyPreLidar && resetJLZeroLidar);
+  const bool wheelScaled = transition.wheelThetaScale.has_value() ? (*transition.wheelThetaScale > 1.0 + 1e-9)
+                                                                  : (anyPreWheel && resetJLZeroWheel);
+  const bool xiScaled = transition.xiScale.has_value() ? (*transition.xiScale > 1.0 + 1e-9) : (anyPreXi && resetMLZero);
+  storage_.applyIdempotentResetScales(lidarScaled, wheelScaled, xiScaled);
+  preEpochAnchorsDecoupled_ = !hasPreAnchors;
+  liveResetAlreadyDoubled_ = !hasPreAnchors || transition.liveResetAlreadyDoubled;
+}
+
 inline bool FixedMapSkfCompanion::applyRecoveryEpochTransition(const EpochTransition & transition)
 {
   if (!validateTransitionResets(transition)) {
@@ -1553,6 +1618,7 @@ inline bool FixedMapSkfCompanion::applyRecoveryEpochTransition(const EpochTransi
                                 transition.resetML.has_value() ? &(*transition.resetML) : nullptr)) {
       return false;
     }
+    applyResetPartitionScales(transition);
   } else {
     // Continuous recovery on current map: SKF stayed live during kLost observation.
     kfMgr_.retagActiveAnchorsOnGeneration(mapGeneration_, oldEpoch, exportEpoch_);
@@ -1588,6 +1654,7 @@ inline bool FixedMapSkfCompanion::applyResetFilterOnlyTransition(const EpochTran
     storage_.resetLiveOnly(defaultP, defaultJ);
   }
   touchedPreEpochAnchor_ = false;
+  applyResetPartitionScales(transition);
   finishEpochTransition(transition);
   return true;
 }
@@ -1618,6 +1685,8 @@ inline bool FixedMapSkfCompanion::applyResetMapAndFilterTransition(const EpochTr
     storage_.resetAll(defaultP, defaultJ);
   }
   touchedPreEpochAnchor_ = false;
+  preEpochAnchorsDecoupled_ = true;
+  liveResetAlreadyDoubled_ = true;
   finishEpochTransition(transition);
   return true;
 }
@@ -1646,6 +1715,8 @@ inline bool FixedMapSkfCompanion::onEpochTransition(const EpochTransition & tran
       kfMgr_.clear();
       storage_.retireAllOfKind(SlotKind::kSpatialKeyframe);
       clearUnknownStochasticAnchors();
+      preEpochAnchorsDecoupled_ = true;
+      liveResetAlreadyDoubled_ = true;
       return true;
     }
     case EpochTransitionKind::kResetMapAndFilter:

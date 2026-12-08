@@ -380,6 +380,7 @@ struct LidarUpdateWitness
   // A row matched a map point that no keyframe accounts for, and the gain took the point as exact: the
   // update brings an error in that the covariance does not hold.
   bool unanchoredRows = false;
+  bool decoupledLivePrior = false;
 };
 
 struct MapWriteWitness
@@ -429,6 +430,10 @@ struct EpochTransition
   // follow to the end. The covariance is replaced; what the state carries of unmodelled error, and how it
   // depends on the parameters, is not known, and the epoch that starts here says so of both.
   bool unwitnessedHistory = false;
+  std::optional<double> lidarThetaScale;
+  std::optional<double> wheelThetaScale;
+  std::optional<double> xiScale;
+  bool liveResetAlreadyDoubled = false;
 };
 
 struct EpochHealthSnapshot
@@ -491,7 +496,8 @@ public:
                         const LiveStateMatrix & qPost,
                         const LiveThetaMatrix & bThetaPost,
                         const LiveXiMatrix * bXiPost = nullptr,
-                        double xiDecay = 1.0);
+                        double xiDecay = 1.0,
+                        bool decoupledLivePrior = false);
   /// The live state took in something whose error no covariance here relates to it: a past pose of the filter
   /// it was set or pulled to. Every relative of the epoch says from here on that its stochastic part is not
   /// known, and so does every keyframe cloned meanwhile.
@@ -548,6 +554,8 @@ public:
   std::uint32_t mapGeneration() const noexcept { return mapGeneration_; }
   bool isInitialized() const noexcept { return initialized_; }
   bool isPriorMapActive() const noexcept { return priorMapActive_; }
+  bool isPreEpochAnchorsDecoupled() const noexcept { return preEpochAnchorsDecoupled_; }
+  bool isLiveResetAlreadyDoubled() const noexcept { return liveResetAlreadyDoubled_; }
   // Whether the live state currently carries an error source its covariance does not model.
   SourceRelationship stochasticRelationship() const noexcept { return stochasticRelationship_; }
   /// The oldest stamp a base can still be pinned at.
@@ -598,6 +606,7 @@ private:
                                                  const ClockStamp & keepStamp) noexcept;
   bool validateTransitionResets(const EpochTransition & transition) const noexcept;
   void finishEpochTransition(const EpochTransition & transition);
+  void applyResetPartitionScales(const EpochTransition & transition) noexcept;
   bool applyRecoveryEpochTransition(const EpochTransition & transition);
   bool applyResetFilterOnlyTransition(const EpochTransition & transition);
   bool applyResetMapAndFilterTransition(const EpochTransition & transition);
@@ -636,6 +645,8 @@ private:
   bool thetaCapacityExceeded_ = false;
   bool priorMapActive_ = false;
   bool touchedPreEpochAnchor_ = false;
+  bool preEpochAnchorsDecoupled_ = true;
+  bool liveResetAlreadyDoubled_ = true;
   // The Stage 1 walking tilt window puts an error into the live state that P_LL does not model. It stays
   // there until the live covariance is reset, and every spatial keyframe cloned meanwhile carries it too.
   bool liveHasUnknownStochastic_ = false;

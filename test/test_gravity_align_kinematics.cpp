@@ -2400,9 +2400,144 @@ TEST(ImuSpecificForceWindow, DependentClosureCarriesSixRigidLegColumnsIn13DAndBo
       step2.transition * xi1 - rho * step2.gain * closure.persistent_structure.rightCols<3>();
     const Eigen::Matrix<double, kStateDim, 3> xi2_fresh =
       -innov * step2.gain * closure.persistent_structure.rightCols<3>();
-    const StateCov truth_total2 = indep2 + xi2_carried * xi2_carried.transpose() +
-                                  xi2_fresh * xi2_fresh.transpose() + expected_j2 * expected_j2.transpose();
+    const StateCov truth_total2 = indep2 + xi2_carried * xi2_carried.transpose() + xi2_fresh * xi2_fresh.transpose() +
+                                  expected_j2 * expected_j2.transpose();
     EXPECT_GE(leastEigenvalue(filter.totalCovariance() - truth_total2), -1e-12 * scale1)
       << static_cast<int>(correlation);
+  }
+}
+
+// Live M20 forensic regression (60-scan shared feedback + fused 5-row static gravity + zero_rate closure):
+// (1) Across 60 scans (6.0 s) with per-scan IMU prediction, LiDAR onSharedFeedbackCov, and wheel onSharedFeedback,
+//     window.dependentCovariance() dominates the exact 23D IMU-driven error Gram while keeping P_dep(ba, ba)
+//     at O(1) random walk (< 2x of 60 * q_ba, zero 2^60 blowup and zero wheelImuPrior double-addition).
+// (2) On a closed resting window, the fused 5-row static update (2-row gravity + 3-row zero_rate with block
+//     Cauchy-Schwarz joint shared noise) dominates the exact post-closure ground-truth error covariance across all
+//     16 adversarial correlation combinations while avoiding the 3.5x sequential double-split P_ba inflation.
+TEST(ImuSpecificForceWindow, SixtyScanSharedFeedbackAndFusedStaticClosureStayTightAndDominateTruth)
+{
+  constexpr int kScans = 60;
+  constexpr double kStep = 0.1;
+  constexpr int kVelIdx = decltype(state_ikfom::vel)::IDX;
+  fast_lio::ImuContinuousPsd psd;
+  psd.gyr = Eigen::Vector3d::Constant(2.85e-7);
+  psd.acc = Eigen::Vector3d::Constant(2.3e-5);
+  psd.b_gyr = Eigen::Vector3d::Constant(2.0e-10);
+  psd.b_acc = Eigen::Vector3d::Constant(3.0e-9);
+
+  ImuSpecificForceWindow window;
+  window.restart(fast_lio::restingEdge());
+  Eigen::MatrixXd E_dep = Eigen::MatrixXd::Zero(kStateDim, kScans * (kStateDim + 5));
+  int cols = 0;
+
+  for (int s = 0; s < kScans; ++s) {
+    fast_lio::ImuStepInput in;
+    in.h = kStep;
+    in.gravity_tangent = gravityTangent();
+    in.specific_force = Eigen::Vector3d(0.0, 0.0, fast_lio::G_m_s2);
+    const fast_lio::ImuSamplePair pair = densePair(s, psd, kStep);
+    const fast_lio::ExactImuStep23 disc = sampledStep(in, psd, pair);
+    window.openScan();
+    window.accumulateSubstep(in, pair, Eigen::Vector3d::Zero(), in.specific_force, psd, disc.phi, disc.qd);
+    window.noteScan(true);
+
+    E_dep.leftCols(cols) = disc.phi * E_dep.leftCols(cols);
+    const Eigen::MatrixXd qRoot = squareRoot(disc.qd);
+    E_dep.middleCols(cols, kStateDim) = qRoot;
+    cols += kStateDim;
+
+    // LiDAR deskew shared feedback on pose/rot (no direct ba feedback) + contracting pose transition.
+    StateCov tLidar = StateCov::Identity();
+    tLidar.topLeftCorner<6, 6>() *= 0.65;
+    Eigen::Matrix<double, kStateDim, 2> kLidar = Eigen::Matrix<double, kStateDim, 2>::Zero();
+    kLidar(2, 0) = 0.08;
+    kLidar(4, 1) = 0.03;
+    const Eigen::Matrix2d rLidarShared = 1e-6 * Eigen::Matrix2d::Identity();
+    window.onSharedFeedbackCov(tLidar, kLidar * rLidarShared * kLidar.transpose());
+    E_dep.leftCols(cols) = tLidar * E_dep.leftCols(cols);
+    E_dep.middleCols<2>(cols) = -1e-3 * kLidar;
+    cols += 2;
+
+    // Wheel shared feedback on velocity/attitude (no direct ba feedback) + contracting vel transition.
+    StateCov tWheel = StateCov::Identity();
+    tWheel.block<3, 3>(kVelIdx, kVelIdx) *= 0.55;
+    Eigen::Matrix<double, kStateDim, 3> kWheel = Eigen::Matrix<double, kStateDim, 3>::Zero();
+    kWheel.middleRows<3>(kVelIdx) = 0.35 * Eigen::Matrix3d::Identity();
+    const Eigen::Matrix3d rWheelShared = 4e-6 * Eigen::Matrix3d::Identity();
+    window.onSharedFeedback(tWheel, kWheel, rWheelShared);
+    E_dep.leftCols(cols) = tWheel * E_dep.leftCols(cols);
+    E_dep.middleCols<3>(cols) = -2e-3 * kWheel;
+    cols += 3;
+  }
+
+  const StateCov G_true = E_dep.leftCols(cols) * E_dep.leftCols(cols).transpose();
+  const StateCov G_rep = window.dependentCovariance();
+  const double gScale = std::max(1e-12, G_true.cwiseAbs().maxCoeff());
+  EXPECT_GE(leastEigenvalue(G_rep - G_true), -1e-12 * gScale);
+  const double exactBaWalk = kScans * kStep * psd.b_acc(0);
+  EXPECT_LT(G_rep(kAccelBias, kAccelBias), 25.0 * exactBaWalk);
+  EXPECT_LT(G_rep(kAccelBias, kAccelBias), 1e-6);  // < 2.5% of M20 init_ba_cov = 4.0e-5!
+
+  // Now evaluate the 6.0 s static closure and run the fused 5-row (gravity + zero_rate) dependent update.
+  SpecificForceWindowParams params;
+  params.noise_static = 0.0008;
+  const SpecificForceClosure closure = window.evaluateClosure(fast_lio::restingEdge(), params);
+  ASSERT_TRUE(closure.valid);
+  ASSERT_TRUE(closure.all_static);
+
+  StateCov P0 = StateCov::Zero();
+  P0.diagonal().head<3>().setConstant(1e-4);
+  P0.diagonal().segment<3>(3).setConstant(1e-4);
+  P0.diagonal().segment<3>(kVelIdx).setConstant(1e-3);
+  P0.diagonal().segment<3>(kGyroBias).setConstant(1e-6);
+  P0.diagonal().segment<3>(kAccelBias).setConstant(4.0e-5);
+  P0.diagonal().tail<2>().setConstant(1e-5);
+  const StateCov P = P0 + G_rep;
+
+  const state_ikfom at = restState(Eigen::Matrix3d::Identity(), kWorldGravity, kZero);
+  Eigen::Matrix<double, 5, kStateDim> H5 = Eigen::Matrix<double, 5, kStateDim>::Zero();
+  H5.topRows<2>() = closureRows(closure, at);
+  H5.block<3, 3>(2, kGyroBias).setIdentity();
+  Eigen::Matrix<double, 5, 1> r5 = Eigen::Matrix<double, 5, 1>::Zero();
+  r5.head<2>() = closureResidual(closure, at);
+  r5.tail<3>() = closure.mean_rate;
+  Eigen::Matrix<double, 5, 5> own5 = Eigen::Matrix<double, 5, 5>::Zero();
+  own5.topLeftCorner<2, 2>() = closure.own_noise;
+  Eigen::Matrix<double, 5, 5> shared5 = Eigen::Matrix<double, 5, 5>::Zero();
+  const double a = std::sqrt(std::max(0.0, closure.shared_noise.trace()));
+  const double b = closure.duration * std::sqrt(std::max(0.0, closure.rate_noise.trace()));
+  const double alpha = (a > 0.0 && b > 0.0) ? (b / a) : 0.0;
+  shared5.topLeftCorner<2, 2>() = (1.0 + alpha) * closure.shared_noise;
+  shared5.bottomRightCorner<3, 3>() = (alpha > 0.0 ? (1.0 + 1.0 / alpha) : 1.0) * closure.rate_noise;
+
+  Filter fused;
+  state_ikfom stFused = at;
+  fused.change_x(stFused);
+  fused.change_P(P);
+  Filter::LinearUpdateStep<5> step5;
+  ASSERT_TRUE(fused.update_split<5>(5, H5, r5, own5 + 2.0 * shared5, G_rep, step5, nullptr, nullptr, &shared5));
+
+  // Fused 5-row closure keeps P_ba tight (< 4.2e-5 vs sequential double-split > 1.5e-4!).
+  EXPECT_LT(fused.get_P()(kAccelBias, kAccelBias), 4.2e-5);
+
+  const Eigen::MatrixXd depRoot = squareRoot(G_true);
+  const Eigen::MatrixXd gravRoot = squareRoot(closure.shared_noise).leftCols<2>();
+  const Eigen::MatrixXd rateRoot = squareRoot(closure.rate_noise).leftCols<3>();
+  const std::array<Correlation, 4> correlations{
+    Correlation::kNone, Correlation::kAlong, Correlation::kAgainst, Correlation::kOblique};
+  for (const Correlation gc : correlations) {
+    for (const Correlation rc : correlations) {
+      const Eigen::MatrixXd gShared = gravRoot * sharedDirections(H5.topRows<2>() * depRoot, gc);
+      const Eigen::MatrixXd rShared = rateRoot * sharedDirections(H5.bottomRows<3>() * depRoot, rc);
+      Eigen::MatrixXd jointShared = Eigen::MatrixXd::Zero(5, depRoot.cols());
+      jointShared.topRows<2>() = gShared;
+      jointShared.bottomRows<3>() = rShared;
+      const StateCov indep =
+        step5.transition * P0 * step5.transition.transpose() + step5.gain * own5 * step5.gain.transpose();
+      const Eigen::MatrixXd driven = step5.transition * depRoot - step5.gain * jointShared;
+      const StateCov truth = indep + driven * driven.transpose();
+      const double sc = truth.cwiseAbs().maxCoeff();
+      EXPECT_GE(leastEigenvalue(fused.get_P() - truth), -1e-12 * sc);
+    }
   }
 }

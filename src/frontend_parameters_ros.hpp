@@ -149,6 +149,9 @@ private:
   void declareCalibrationLedger(rclcpp::Node & node);
 
   FrontendParams values_;
+  bool observation_en_ = false;
+  double zupt_vel_reset_sigma_ = 0.0;
+  double zupt_gyro_thresh_ = 0.0;
 #ifdef FASTLIO_TEST_HOOKS
   fast_lio_test::EffectiveRecorder locals_for_test_;
 #endif

@@ -22,10 +22,10 @@ laser_mapping:
       timestamp_unit: 0
       scan_rate: 10
     mapping:
-      acc_cov: 1.9969785444119405e-5
-      gyr_cov: 7.818171974849094e-6
-      b_acc_cov: 3.2178329676766285e-7
-      b_gyr_cov: 1.7820159348183808e-7
+      acc_cov: 1.9969785444119404e-05
+      gyr_cov: 7.818171974849094e-06
+      b_acc_cov: 3.2178329676766284e-07
+      b_gyr_cov: 1.7820159348183808e-07
       det_range: 60.0
       extrinsic_est_en: true
       extrinsic_T:
@@ -63,6 +63,8 @@ laser_mapping:
     prior_map_align: as_delivered
     prior_map_voxel: 0.0
     prior_map_freeze: false
+    zupt_vel_reset_sigma: 0.05
+    guard_vel_reset_sigma: 0.5
     wheel_odom_en: false
     wheel_topic: ''
     wheel_speed_scale: 1.0

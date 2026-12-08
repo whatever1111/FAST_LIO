@@ -159,6 +159,7 @@ void FrontendParameters::declareActivation(rclcpp::Node & node,
 {
   const OutputParameterSpecs output{};
   observation_en = declareValue(node, output.publish_frontend_observation);
+  observation_en_ = observation_en;
   reference_health_en = declareValue(node, output.publish_reference_health);
   clock_domain = declareValue(node, output.publish_frontend_clock_domain);
   const double frontendIdlePeriod = declareValue(node, output.publish_frontend_idle_period_sec);
@@ -417,6 +418,16 @@ void FrontendParameters::readResetSigmasAndGravity(const rclcpp::Node & node, do
   const ConstraintParameterSpecs constraints{};
   readInto(node, recovery.guard_vel_reset_sigma, values_.guard_vel_reset_sigma);
   readInto(node, recovery.zupt_vel_reset_sigma, zupt_vel_reset_sigma);
+  if (!std::isfinite(values_.guard_vel_reset_sigma) || values_.guard_vel_reset_sigma < 0.0) {
+    RCLCPP_FATAL(
+      node.get_logger(), "guard_vel_reset_sigma must be finite and >= 0, got %g", values_.guard_vel_reset_sigma);
+    throw std::invalid_argument("guard_vel_reset_sigma");
+  }
+  if (!std::isfinite(zupt_vel_reset_sigma) || zupt_vel_reset_sigma < 0.0) {
+    RCLCPP_FATAL(node.get_logger(), "zupt_vel_reset_sigma must be finite and >= 0, got %g", zupt_vel_reset_sigma);
+    throw std::invalid_argument("zupt_vel_reset_sigma");
+  }
+  zupt_vel_reset_sigma_ = zupt_vel_reset_sigma;
   readInto(node, constraints.gravity_align_lin_accel_comp, values_.gravity_align_lin_accel_comp);
   readInto(node, constraints.gravity_align_vel_sigma_scale, values_.gravity_align_vel_sigma_scale);
   readInto(node, constraints.gravity_align_noise_static, values_.gravity_align_noise_static);
@@ -524,6 +535,7 @@ void FrontendParameters::readHoleAndZupt(const rclcpp::Node & node,
   readInto(node, recovery.guard_hole_max_accel, values_.guard_hole_max_accel);
   readInto(node, recovery.divergence_guard_streak, values_.divergence_guard_streak);
   readInto(node, recovery.zupt_gyro_thresh, zupt_gyro_thresh);
+  zupt_gyro_thresh_ = zupt_gyro_thresh;
   readInto(node, recovery.zupt_acc_span_ratio, zupt_acc_span_ratio);
   readInto(node, recovery.zupt_wheel_speed_thresh, zupt_wheel_speed_thresh);
   readInto(node, recovery.zupt_wheel_max_age, zupt_wheel_max_age);
@@ -975,6 +987,24 @@ void FrontendParameters::readWheel(const rclcpp::Node & node, FrontendStartup & 
   }
   values_.wheel_lever_arm = Eigen::Vector3d(lever[0], lever[1], lever[2]);
   checkWheelModel(node, values_);
+  if (observation_en_ && !values_.extrinsic_est_en &&
+      (values_.fe_calibration_ledger.present || values_.guard_hole_en)) {
+    const bool zupt_active = zupt_gyro_thresh_ > 0.0 || values_.parked_hold.enabled || values_.wheel_odom_en;
+    const bool guard_active = values_.guard_hole_en || values_.guard_engulf_streak > 0 ||
+                              values_.divergence_guard_max_speed > 0.0 || values_.runaway.hold_sec > 0.0;
+    if (zupt_active && !(zupt_vel_reset_sigma_ > 0.0)) {
+      RCLCPP_FATAL(node.get_logger(),
+                   "zupt_vel_reset_sigma must be > 0 when FE Export v2 is active (got %g)",
+                   zupt_vel_reset_sigma_);
+      throw std::invalid_argument("zupt_vel_reset_sigma must be > 0 when FE Export v2 is active");
+    }
+    if (guard_active && !(values_.guard_vel_reset_sigma > 0.0)) {
+      RCLCPP_FATAL(node.get_logger(),
+                   "guard_vel_reset_sigma must be > 0 when FE Export v2 is active (got %g)",
+                   values_.guard_vel_reset_sigma);
+      throw std::invalid_argument("guard_vel_reset_sigma must be > 0 when FE Export v2 is active");
+    }
+  }
 #ifdef FASTLIO_TEST_HOOKS
   locals_for_test_.value("wheel_extrinsic_R", wext);
   locals_for_test_.value("wheel_topic", startup.wheel_topic);

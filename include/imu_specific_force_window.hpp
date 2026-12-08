@@ -405,8 +405,12 @@ public:
     if (!enabled_) {
       return;
     }
-    const StateMatrix carried = phi * dependent_ * phi.transpose();
-    dependent_ = 0.5 * (carried + carried.transpose()) + qd;
+    const StateMatrix carried = phi * dependent_pred_ * phi.transpose();
+    dependent_pred_ = 0.5 * (carried + carried.transpose()) + qd;
+    if (dependent_s_ > 0.0) {
+      const StateMatrix carried_u = phi * dependent_u_ * phi.transpose();
+      dependent_u_ = 0.5 * (carried_u + carried_u.transpose());
+    }
     steps_read_ns_ = std::max(steps_read_ns_, pair.tail.stamp_ns);
     if (armed_ && pair.head.stamp_ns <= watermark_ns_) {
       if (duration_ > 0.0 || (start_.valid && !start_.rest_only)) {
@@ -501,13 +505,46 @@ public:
   /// independent of the IMU's: the part G moves along.
   void onFilterLinearStep(const StateMatrix & transition)
   {
-    const StateMatrix carried = transition * dependent_ * transition.transpose();
-    dependent_ = 0.5 * (carried + carried.transpose());
+    const StateMatrix carried = transition * dependent_pred_ * transition.transpose();
+    dependent_pred_ = 0.5 * (carried + carried.transpose());
+    if (dependent_s_ > 0.0) {
+      const StateMatrix carried_u = transition * dependent_u_ * transition.transpose();
+      dependent_u_ = 0.5 * (carried_u + carried_u.transpose());
+    }
   }
 
   /// The filter's covariance moved in a way no transition states (esekf takeUpdateTransition() false): its part G is
   /// not known any more, and the window ends.
   void onFilterStepUnknown() { reset(); }
+
+  /// Accumulates a shared-IMU feedback covariance `gain_shared_cov = K R_shared K^T` into the window's Hilbert
+  /// Cauchy-Schwarz accumulator after carrying the existing prediction and feedback terms through `transition`,
+  /// without re-adding any prior prediction window already present in `dependent_pred_`.
+  void onSharedFeedbackCov(const StateMatrix & transition, const StateMatrix & gain_shared_cov)
+  {
+    if (!enabled_) {
+      return;
+    }
+    onFilterLinearStep(transition);
+    const StateMatrix sym = 0.5 * (gain_shared_cov + gain_shared_cov.transpose());
+    const double w = metricNorm(sym);
+    if (w > 0.0) {
+      dependent_u_ += sym / w;
+      dependent_s_ += w;
+    }
+  }
+
+  template<typename Gain, typename Shared>
+  void onSharedFeedback(const StateMatrix & transition,
+                        const Eigen::MatrixBase<Gain> & gain,
+                        const Eigen::MatrixBase<Shared> & shared)
+  {
+    if (!enabled_) {
+      return;
+    }
+    const StateMatrix delta = gain * shared * gain.transpose();
+    onSharedFeedbackCov(transition, delta);
+  }
 
   /// A split covariance intersection update (esekf update_split) took the prior P + G and the shared noise bound
   /// `shared` twice: e+ = transition e - gain v. The part of the error the IMU noise since the window's start and the
@@ -517,9 +554,12 @@ public:
                          const Eigen::MatrixBase<Gain> & gain,
                          const Eigen::MatrixBase<Shared> & shared)
   {
-    StateMatrix bound = transition * dependent_ * transition.transpose();
+    const StateMatrix current = dependentCovariance();
+    StateMatrix bound = transition * current * transition.transpose();
     bound.noalias() += gain * shared * gain.transpose();
-    dependent_ = bound + bound.transpose();
+    dependent_pred_ = bound + bound.transpose();
+    dependent_u_.setZero();
+    dependent_s_ = 0.0;
   }
 
   /// A scan starts. Steps of an earlier scan that ended without noteScan() are of a body nobody said rested.
@@ -548,7 +588,25 @@ public:
   /// S: z per gyro bias error held over the window.
   const Eigen::Matrix<double, 6, 3> & gyroBiasMap() const { return gyro_bias_map_; }
   /// G: the part of the filter's covariance the IMU noise since the last window ended drives.
-  const StateMatrix & dependentCovariance() const { return dependent_; }
+  const StateMatrix & dependentCovariance() const
+  {
+    if (!(dependent_s_ > 0.0)) {
+      dependent_cached_ = dependent_pred_;
+      return dependent_cached_;
+    }
+    const StateMatrix meas = dependent_s_ * dependent_u_;
+    const double a = metricNorm(dependent_pred_);
+    const double b = metricNorm(meas);
+    if (!(b > 0.0)) {
+      dependent_cached_ = dependent_pred_;
+    } else if (!(a > 0.0)) {
+      dependent_cached_ = 0.5 * (meas + meas.transpose());
+    } else {
+      const StateMatrix combined = (1.0 + b / a) * dependent_pred_ + (1.0 + a / b) * meas;
+      dependent_cached_ = 0.5 * (combined + combined.transpose());
+    }
+    return dependent_cached_;
+  }
 
   /// The window's measurement, with the edge at its end and the filter's biases now. Invalid when the window is
   /// empty, when it moved and an edge has no velocity (or motion is not compensated), or when the net force is not
@@ -751,10 +809,27 @@ private:
     double rate_weight = 0.0;
     Eigen::Matrix3d gyro_cov = Eigen::Matrix3d::Zero();
   };
+  static constexpr double metricWeight(int idx) noexcept
+  {
+    return ((idx >= 3 && idx < 9) || (idx >= 15 && idx < 18) || idx >= 21) ? 100.0 : 1.0;
+  }
+  static double metricNorm(const StateMatrix & m) noexcept
+  {
+    double sum = 0.0;
+    for (int i = 0; i < StateMatrix::RowsAtCompileTime; ++i) {
+      if (m(i, i) > 0.0) {
+        sum += metricWeight(i) * m(i, i);
+      }
+    }
+    return std::sqrt(sum);
+  }
   // G starts again: it holds the noise of no sample read so far.
   void restartDependent()
   {
-    dependent_.setZero();
+    dependent_pred_.setZero();
+    dependent_u_.setZero();
+    dependent_s_ = 0.0;
+    dependent_cached_.setZero();
     dependent_after_ns_ = steps_read_ns_;
   }
   const OpenSample * findOpen(std::int64_t stamp_ns) const
@@ -851,7 +926,10 @@ private:
   Eigen::Matrix<double, 6, 6> cov_ww_ = Eigen::Matrix<double, 6, 6>::Zero();
   Eigen::Matrix<double, 6, 3> gyro_bias_map_ = Eigen::Matrix<double, 6, 3>::Zero();  // S
   Eigen::Matrix<double, 6, 1> bias_used_ = Eigen::Matrix<double, 6, 1>::Zero();      // beta = sum of S's steps b_g(t)
-  StateMatrix dependent_ = StateMatrix::Zero();                                      // G
+  StateMatrix dependent_pred_ = StateMatrix::Zero();
+  StateMatrix dependent_u_ = StateMatrix::Zero();
+  double dependent_s_ = 0.0;
+  mutable StateMatrix dependent_cached_ = StateMatrix::Zero();  // G
   Eigen::Vector3d psd_b_gyr_ = Eigen::Vector3d::Zero();
   Eigen::Matrix3d rate_white_ = Eigen::Matrix3d::Zero();  // (rad/s)^2 s^2, sum of a_k^2 Sigma_k of closed samples
   OpenSample open_[2];                                    // the samples the last step read

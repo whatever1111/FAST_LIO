@@ -1129,47 +1129,7 @@ public:
       }
 
       P_ = P_propagated;
-      Matrix<scalar_type, 3, 3> res_temp_SO3;
-      MTK::vect<3, scalar_type> seg_SO3;
-      for (std::vector<std::pair<int, int>>::iterator it = x_.SO3_state.begin(); it != x_.SO3_state.end(); it++) {
-        int idx = (*it).first;
-        int dim = (*it).second;
-        for (int i = 0; i < 3; i++) {
-          seg_SO3(i) = dx(idx + i);
-        }
-
-        res_temp_SO3 = MTK::A_matrix(seg_SO3).transpose();
-        dx_new.template block<3, 1>(idx, 0) = res_temp_SO3 * dx_new.template block<3, 1>(idx, 0);
-        for (int i = 0; i < n; i++) {
-          P_.template block<3, 1>(idx, i) = res_temp_SO3 * (P_.template block<3, 1>(idx, i));
-        }
-        for (int i = 0; i < n; i++) {
-          P_.template block<1, 3>(i, idx) = (P_.template block<1, 3>(i, idx)) * res_temp_SO3.transpose();
-        }
-      }
-
-      Matrix<scalar_type, 2, 2> res_temp_S2;
-      MTK::vect<2, scalar_type> seg_S2;
-      for (std::vector<std::pair<int, int>>::iterator it = x_.S2_state.begin(); it != x_.S2_state.end(); it++) {
-        int idx = (*it).first;
-        int dim = (*it).second;
-        for (int i = 0; i < 2; i++) {
-          seg_S2(i) = dx(idx + i);
-        }
-
-        Eigen::Matrix<scalar_type, 2, 3> Nx;
-        Eigen::Matrix<scalar_type, 3, 2> Mx;
-        x_.S2_Nx_yy(Nx, idx);
-        x_propagated.S2_Mx(Mx, seg_S2, idx);
-        res_temp_S2 = Nx * Mx;
-        dx_new.template block<2, 1>(idx, 0) = res_temp_S2 * dx_new.template block<2, 1>(idx, 0);
-        for (int i = 0; i < n; i++) {
-          P_.template block<2, 1>(idx, i) = res_temp_S2 * (P_.template block<2, 1>(idx, i));
-        }
-        for (int i = 0; i < n; i++) {
-          P_.template block<1, 2>(i, idx) = (P_.template block<1, 2>(i, idx)) * res_temp_S2.transpose();
-        }
-      }
+      transport_iterated_prior(x_propagated, dx, dx_new);
 
       Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> K_;
       if (n > dof_Measurement) {
@@ -2048,6 +2008,46 @@ private:
     return transport;
   }
 
+  void transport_iterated_prior(const state & x_propagated, const vectorized_state & dx, vectorized_state & dx_new)
+  {
+    for (auto it = x_.SO3_state.begin(); it != x_.SO3_state.end(); ++it) {
+      const int idx = it->first;
+      MTK::vect<3, scalar_type> seg_SO3;
+      for (int i = 0; i < 3; ++i)
+        seg_SO3(i) = dx(idx + i);
+      const Matrix<scalar_type, 3, 3> res_temp_SO3 = MTK::A_matrix(seg_SO3).transpose();
+      dx_new.template block<3, 1>(idx, 0) = res_temp_SO3 * dx_new.template block<3, 1>(idx, 0);
+      for (int i = 0; i < n; ++i)
+        P_.template block<3, 1>(idx, i) = res_temp_SO3 * (P_.template block<3, 1>(idx, i));
+      for (int i = 0; i < n; ++i)
+        P_.template block<1, 3>(i, idx) = (P_.template block<1, 3>(i, idx)) * res_temp_SO3.transpose();
+    }
+    for (auto it = x_.S2_state.begin(); it != x_.S2_state.end(); ++it) {
+      const int idx = it->first;
+      MTK::vect<2, scalar_type> seg_S2;
+      for (int i = 0; i < 2; ++i)
+        seg_S2(i) = dx(idx + i);
+      Eigen::Matrix<scalar_type, 2, 3> Nx;
+      Eigen::Matrix<scalar_type, 3, 2> Mx;
+      x_.S2_Nx_yy(Nx, idx);
+      x_propagated.S2_Mx(Mx, seg_S2, idx);
+      const Matrix<scalar_type, 2, 2> res_temp_S2 = Nx * Mx;
+      dx_new.template block<2, 1>(idx, 0) = res_temp_S2 * dx_new.template block<2, 1>(idx, 0);
+      for (int i = 0; i < n; ++i)
+        P_.template block<2, 1>(idx, i) = res_temp_S2 * (P_.template block<2, 1>(idx, i));
+      for (int i = 0; i < n; ++i)
+        P_.template block<1, 2>(i, idx) = (P_.template block<1, 2>(i, idx)) * res_temp_S2.transpose();
+    }
+  }
+
+  bool shouldDecoupleLiveInClusteredStep(const lio_slam_core::HitKeyframePrior & prior) const noexcept
+  {
+    const bool lidar_reacq_hit = lidar_theta_reacquire_ && reset_live_decouple_pending_ &&
+                                 prior.poseTheta.rows() == 6 && prior.poseTheta.cols() >= kLidarThetaCols &&
+                                 !prior.poseTheta.leftCols<kLidarThetaCols>().isZero(scalar_type(0));
+    return prior.needsLivePreEpochDecoupling || lidar_reacq_hit;
+  }
+
   // One iteration's gain from the model's clustered normal equations (cluster_woodbury_solver.hpp). transport
   // carries the propagated tangent to this iteration's, as P_ already is; the keyframes' blocks, read in the
   // propagated tangent, follow it in the solve.
@@ -2064,7 +2064,7 @@ private:
     cov gain_prior = P_;
     if (prior.deskew && prior.deskew->has_shared)
       gain_prior.noalias() += transport * prior.deskew->process * transport.transpose();
-    if (prior.hasPreEpochAnchor)
+    if (shouldDecoupleLiveInClusteredStep(prior))
       gain_prior += P_;
     if (data.pose_equations != nullptr) {
       lio_slam_core::solveCollectiveGain(gain_prior, prior, *data.pose_equations, transport, keep, pose_update_);
@@ -2112,13 +2112,25 @@ private:
         const cov extra = transition * scan.process * transition.transpose();
         update.qKTop18 += extra;
         const Eigen::Matrix<scalar_type, n, Dim> gain = reset * update.gain;
-        scan.window_increment = extra + 2.0 * gain * update.sharedNoise * gain.transpose();
+        scan.shared_feedback_cov = gain * update.sharedNoise * gain.transpose();
+        scan.window_increment = extra + 2.0 * scan.shared_feedback_cov;
+      } else {
+        scan.shared_feedback_cov.setZero();
       }
       scan.closed = true;
     }
-    const cov P_prior = P_;
-    if (data.keyframes && data.keyframes->hasPreEpochAnchor) {
-      update.qKTop18 += sandwich(transition, P_prior);
+    const bool decouple_live = data.keyframes != nullptr && shouldDecoupleLiveInClusteredStep(*data.keyframes);
+    const cov P_prior = decouple_live ? cov(scalar_type(2) * P_) : P_;
+    update.decoupledLivePrior = decouple_live;
+    if (decouple_live) {
+      reset_live_decouple_pending_ = false;
+      reset_live_decoupled_since_take_ = true;
+    }
+    if (data.keyframes != nullptr && lidar_theta_reacquire_ && data.keyframes->poseTheta.rows() == 6 &&
+        data.keyframes->poseTheta.cols() >= kLidarThetaCols &&
+        !data.keyframes->poseTheta.leftCols(kLidarThetaCols).isZero(scalar_type(0))) {
+      lidar_theta_scale_ = std::sqrt(scalar_type(2));
+      lidar_theta_reacquire_ = false;
     }
     P_ = lio_slam_core::collectivePosterior(P_prior, reset, update);
     update.aTop18 = transition;
@@ -2127,48 +2139,14 @@ private:
       xi_cross_.noalias() -=
         update.wTop18.leftCols(update.anchor.cols) * data.keyframes->anchorXi.topRows(update.anchor.cols);
     }
-    if (data.keyframes && data.keyframes->hasPreEpochAnchor) {
-      const auto & mask = data.keyframes->preEpochAnchorMask;
-      const Eigen::Index n_hits = static_cast<Eigen::Index>(mask.size());
-      if (n_hits * 6 == update.anchor.cols) {
-        for (Eigen::Index r = 0; r < n_hits; ++r) {
-          const auto W_r = update.wTop18.template middleCols<6>(6 * r);
-          if (mask[static_cast<std::size_t>(r)] == 0) {
-            const Eigen::Matrix<scalar_type, n, 6> P_Lr =
-              scalar_type(0.5) * data.keyframes->liveAnchor.template middleCols<6>(6 * r);
-            const cov cross_r = (transition * P_Lr) * W_r.transpose();
-            update.qKTop18 -= cross_r + cross_r.transpose();
-          }
-          for (Eigen::Index c = 0; c < n_hits; ++c) {
-            const bool pre_r = mask[static_cast<std::size_t>(r)] != 0;
-            const bool pre_c = mask[static_cast<std::size_t>(c)] != 0;
-            if (pre_r != pre_c)
-              continue;
-            const auto W_c = update.wTop18.template middleCols<6>(6 * c);
-            const Eigen::Matrix<scalar_type, 6, 6> blk =
-              (r <= c) ? data.keyframes->anchor.template block<6, 6>(6 * r, 6 * c)
-                       : Eigen::Matrix<scalar_type, 6, 6>(
-                           data.keyframes->anchor.template block<6, 6>(6 * c, 6 * r).transpose());
-            const scalar_type scale = pre_r ? scalar_type(1.0) : scalar_type(0.5);
-            update.qKTop18.noalias() += scale * (W_r * blk * W_c.transpose());
-          }
-        }
-        symmetrizeInPlace(update.qKTop18);
-        for (Eigen::Index r = 0; r < n_hits; ++r) {
-          if (mask[static_cast<std::size_t>(r)] != 0) {
-            update.wTop18.template middleCols<6>(6 * r).setZero();
-          }
-        }
-      }
-    }
     if (data.keyframes && data.keyframes->deskew && data.keyframes->deskew->has_shared) {
       const Eigen::Matrix<scalar_type, n, Dim> gain = reset * update.gain;
       const cov introduced = 2 * gain * update.sharedNoise * gain.transpose();
       const cov tail = 2 * gain * update.tailNoise * gain.transpose();
-      WheelSources::addCorrelated(wheel_sources_.wheel_imu_source_.older, introduced);
-      WheelSources::addCorrelated(wheel_sources_.wheel_imu_source_.newer, introduced);
-      WheelSources::addCorrelated(wheel_sources_.lidar_imu_source_.newer, tail);
+      wheel_sources_.wheel_imu_source_.add(introduced);
+      wheel_sources_.lidar_imu_source_.addNewer(tail);
       wheel_sources_.addFeedback(tail);
+      wheel_sources_.driven = true;
     }
     if (data.keyframes && data.keyframes->thetaCov.cols() == kConsiderThetaCols) {
       // J+ = reset (J_iter - K Delta). Delta includes the hit anchors' signed
@@ -2178,19 +2156,7 @@ private:
       calibration_active_ = !calibration_history_.isZero(scalar_type(0));
       calibration_known_ = true;
       calibration_started_ = true;
-      if (!calibration_history_.template rightCols<kWheelRigidThetaCols>().isZero(scalar_type(0)))
-        wheel_theta_used_ = true;
-      if (data.keyframes->hasPreEpochAnchor && calibration_active_) {
-        // Split-CI (P0-2A-1 / NEW-P1-01): fold the second 1x copy of posterior current-epoch calibration covariance
-        // J_L^+ Sigma_Theta (J_L^+)^T into qKTop18 (synced to Companion) so totalCovariance() = P_+ + J_L^+ Sigma
-        // (J_L^+)^T includes 2 * J_L^+ Sigma (J_L^+)^T, matching 2 * P_LL and 2 * (P_EE + J_E Sigma J_E^T) under
-        // arbitrary sign flips.
-        const cov theta_extra = (calibration_history_ * (theta_cov_ * calibration_history_.transpose())).eval();
-        update.qKTop18 += theta_extra;
-        P_ += theta_extra;
-        symmetrizeInPlace(P_);
-        symmetrizeInPlace(update.qKTop18);
-      }
+      noteActiveCalibrationGroupsUsed();
     }
   }
   void close_clustered_update(const dyn_share_datastruct<scalar_type> & data, const cov & reset)
@@ -2215,6 +2181,7 @@ private:
     pre_xi_.setZero();
     pre_xi_decay_ = scalar_type(1);
     pre_stepped_ = false;
+    pre_decoupled_live_ = false;
   }
 
   void startPostLinearSteps()
@@ -2225,6 +2192,16 @@ private:
     step_xi_.setZero();
     step_xi_decay_ = scalar_type(1);
     steps_pending_ = false;
+    post_decoupled_live_ = false;
+  }
+
+  void noteActiveCalibrationGroupsUsed() noexcept
+  {
+    if (!calibration_history_.template rightCols<kWheelRigidThetaCols>().isZero(scalar_type(0)))
+      wheel_theta_used_ = true;
+    if (!theta_cov_.template topLeftCorner<kLidarThetaCols, kLidarThetaCols>().isZero(scalar_type(0)) &&
+        !calibration_history_.template leftCols<kLidarThetaCols>().isZero(scalar_type(0)))
+      lidar_theta_used_ = true;
   }
 
   // The update transition (takeUpdateTransition()) takes every update's error transition; anything else that moves
@@ -2239,8 +2216,11 @@ private:
     update_transition_ = (transition * update_transition_).eval();
     update_pending_ = true;
   }
-  ESEKFOM_NOINLINE void breakUpdateTransition(bool preserve_calibration = false)
+  ESEKFOM_NOINLINE void breakUpdateTransition(bool preserve_calibration = false,
+                                              bool velocity_only_overwrite = false,
+                                              bool zero_velocity_constant = false)
   {
+    noteActiveCalibrationGroupsUsed();
     if (!preserve_calibration) {
       if (calibration_active_) {
         Eigen::Matrix<scalar_type, n, kConsiderThetaCols> jt;
@@ -2250,12 +2230,28 @@ private:
         calibration_history_.setZero();
         calibration_active_ = false;
       }
-      if (wheel_theta_used_)
+      reset_live_decouple_pending_ = true;
+      reset_live_decoupled_since_take_ = false;
+      if (wheel_theta_used_) {
         wheel_theta_reacquire_ = true;
+        wheel_theta_scale_ = std::sqrt(scalar_type(2));
+      }
+      if (lidar_theta_used_) {
+        lidar_theta_reacquire_ = true;
+        lidar_theta_scale_ = std::sqrt(scalar_type(2));
+      }
+      if (!xi_cross_.isZero(scalar_type(0))) {
+        xi_reacquire_ = true;
+        xi_break_stamp_sec_ = xi_stamp_sec_;
+        xi_has_break_stamp_ = xi_has_stamp_;
+      }
     }
     xi_cross_.setZero();
     xi_has_stamp_ = false;
-    wheel_sources_.restart(P_);
+    if (velocity_only_overwrite)
+      wheel_sources_.restartVelocityOnly(P_, x_.vel.IDX, zero_velocity_constant);
+    else
+      wheel_sources_.restart(P_);
     update_pending_ = true;
     update_carried_ = false;
   }
@@ -2344,6 +2340,22 @@ public:
   }
   const ThetaCovariance & thetaCovariance() const { return theta_cov_; }
   scalar_type wheelThetaScale() const { return wheel_theta_scale_; }
+  scalar_type effectiveLidarThetaScale() const noexcept
+  {
+    return lidar_theta_reacquire_ ? std::sqrt(scalar_type(2)) : lidar_theta_scale_;
+  }
+  scalar_type effectiveWheelThetaScale() const noexcept
+  {
+    return wheel_theta_reacquire_ ? std::sqrt(scalar_type(2)) : wheel_theta_scale_;
+  }
+  scalar_type effectiveXiScale() const noexcept { return xi_reacquire_ ? std::sqrt(scalar_type(2)) : xi_scale_; }
+  bool isLidarReacquireDecouplePending() const noexcept
+  {
+    return lidar_theta_reacquire_ && reset_live_decouple_pending_;
+  }
+  bool isLidarThetaReacquirePending() const noexcept { return lidar_theta_reacquire_; }
+  bool isResetLiveDecouplePending() const noexcept { return reset_live_decouple_pending_; }
+  bool isPreLidarDecoupledLive() const noexcept { return pre_decoupled_live_; }
 
   ESEKFOM_NOINLINE void resetCalibration()
   {
@@ -2358,6 +2370,15 @@ public:
     wheel_theta_used_ = false;
     wheel_theta_reacquire_ = false;
     wheel_theta_scale_ = scalar_type(1);
+    lidar_theta_used_ = false;
+    lidar_theta_reacquire_ = false;
+    lidar_theta_scale_ = scalar_type(1);
+    xi_reacquire_ = false;
+    xi_break_stamp_sec_ = 0.0;
+    xi_has_break_stamp_ = false;
+    xi_scale_ = scalar_type(1);
+    reset_live_decouple_pending_ = false;
+    reset_live_decoupled_since_take_ = false;
   }
 
   /// Total marginal error covariance P_stoch + J_23 Sigma_13 J_23^T; zero heap allocation.
@@ -2379,9 +2400,32 @@ public:
   {
     return wheel_sources_.wheel_imu_source_.select(earliest, now);
   }
-  const cov & currentWheelImuPrior() const { return wheel_sources_.wheel_imu_source_.older; }
+  const cov & currentWheelImuPrior() const { return wheel_sources_.wheel_imu_source_.currentOlder(); }
   cov currentGaitBiasPrior() const { return xi_cross_ * xi_cross_.transpose(); }
   const XiCross & gaitBiasCross() const { return xi_cross_; }
+
+  void projectCovarianceLinear(const cov & L)
+  {
+    P_ = sandwich(L, P_);
+    symmetrizeInPlace(P_);
+    if (calibration_active_) {
+      calibration_history_ = (L * calibration_history_).eval();
+      calibration_active_ = !calibration_history_.isZero(scalar_type(0));
+    }
+    if (!xi_cross_.isZero(scalar_type(0)))
+      xi_cross_ = (L * xi_cross_).eval();
+    wheel_sources_.carry(L);
+    steps_exact_ = false;
+    update_pending_ = true;
+    update_carried_ = false;
+  }
+
+  void seedImuSourcesAtMapSeed(const cov & seed_tail, double seed_beg_sec, double latest_raw_sec)
+  {
+    wheel_sources_.lidar_imu_source_.setWindowProcess(seed_tail, seed_tail);
+    wheel_sources_.wheel_imu_source_.select(seed_beg_sec, latest_raw_sec);
+    wheel_sources_.driven = true;
+  }
 
   // The previous scan may have used the very first raw sample of this scan.
   // Its carried response and the correlated head of this scan get a joint
@@ -2391,18 +2435,16 @@ public:
   {
     cov total = process;
     if (credible_decomposition) {
-      cov overlap = wheel_sources_.lidar_imu_source_.newer;
+      cov overlap = wheel_sources_.lidar_imu_source_.newerTotal();
       WheelSources::addCorrelated(overlap, head);
       total += overlap - head;
       // Both the marginal and this source bound dominate the projection. Either
       // may be tighter after a covariance reset or a long hold of the same raw input.
-      if (P_.trace() < total.trace())
+      if (WheelSources::metricTrace(P_) < WheelSources::metricTrace(total))
         total = P_;
     } else
       total = P_;
-    wheel_sources_.lidar_imu_source_.older = total;
-    wheel_sources_.lidar_imu_source_.newer = fresh_tail && credible_decomposition ? next_tail : total;
-    wheel_sources_.lidar_imu_source_.active = true;
+    wheel_sources_.lidar_imu_source_.setWindowProcess(total, fresh_tail && credible_decomposition ? next_tail : total);
     return total;
   }
   void noteMeasurementImuStamp(std::int64_t newest) { wheel_sources_.measurement_stamp = newest; }
@@ -2412,11 +2454,12 @@ public:
                                                         const cov & qd_step,
                                                         const cov & transition = cov::Identity())
   {
-    if (earliest_raw_sample_ns > wheel_sources_.feedback_stamp || wheel_sources_.feedback.isZero(scalar_type(0))) {
-      wheel_sources_.feedback.setZero();
+    const cov fb = wheel_sources_.feedbackTotal();
+    if (earliest_raw_sample_ns > wheel_sources_.feedback_stamp || fb.isZero(scalar_type(0))) {
+      wheel_sources_.clearFeedback();
       return cov::Zero();
     }
-    const cov carried = sandwich(transition, wheel_sources_.feedback);
+    const cov carried = sandwich(transition, fb);
     return WheelSources::crossBudget(carried, qd_step);
   }
   const CalibrationHistory * calibrationHistory() const { return calibration_known_ ? &calibration_history_ : nullptr; }
@@ -2446,31 +2489,46 @@ public:
     const double effective_now = resolveSourceTimeSec(now_sec);
 
     scalar_type xi_decay = scalar_type(1);
+    bool active_xi_reacq = false;
+    scalar_type active_xi_scale = xi_scale_;
     if (has_xi) {
       if (xi_has_stamp_ && effective_now > xi_stamp_sec_ + 1e-9)
         xi_decay = static_cast<scalar_type>(gaitBiasDecay(effective_now - xi_stamp_sec_));
+      if (xi_reacquire_ && xi_has_break_stamp_ && effective_now - xi_break_stamp_sec_ >= kGaitBiasCutoffSec)
+        xi_reacquire_ = false;
+      if (!xi_reacquire_ && xi_decay == scalar_type(0))
+        xi_scale_ = scalar_type(1);
+      active_xi_reacq = xi_reacquire_;
+      active_xi_scale = active_xi_reacq ? std::sqrt(scalar_type(2)) : xi_scale_;
+      if (active_xi_reacq) {
+        xi_scale_ = active_xi_scale;
+        xi_reacquire_ = false;
+      }
       xi_stamp_sec_ = xi_has_stamp_ ? std::max(xi_stamp_sec_, effective_now) : effective_now;
       xi_has_stamp_ = true;
     }
-    cov P_reacq;
-    P_reacq.setZero();
+    const bool rigid_reacq = has_rigid && wheel_theta_reacquire_;
     if (has_rigid) {
-      if (wheel_theta_reacquire_) {
-        P_reacq = P_ + dependent_imu;
+      if (rigid_reacq) {
         wheel_theta_scale_ = std::sqrt(scalar_type(2));
         wheel_theta_reacquire_ = false;
       }
       wheel_theta_used_ = true;
     }
+    const bool decouple_live = (rigid_reacq || active_xi_reacq) && reset_live_decouple_pending_;
+    if (decouple_live) {
+      reset_live_decouple_pending_ = false;
+      reset_live_decoupled_since_take_ = true;
+    }
 
     cov Q_post = Q_ext;
-    const cov inflation_imu = dependent_imu + P_reacq;
-    if (!inflation_imu.isZero(scalar_type(0))) {
-      sandwichAdd(F, inflation_imu, Q_post);
+    if (!decouple_live && !dependent_imu.isZero(scalar_type(0))) {
+      sandwichAdd(F, dependent_imu, Q_post);
     }
     if (has_q_ref) {
+      const cov base_P = decouple_live ? cov(scalar_type(2) * P_) : P_;
       Q_post += *Q_ref_correlated;
-      Q_post += WheelSources::crossBudget(sandwich(F, P_), *Q_ref_correlated);
+      Q_post += WheelSources::crossBudget(sandwich(F, base_P), *Q_ref_correlated);
     }
     cov shared_addition;
     shared_addition.setZero();
@@ -2486,7 +2544,7 @@ public:
     XiCross B_xi;
     const XiCross * B_xi_ptr = nullptr;
     if (has_xi) {
-      B_xi = S_add->template rightCols<3>();
+      B_xi = active_xi_scale * S_add->template rightCols<3>();
       B_xi_ptr = &B_xi;
     }
     if (has_rigid || has_b_extra) {
@@ -2499,9 +2557,9 @@ public:
       if (has_b_extra) {
         B_theta += *B_theta_extra;
       }
-      applyLinearStep(F, Q_post, &B_theta, B_xi_ptr, xi_decay);
+      applyLinearStep(F, Q_post, &B_theta, B_xi_ptr, xi_decay, decouple_live);
     } else {
-      applyLinearStep(F, Q_post, nullptr, B_xi_ptr, xi_decay);
+      applyLinearStep(F, Q_post, nullptr, B_xi_ptr, xi_decay, decouple_live);
     }
 
     if (has_shared) {
@@ -2540,6 +2598,13 @@ public:
     const bool cal_active = calibration_active_, known = calibration_known_, started = calibration_started_;
     const bool wheel_used = wheel_theta_used_, wheel_reacq = wheel_theta_reacquire_;
     const scalar_type wheel_scale = wheel_theta_scale_;
+    const bool lidar_used = lidar_theta_used_, lidar_reacq = lidar_theta_reacquire_;
+    const scalar_type lidar_scale = lidar_theta_scale_;
+    const bool xi_reacq = xi_reacquire_, xi_has_brk = xi_has_break_stamp_;
+    const double xi_brk_stamp = xi_break_stamp_sec_;
+    const scalar_type xi_sc = xi_scale_;
+    const bool decouple_pend = reset_live_decouple_pending_, decoupled_since = reset_live_decoupled_since_take_;
+    const bool pre_decoupled = pre_decoupled_live_, post_decoupled = post_decoupled_live_;
     const WheelSources sources = wheel_sources_;
     update_iterated_dyn_share_modified(variance, solve_time, diagnostics);
     if (scan.calibration_unavailable && !scan.closed) {
@@ -2572,6 +2637,17 @@ public:
       wheel_theta_used_ = wheel_used;
       wheel_theta_reacquire_ = wheel_reacq;
       wheel_theta_scale_ = wheel_scale;
+      lidar_theta_used_ = lidar_used;
+      lidar_theta_reacquire_ = lidar_reacq;
+      lidar_theta_scale_ = lidar_scale;
+      xi_reacquire_ = xi_reacq;
+      xi_has_break_stamp_ = xi_has_brk;
+      xi_break_stamp_sec_ = xi_brk_stamp;
+      xi_scale_ = xi_sc;
+      reset_live_decouple_pending_ = decouple_pend;
+      reset_live_decoupled_since_take_ = decoupled_since;
+      pre_decoupled_live_ = pre_decoupled;
+      post_decoupled_live_ = post_decoupled;
       wheel_sources_ = sources;
       if (diagnostics)
         *diagnostics = UpdateDiagnostics{};
@@ -2624,44 +2700,69 @@ private:
 
   struct RollingImuSource
   {
-    cov older, newer;
+    cov older_pred, newer_pred;
+    cov older_u, newer_u;
+    scalar_type older_s = scalar_type(0), newer_s = scalar_type(0);
+    mutable cov older_cached;
     double boundary = -std::numeric_limits<double>::infinity();
     double now = boundary;
     bool reset_without_stamp = false;
     bool active = false;
     void clear()
     {
-      older.setZero();
-      newer.setZero();
+      older_pred.setZero();
+      newer_pred.setZero();
+      older_u.setZero();
+      newer_u.setZero();
+      older_s = scalar_type(0);
+      newer_s = scalar_type(0);
+      older_cached.setZero();
       boundary = -std::numeric_limits<double>::infinity();
       now = boundary;
       reset_without_stamp = false;
       active = false;
     }
+    static cov materialize(const cov & pred, const cov & u, scalar_type s)
+    {
+      if (s <= scalar_type(0))
+        return pred;
+      const cov meas = s * u;
+      return WheelSources::combineCorrelated(pred, meas);
+    }
+    const cov & currentOlder() const
+    {
+      older_cached = materialize(older_pred, older_u, older_s);
+      return older_cached;
+    }
+    cov newerTotal() const { return materialize(newer_pred, newer_u, newer_s); }
     const cov & select(double earliest, double latest)
     {
       if (reset_without_stamp) {
         boundary = latest;
         reset_without_stamp = false;
       } else if (boundary < earliest) {
-        older = newer;
-        newer.setZero();
+        older_pred = newer_pred;
+        older_u = newer_u;
+        older_s = newer_s;
+        newer_pred.setZero();
+        newer_u.setZero();
+        newer_s = scalar_type(0);
         boundary = latest;
       }
       now = latest;
-      return older;
+      return currentOlder();
     }
     cov peekStamped(double earliest) const
     {
       if (!active)
         return cov::Zero();
       if (reset_without_stamp)
-        return older;
+        return materialize(older_pred, older_u, older_s);
       if (now < earliest)
         return cov::Zero();
       if (boundary < earliest)
-        return newer;
-      return older;
+        return materialize(newer_pred, newer_u, newer_s);
+      return materialize(older_pred, older_u, older_s);
     }
     const cov & selectStamped(double earliest, double latest)
     {
@@ -2669,61 +2770,146 @@ private:
         boundary = latest;
         reset_without_stamp = false;
       } else if (now < earliest) {
-        older.setZero();
-        newer.setZero();
+        older_pred.setZero();
+        newer_pred.setZero();
+        older_u.setZero();
+        newer_u.setZero();
+        older_s = scalar_type(0);
+        newer_s = scalar_type(0);
         boundary = latest;
         active = false;
       } else if (boundary < earliest) {
-        older = newer;
-        newer.setZero();
+        older_pred = newer_pred;
+        older_u = newer_u;
+        older_s = newer_s;
+        newer_pred.setZero();
+        newer_u.setZero();
+        newer_s = scalar_type(0);
         boundary = latest;
       }
       now = latest;
-      return older;
+      return currentOlder();
     }
     void carry(const cov & a)
     {
       if (!active)
         return;
-      older = sandwich(a, older);
-      newer = sandwich(a, newer);
+      older_pred = sandwich(a, older_pred);
+      newer_pred = sandwich(a, newer_pred);
+      if (older_s > scalar_type(0))
+        older_u = sandwich(a, older_u);
+      if (newer_s > scalar_type(0))
+        newer_u = sandwich(a, newer_u);
     }
     void predict(const cov & q)
     {
-      older += q;
-      newer += q;
+      older_pred += q;
+      newer_pred += q;
       active = true;
     }
     void add(const cov & addition)
     {
-      WheelSources::addCorrelated(older, addition);
-      WheelSources::addCorrelated(newer, addition);
+      const scalar_type w = WheelSources::metricNorm(addition);
+      if (w <= scalar_type(0))
+        return;
+      const cov scaled = addition / w;
+      older_u += scaled;
+      older_s += w;
+      newer_u += scaled;
+      newer_s += w;
       active = true;
     }
     void addNewer(const cov & addition)
     {
-      WheelSources::addCorrelated(newer, addition);
+      const scalar_type w = WheelSources::metricNorm(addition);
+      if (w <= scalar_type(0))
+        return;
+      newer_u += addition / w;
+      newer_s += w;
+      active = true;
+    }
+    void setWindowProcess(const cov & older_p, const cov & newer_p)
+    {
+      older_pred = older_p;
+      older_u.setZero();
+      older_s = scalar_type(0);
+      newer_pred = newer_p;
+      newer_u.setZero();
+      newer_s = scalar_type(0);
+      reset_without_stamp = false;
       active = true;
     }
     void restart(const cov & p)
     {
-      older = p;
-      newer.setZero();
+      older_pred = p;
+      older_u.setZero();
+      older_s = scalar_type(0);
+      newer_pred.setZero();
+      newer_u.setZero();
+      newer_s = scalar_type(0);
       reset_without_stamp = true;
       active = true;
+    }
+    void restartVelocityOnly(const cov & p, int vel_idx, bool zero_velocity_constant)
+    {
+      if (!active)
+        return;
+      auto clear_vel = [vel_idx](cov & m) {
+        if (vel_idx >= 0 && vel_idx + 3 <= n) {
+          m.template middleRows<3>(vel_idx).setZero();
+          m.template middleCols<3>(vel_idx).setZero();
+        }
+      };
+      clear_vel(older_pred);
+      clear_vel(older_u);
+      clear_vel(newer_pred);
+      clear_vel(newer_u);
+      if (older_u.isZero(scalar_type(0)))
+        older_s = scalar_type(0);
+      if (newer_u.isZero(scalar_type(0)))
+        newer_s = scalar_type(0);
+      if (!zero_velocity_constant && vel_idx >= 0 && vel_idx + 3 <= n) {
+        cov vel_cov = cov::Zero();
+        vel_cov.template block<3, 3>(vel_idx, vel_idx) = p.template block<3, 3>(vel_idx, vel_idx);
+        add(vel_cov);
+      }
     }
   };
   struct WheelSources
   {
     RollingImuSource lidar_imu_source_, wheel_imu_source_;
-    cov feedback;
+    cov feedback_u;
+    scalar_type feedback_s = scalar_type(0);
     std::int64_t measurement_stamp = std::numeric_limits<std::int64_t>::min(), feedback_stamp = measurement_stamp;
     bool driven = false;
+    static constexpr scalar_type metricWeight(int idx) noexcept
+    {
+      if constexpr (n == 23) {
+        return ((idx >= 3 && idx < 9) || (idx >= 15 && idx < 18) || idx >= 21) ? scalar_type(100) : scalar_type(1);
+      }
+      return scalar_type(1);
+    }
+    static scalar_type metricTrace(const cov & m) noexcept
+    {
+      scalar_type sum = scalar_type(0);
+      for (int i = 0; i < n; ++i) {
+        if (m(i, i) > scalar_type(0))
+          sum += metricWeight(i) * m(i, i);
+      }
+      return sum;
+    }
+    static scalar_type metricNorm(const cov & m) noexcept { return std::sqrt(metricTrace(m)); }
+    void clearFeedback() noexcept
+    {
+      feedback_u.setZero();
+      feedback_s = scalar_type(0);
+    }
+    cov feedbackTotal() const { return feedback_s > scalar_type(0) ? cov(feedback_s * feedback_u) : cov::Zero(); }
     ESEKFOM_NOINLINE void clear()
     {
       lidar_imu_source_.clear();
       wheel_imu_source_.clear();
-      feedback.setZero();
+      clearFeedback();
       measurement_stamp = std::numeric_limits<std::int64_t>::min();
       feedback_stamp = measurement_stamp;
       driven = false;
@@ -2731,7 +2917,8 @@ private:
     void carry(const cov & a)
     {
       if (driven) {
-        feedback = sandwich(a, feedback);
+        if (feedback_s > scalar_type(0))
+          feedback_u = sandwich(a, feedback_u);
         lidar_imu_source_.carry(a);
         wheel_imu_source_.carry(a);
       }
@@ -2748,37 +2935,68 @@ private:
       if (driven) {
         lidar_imu_source_.restart(p);
         wheel_imu_source_.restart(p);
-        feedback = p;
+        clearFeedback();
+        const scalar_type w = metricNorm(p);
+        if (w > scalar_type(0)) {
+          feedback_u = p / w;
+          feedback_s = w;
+        }
         feedback_stamp = measurement_stamp;
+      }
+    }
+    void restartVelocityOnly(const cov & p, int vel_idx, bool zero_velocity_constant)
+    {
+      if (!driven)
+        return;
+      lidar_imu_source_.restartVelocityOnly(p, vel_idx, zero_velocity_constant);
+      wheel_imu_source_.restartVelocityOnly(p, vel_idx, zero_velocity_constant);
+      if (vel_idx >= 0 && vel_idx + 3 <= n) {
+        feedback_u.template middleRows<3>(vel_idx).setZero();
+        feedback_u.template middleCols<3>(vel_idx).setZero();
+        if (feedback_u.isZero(scalar_type(0)))
+          feedback_s = scalar_type(0);
+        if (!zero_velocity_constant) {
+          cov vel_cov = cov::Zero();
+          vel_cov.template block<3, 3>(vel_idx, vel_idx) = p.template block<3, 3>(vel_idx, vel_idx);
+          addFeedback(vel_cov);
+        }
       }
     }
     ESEKFOM_NOINLINE static cov crossBudget(const cov & g, const cov & introduced)
     {
-      const auto a = std::sqrt(std::max(scalar_type(0), g.trace()));
-      const auto b = std::sqrt(std::max(scalar_type(0), introduced.trace()));
+      const scalar_type a = metricNorm(g);
+      const scalar_type b = metricNorm(introduced);
       if (a == 0 || b == 0)
         return cov::Zero();
       return (b / a) * g + (a / b) * introduced;
     }
     void addFeedback(const cov & addition)
     {
-      addCorrelated(feedback, addition);
+      const scalar_type w = metricNorm(addition);
+      if (w > scalar_type(0)) {
+        feedback_u += addition / w;
+        feedback_s += w;
+      }
       feedback_stamp = std::max(feedback_stamp, measurement_stamp);
     }
-    // Cauchy-Schwarz in every projected direction with a common scalar
-    // weight. Minimizing the trace gives (sqrt(tr G)+sqrt(tr R))^2, including
-    // the zero-gain case exactly. Repeated reads of one sample add its
-    // standard deviations, instead of doubling a suffix at every read.
+    // Cauchy-Schwarz in every projected direction with a common positive scalar
+    // weight chosen under the dimensionless physical state metric W_unit.
     ESEKFOM_NOINLINE static void addCorrelated(cov & g, const cov & introduced)
     {
-      const scalar_type a = std::sqrt(std::max(scalar_type(0), g.trace()));
-      const scalar_type b = std::sqrt(std::max(scalar_type(0), introduced.trace()));
+      const scalar_type a = metricNorm(g);
+      const scalar_type b = metricNorm(introduced);
       if (b == 0)
         return;
       if (a == 0)
         g = introduced;
       else
-        g = (1 + b / a) * g + (1 + a / b) * introduced;
+        g = (scalar_type(1) + b / a) * g + (scalar_type(1) + a / b) * introduced;
+    }
+    static cov combineCorrelated(const cov & g, const cov & introduced)
+    {
+      cov out = g;
+      addCorrelated(out, introduced);
+      return out;
     }
   } wheel_sources_, marked_wheel_sources_;
   ThetaCovariance theta_cov_;
@@ -2794,6 +3012,15 @@ private:
   bool wheel_theta_used_ = false, marked_wheel_theta_used_ = false;
   bool wheel_theta_reacquire_ = false, marked_wheel_theta_reacquire_ = false;
   scalar_type wheel_theta_scale_ = scalar_type(1), marked_wheel_theta_scale_ = scalar_type(1);
+  bool lidar_theta_used_ = false, marked_lidar_theta_used_ = false;
+  bool lidar_theta_reacquire_ = false, marked_lidar_theta_reacquire_ = false;
+  scalar_type lidar_theta_scale_ = scalar_type(1), marked_lidar_theta_scale_ = scalar_type(1);
+  bool xi_reacquire_ = false, marked_xi_reacquire_ = false;
+  double xi_break_stamp_sec_ = 0.0, marked_xi_break_stamp_sec_ = 0.0;
+  bool xi_has_break_stamp_ = false, marked_xi_has_break_stamp_ = false;
+  scalar_type xi_scale_ = scalar_type(1), marked_xi_scale_ = scalar_type(1);
+  bool reset_live_decouple_pending_ = false, marked_reset_live_decouple_pending_ = false;
+  bool reset_live_decoupled_since_take_ = false, marked_reset_live_decoupled_since_take_ = false;
 
 public:
   // Non-iterated EKF update with full-width H matrix (for velocity/external observations).
@@ -2948,8 +3175,7 @@ public:
     const bool has_xi = !s_xi.isZero(scalar_type(0));
 
     // If an unwitnessed state overwrite destroyed the 13D sensitivity, split the prior marginal and the
-    // continuing rigid wheel parameters once at their first subsequent joint use via wheel_theta_scale_ = sqrt(2),
-    // keeping theta_cov_(7..12) == I_6 invariant everywhere.
+    // continuing rigid wheel / gait parameters once at their first subsequent joint use (Theorem 2.3).
     const bool reacquire = has_rigid && wheel_theta_reacquire_;
     const scalar_type active_wheel_scale = reacquire ? std::sqrt(scalar_type(2)) : wheel_theta_scale_;
     if (has_rigid)
@@ -2961,8 +3187,19 @@ public:
       xi_decay = static_cast<scalar_type>(gaitBiasDecay(effective_now - xi_stamp_sec_));
       xi_prior *= xi_decay;
     }
-    const cov P_reacq = reacquire ? cov(P_ + dependent) : cov::Zero();
-    const cov P_eff = P_ + dependent + P_reacq;
+    if (has_xi && xi_reacquire_ && xi_has_break_stamp_ && effective_now - xi_break_stamp_sec_ >= kGaitBiasCutoffSec) {
+      xi_reacquire_ = false;
+    }
+    if (has_xi && !xi_reacquire_ && xi_decay == scalar_type(0)) {
+      xi_scale_ = scalar_type(1);
+    }
+    const bool active_xi_reacq = has_xi && xi_reacquire_;
+    const scalar_type active_xi_scale = active_xi_reacq ? std::sqrt(scalar_type(2)) : xi_scale_;
+    if (has_xi)
+      s_xi *= active_xi_scale;
+    const bool decouple_live = (reacquire || active_xi_reacq) && reset_live_decouple_pending_;
+    const cov inflation_imu = decouple_live ? P_ : dependent;
+    const cov P_eff = P_ + inflation_imu;
 
     StateRows V = P_eff * Hx.transpose();
     Square S = Hx * V;
@@ -2985,55 +3222,31 @@ public:
         V.noalias() += calibration_history_ * theta_spread;
       S.noalias() += D_theta * theta_spread;
     }
-    S = (scalar_type(0.5) * (S + S.transpose())).eval();
-    const Eigen::SelfAdjointEigenSolver<Square> eigen(S);
-    if (eigen.info() != Eigen::Success)
+    Square S_plus = Square::Zero(rows, rows);
+    if (!solve_split_pseudoinverse<MaxRows>(S, rows, S_plus))
       return false;
-    const auto & values = eigen.eigenvalues();
-    const scalar_type largest = values.maxCoeff();
-    const scalar_type rounding = 64 * std::numeric_limits<scalar_type>::epsilon();
-    if (!values.allFinite() || values.minCoeff() < -rounding * values.cwiseAbs().maxCoeff())
-      return false;
-    Column inverse_values = Column::Zero(rows);
-    int retained = 0;
-    for (int k = 0; k < rows; ++k) {
-      if (values(k) > rounding * largest) {
-        inverse_values(k) = 1 / values(k);
-        ++retained;
-      }
-    }
-    if (!retained)
-      return false;
-    Square S_plus = eigen.eigenvectors() * inverse_values.asDiagonal() * eigen.eigenvectors().transpose();
     const StateRows K = V * S_plus;
     const vectorized_state dx = K * r;
 
     cov A = cov::Identity();
     A.noalias() -= K * Hx;
-    if (diagnostics != nullptr) {
-      *diagnostics = UpdateDiagnostics();
-      diagnostics->valid = true;
-      diagnostics->converged = true;
-      diagnostics->iterations = 1;
-      diagnostics->measurement_dim = rows;
-      diagnostics->residual_norm = r.norm();
-      diagnostics->weighted_residual_squared = r.dot(S_plus * r);
-      diagnostics->covariance_diag_before = P_.diagonal();
-      diagnostics->last_dx = dx;
-      diagnostics->innovation_dx = dx;
-      const cov correction_projection = K * Hx;
-      for (int row = 0; row < n; ++row) {
-        diagnostics->gain_row_norm(row) = K.row(row).norm();
-        diagnostics->correction_projection_row_norm(row) = correction_projection.row(row).norm();
-      }
-    }
+    if (diagnostics != nullptr)
+      record_split_diagnostics<MaxRows>(rows, r, S_plus, dx, K, K * Hx, diagnostics);
     if (has_xi) {
+      if (active_xi_reacq) {
+        xi_scale_ = active_xi_scale;
+        xi_reacquire_ = false;
+      }
       xi_stamp_sec_ = xi_has_stamp_ ? std::max(xi_stamp_sec_, effective_now) : effective_now;
       xi_has_stamp_ = true;
     }
     if (reacquire) {
       wheel_theta_scale_ = active_wheel_scale;
       wheel_theta_reacquire_ = false;
+    }
+    if (decouple_live) {
+      reset_live_decouple_pending_ = false;
+      reset_live_decoupled_since_take_ = true;
     }
     if (has_rigid)
       wheel_theta_used_ = true;
@@ -3044,8 +3257,7 @@ public:
     step.gain.leftCols(rows) = reset * K;
     const auto L = step.gain.leftCols(rows);
 
-    const cov inflation_imu = dependent + P_reacq;
-    cov Q_post = sandwich(step.transition, inflation_imu);
+    cov Q_post = decouple_live ? cov::Zero() : sandwich(step.transition, dependent);
     Q_post.noalias() += L * R_inflated * L.transpose();
     symmetrizeInPlace(Q_post);
 
@@ -3060,13 +3272,24 @@ public:
       CalibrationHistory B_theta;
       B_theta.setZero();
       B_theta.template rightCols<kWheelRigidThetaCols>().noalias() = -L * s6;
-      applyLinearStep(step.transition, Q_post, &B_theta, B_xi_ptr, xi_decay);
+      applyLinearStep(step.transition, Q_post, &B_theta, B_xi_ptr, xi_decay, decouple_live);
     } else {
-      applyLinearStep(step.transition, Q_post, nullptr, B_xi_ptr, xi_decay);
+      applyLinearStep(step.transition, Q_post, nullptr, B_xi_ptr, xi_decay, decouple_live);
     }
-    // Each suffix includes only the part driven by its IMU samples. A source
-    // bound for the entire measurement also bounds its projection onto a suffix.
-    // An older caller without a separate shared block supplies its inflated R.
+    record_split_shared_feedback<MaxRows>(rows, L, R_inflated, dependent, shared_noise);
+    if (diagnostics != nullptr)
+      diagnostics->covariance_diag_after = P_.diagonal();
+    return true;
+  }
+
+  template<int MaxRows, typename GainCols, typename NoiseBlock>
+  void record_split_shared_feedback(int rows,
+                                    const GainCols & L,
+                                    const NoiseBlock & R_inflated,
+                                    const cov & dependent,
+                                    const Eigen::Matrix<scalar_type, MaxRows, MaxRows> * shared_noise)
+  {
+    using Square = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows>;
     if ((shared_noise && !shared_noise->topLeftCorner(rows, rows).isZero(scalar_type(0))) ||
         (!shared_noise && !dependent.isZero(scalar_type(0)))) {
       const Square shared =
@@ -3077,10 +3300,63 @@ public:
       wheel_sources_.addFeedback(addition);
       wheel_sources_.driven = true;
     }
-    if (diagnostics != nullptr) {
-      diagnostics->covariance_diag_after = P_.diagonal();
+  }
+
+  template<int MaxRows>
+  static bool solve_split_pseudoinverse(
+    const Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows> & S_in,
+    int rows,
+    Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows> & S_plus)
+  {
+    using Square = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows>;
+    using Column = Eigen::Matrix<scalar_type, Eigen::Dynamic, 1, 0, MaxRows, 1>;
+    const Square S = (scalar_type(0.5) * (S_in + S_in.transpose())).eval();
+    const Eigen::SelfAdjointEigenSolver<Square> eigen(S);
+    if (eigen.info() != Eigen::Success)
+      return false;
+    const auto & values = eigen.eigenvalues();
+    const scalar_type largest = values.maxCoeff();
+    const scalar_type rounding = 64 * std::numeric_limits<scalar_type>::epsilon();
+    if (!values.allFinite() || values.minCoeff() < -rounding * values.cwiseAbs().maxCoeff())
+      return false;
+    Column inverse_values = Column::Zero(rows);
+    int retained = 0;
+    for (int k = 0; k < rows; ++k) {
+      if (values(k) > rounding * largest) {
+        inverse_values(k) = scalar_type(1) / values(k);
+        ++retained;
+      }
     }
+    if (!retained)
+      return false;
+    S_plus = eigen.eigenvectors() * inverse_values.asDiagonal() * eigen.eigenvectors().transpose();
     return true;
+  }
+
+  template<int MaxRows>
+  void record_split_diagnostics(
+    int rows,
+    const Eigen::Matrix<scalar_type, Eigen::Dynamic, 1, 0, MaxRows, 1> & r,
+    const Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, MaxRows, MaxRows> & S_plus,
+    const vectorized_state & dx,
+    const Eigen::Matrix<scalar_type, n, Eigen::Dynamic, 0, n, MaxRows> & K,
+    const cov & correction_projection,
+    UpdateDiagnostics * diagnostics) const
+  {
+    *diagnostics = UpdateDiagnostics();
+    diagnostics->valid = true;
+    diagnostics->converged = true;
+    diagnostics->iterations = 1;
+    diagnostics->measurement_dim = rows;
+    diagnostics->residual_norm = r.norm();
+    diagnostics->weighted_residual_squared = r.dot(S_plus * r);
+    diagnostics->covariance_diag_before = P_.diagonal();
+    diagnostics->last_dx = dx;
+    diagnostics->innovation_dx = dx;
+    for (int row = 0; row < n; ++row) {
+      diagnostics->gain_row_norm(row) = K.row(row).norm();
+      diagnostics->correction_projection_row_norm(row) = correction_projection.row(row).norm();
+    }
   }
 
   /// A covariance step that is linear in the error state:
@@ -3094,9 +3370,20 @@ public:
                                         const cov & Q_post,
                                         const CalibrationHistory * B_theta = nullptr,
                                         const XiCross * B_xi = nullptr,
-                                        scalar_type xi_decay = scalar_type(1))
+                                        scalar_type xi_decay = scalar_type(1),
+                                        bool decouple_live_prior = false)
   {
     const bool has_b_xi = B_xi != nullptr && !B_xi->isZero(scalar_type(0));
+    if (decouple_live_prior) {
+      P_ *= scalar_type(2);
+      if (!lidar_closed_) {
+        pre_noise_ *= scalar_type(2);
+        pre_decoupled_live_ = true;
+      } else {
+        step_noise_ *= scalar_type(2);
+        post_decoupled_live_ = true;
+      }
+    }
     if (xi_decay != scalar_type(1)) {
       xi_cross_ *= xi_decay;
     }
@@ -3157,6 +3444,7 @@ public:
       calibration_history_ += *B_theta;
       calibration_active_ = !calibration_history_.isZero(scalar_type(0));
       calibration_started_ = true;
+      noteActiveCalibrationGroupsUsed();
     }
   }
 
@@ -3196,6 +3484,17 @@ public:
     marked_wheel_theta_used_ = wheel_theta_used_;
     marked_wheel_theta_reacquire_ = wheel_theta_reacquire_;
     marked_wheel_theta_scale_ = wheel_theta_scale_;
+    marked_lidar_theta_used_ = lidar_theta_used_;
+    marked_lidar_theta_reacquire_ = lidar_theta_reacquire_;
+    marked_lidar_theta_scale_ = lidar_theta_scale_;
+    marked_xi_reacquire_ = xi_reacquire_;
+    marked_xi_break_stamp_sec_ = xi_break_stamp_sec_;
+    marked_xi_has_break_stamp_ = xi_has_break_stamp_;
+    marked_xi_scale_ = xi_scale_;
+    marked_reset_live_decouple_pending_ = reset_live_decouple_pending_;
+    marked_reset_live_decoupled_since_take_ = reset_live_decoupled_since_take_;
+    mark_pre_decoupled_live_ = pre_decoupled_live_;
+    mark_post_decoupled_live_ = post_decoupled_live_;
     mark_P_ = P_;
     mark_lidar_closed_ = lidar_closed_;
     mark_pre_transition_ = pre_transition_;
@@ -3229,6 +3528,17 @@ public:
     wheel_theta_used_ = marked_wheel_theta_used_;
     wheel_theta_reacquire_ = marked_wheel_theta_reacquire_;
     wheel_theta_scale_ = marked_wheel_theta_scale_;
+    lidar_theta_used_ = marked_lidar_theta_used_;
+    lidar_theta_reacquire_ = marked_lidar_theta_reacquire_;
+    lidar_theta_scale_ = marked_lidar_theta_scale_;
+    xi_reacquire_ = marked_xi_reacquire_;
+    xi_break_stamp_sec_ = marked_xi_break_stamp_sec_;
+    xi_has_break_stamp_ = marked_xi_has_break_stamp_;
+    xi_scale_ = marked_xi_scale_;
+    reset_live_decouple_pending_ = marked_reset_live_decouple_pending_;
+    reset_live_decoupled_since_take_ = marked_reset_live_decoupled_since_take_;
+    pre_decoupled_live_ = mark_pre_decoupled_live_;
+    post_decoupled_live_ = mark_post_decoupled_live_;
     P_ = mark_P_;
     lidar_closed_ = mark_lidar_closed_;
     pre_transition_ = mark_pre_transition_;
@@ -3268,6 +3578,9 @@ public:
     bool pre_stepped = false;
     bool pre_has_xi = false;
     bool post_has_xi = false;
+    bool pre_decoupled_live = false;
+    bool post_decoupled_live = false;
+    bool live_reset_decoupled = false;
     scalar_type pre_xi_decay = scalar_type(1);
     scalar_type post_xi_decay = scalar_type(1);
   };
@@ -3287,12 +3600,14 @@ public:
     LinearStepRecord record;
     record.exact = steps_exact_;
     record.lidar_closed = lidar_closed_;
+    record.live_reset_decoupled = reset_live_decoupled_since_take_ && !reset_live_decouple_pending_;
     if (lidar_closed_) {
       pre_transition = pre_transition_;
       pre_noise = pre_noise_;
       pre_theta = pre_theta_;
       record.pre_stepped = pre_stepped_;
       record.pre_has_xi = !pre_xi_.isZero(scalar_type(0));
+      record.pre_decoupled_live = pre_decoupled_live_;
       record.pre_xi_decay = pre_xi_decay_;
       if (pre_xi != nullptr)
         *pre_xi = pre_xi_;
@@ -3301,6 +3616,7 @@ public:
       post_theta = step_theta_;
       record.stepped = steps_pending_;
       record.post_has_xi = !step_xi_.isZero(scalar_type(0));
+      record.post_decoupled_live = post_decoupled_live_;
       record.post_xi_decay = step_xi_decay_;
       if (post_xi != nullptr)
         *post_xi = step_xi_;
@@ -3310,6 +3626,7 @@ public:
       pre_theta.setZero();
       record.pre_stepped = false;
       record.pre_has_xi = false;
+      record.pre_decoupled_live = false;
       record.pre_xi_decay = scalar_type(1);
       if (pre_xi != nullptr)
         pre_xi->setZero();
@@ -3318,6 +3635,7 @@ public:
       post_theta = pre_theta_;
       record.stepped = pre_stepped_;
       record.post_has_xi = !pre_xi_.isZero(scalar_type(0));
+      record.post_decoupled_live = pre_decoupled_live_;
       record.post_xi_decay = pre_xi_decay_;
       if (post_xi != nullptr)
         *post_xi = pre_xi_;
@@ -3346,6 +3664,7 @@ public:
   {
     steps_exact_ = true;
     lidar_closed_ = false;
+    reset_live_decoupled_since_take_ = false;
     startPreLinearSteps();
     startPostLinearSteps();
   }
@@ -3381,7 +3700,7 @@ public:
       x_.build_vect_state();
     }
     steps_exact_ = false;
-    breakUpdateTransition();
+    breakUpdateTransition(false);
   }
 
   void change_P(const cov & input_cov)
@@ -3416,7 +3735,7 @@ public:
       return;
     }
     steps_exact_ = false;
-    breakUpdateTransition();
+    breakUpdateTransition(false, true, vel_new.isZero(scalar_type(0)));
   }
 
   const state & get_x() const { return x_; }
@@ -3509,10 +3828,14 @@ private:
   bool steps_exact_ = false;
   bool pre_stepped_ = false;
   bool steps_pending_ = false;
+  bool pre_decoupled_live_ = false;
+  bool post_decoupled_live_ = false;
   bool lidar_closed_ = false;
   bool mark_lidar_closed_ = false;
   bool mark_pre_stepped_ = false;
   bool mark_pending_ = false;
+  bool mark_pre_decoupled_live_ = false;
+  bool mark_post_decoupled_live_ = false;
   bool mark_exact_ = false;
   // The update transition since the last takeUpdateTransition(), and its mark.
   cov update_transition_;

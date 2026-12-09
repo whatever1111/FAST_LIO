@@ -55,7 +55,8 @@ template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<1>(
   esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<1> *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<1> *,
-  double);
+  double,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<1> *);
 
 template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<2>(
   int,
@@ -67,7 +68,8 @@ template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<2>(
   esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<2> *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<2> *,
-  double);
+  double,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<2> *);
 
 template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<3>(
   int,
@@ -79,7 +81,8 @@ template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<3>(
   esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<3> *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<3> *,
-  double);
+  double,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<3> *);
 
 template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<5>(
   int,
@@ -91,7 +94,28 @@ template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<5>(
   esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitPersistent<5> *,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<5> *,
-  double);
+  double,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<5> *);
+
+template void esekfom::esekf<state_ikfom, 12, input_ikfom>::solve_clustered_gain_impl<6>(
+  const lio_slam_core::HitKeyframePrior &,
+  const lio_slam_core::SaturatedLidarNormalEquations<6> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  const Eigen::Matrix<state_ikfom::scalar, 3, 3> *,
+  lio_slam_core::CollectiveSkfUpdate<6, state_ikfom::DOF> &,
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::vectorized_state &,
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *);
+
+template void esekfom::esekf<state_ikfom, 12, input_ikfom>::solve_clustered_gain_impl<12>(
+  const lio_slam_core::HitKeyframePrior &,
+  const lio_slam_core::SaturatedLidarNormalEquations<12> &,
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  const Eigen::Matrix<state_ikfom::scalar, 3, 3> *,
+  lio_slam_core::CollectiveSkfUpdate<12, state_ikfom::DOF> &,
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::vectorized_state &,
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
+  esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *);
 
 template void esekfom::esekf<state_ikfom, 12, input_ikfom>::take_clustered_gain<6>(
   const lio_slam_core::CollectiveSkfUpdate<6, state_ikfom::DOF> &,

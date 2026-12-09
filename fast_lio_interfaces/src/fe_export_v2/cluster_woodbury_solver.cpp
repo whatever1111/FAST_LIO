@@ -659,7 +659,11 @@ void solveCollectiveGain(const ClusterLiveCovArg<LiveDim> & pLl,
       statistic.whiten * scan.tail_shared.template topLeftCorner<ActiveDim, ActiveDim>() * statistic.whiten.transpose();
     out.rowNoise.noalias() +=
       statistic.whiten * scan.independent.template topLeftCorner<ActiveDim, ActiveDim>() * statistic.whiten.transpose();
-    out.rowNoise += 2.0 * out.sharedNoise;
+    const double shared_scale =
+      (std::isfinite(scan.deskew_gamma) && scan.deskew_gamma == 0.0)
+        ? 1.0
+        : ((std::isfinite(scan.deskew_gamma) && scan.deskew_gamma > 0.0) ? (1.0 + 1.0 / scan.deskew_gamma) : 2.0);
+    out.rowNoise.noalias() += shared_scale * out.sharedNoise;
   }
   whitenAnchorTransforms(statistic, eq, prior.gamma, transport.template topLeftCorner<6, 6>(), out.anchor);
   reduceWhitenedAnchor(

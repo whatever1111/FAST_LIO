@@ -1817,6 +1817,50 @@ bool esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
 }
 
 template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>
+template<int ActiveDim>
+void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::solve_clustered_gain_impl(
+  const lio_slam_core::HitKeyframePrior & prior,
+  const lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> & eq,
+  const cov & transport,
+  const Eigen::Matrix<scalar_type, 3, 3> * keep,
+  ClusteredUpdate<ActiveDim> & update,
+  vectorized_state & K_h,
+  cov & K_x,
+  UpdateDiagnostics * diagnostics)
+{
+  cov base_prior = P_;
+  if (shouldDecoupleLiveInClusteredStep(prior))
+    base_prior += P_;
+  if (prior.deskew && prior.deskew->has_shared) {
+    auto & scan = *prior.deskew;
+    const cov G_iter = sandwich(transport, scan.process);
+    if (scan.auto_deskew_gamma) {
+      scan.deskew_gamma = 0.0;
+      lio_slam_core::solveCollectiveGain(base_prior, prior, eq, transport, keep, update);
+      cov A0 = cov::Identity();
+      A0.template leftCols<ActiveDim>() -= update.kActive;
+      if constexpr (n >= 15)
+        A0.template middleCols<3>(12).noalias() -= update.gain * update.velocityRows;
+      const cov shared_post = update.gain * update.sharedNoise * update.gain.transpose();
+      const cov dep_post = sandwich(A0, G_iter);
+      const scalar_type num = WheelSources::metricNorm(shared_post);
+      const scalar_type den = WheelSources::metricNorm(dep_post);
+      scan.deskew_gamma = (den > scalar_type(0) && std::isfinite(num) && std::isfinite(den))
+                            ? static_cast<double>(std::clamp(num / den, scalar_type(1e-6), scalar_type(1)))
+                            : 1.0;
+    }
+    const scalar_type gamma = (std::isfinite(scan.deskew_gamma) && scan.deskew_gamma > 0.0)
+                                ? static_cast<scalar_type>(scan.deskew_gamma)
+                                : scalar_type(1);
+    const cov gain_prior = base_prior + gamma * G_iter;
+    lio_slam_core::solveCollectiveGain(gain_prior, prior, eq, transport, keep, update);
+  } else {
+    lio_slam_core::solveCollectiveGain(base_prior, prior, eq, transport, keep, update);
+  }
+  take_clustered_gain(update, K_h, K_x, diagnostics);
+}
+
+template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>
 void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::solve_clustered_gain(
   const dyn_share_datastruct<scalar_type> & data,
   const cov & transport,
@@ -1828,18 +1872,11 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   update_transport_ = transport;
   const Eigen::Matrix<scalar_type, 3, 3> * keep = consider_rot_en_ ? &consider_rot_keep_ : nullptr;
   const auto & prior = data.keyframes != nullptr ? *data.keyframes : no_keyframes_;
-  cov gain_prior = P_;
-  if (prior.deskew && prior.deskew->has_shared)
-    gain_prior.noalias() += transport * prior.deskew->process * transport.transpose();
-  if (shouldDecoupleLiveInClusteredStep(prior))
-    gain_prior += P_;
   if (data.pose_equations != nullptr) {
-    lio_slam_core::solveCollectiveGain(gain_prior, prior, *data.pose_equations, transport, keep, pose_update_);
-    take_clustered_gain(pose_update_, K_h, K_x, diagnostics);
+    solve_clustered_gain_impl(prior, *data.pose_equations, transport, keep, pose_update_, K_h, K_x, diagnostics);
   } else {
-    lio_slam_core::solveCollectiveGain(
-      gain_prior, prior, *data.extrinsic_equations, transport, keep, extrinsic_update_);
-    take_clustered_gain(extrinsic_update_, K_h, K_x, diagnostics);
+    solve_clustered_gain_impl(
+      prior, *data.extrinsic_equations, transport, keep, extrinsic_update_, K_h, K_x, diagnostics);
   }
 }
 
@@ -1865,11 +1902,14 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   if (data.keyframes && data.keyframes->deskew) {
     auto & scan = *data.keyframes->deskew;
     if (scan.has_shared) {
-      const cov extra = transition * scan.process * transition.transpose();
+      const scalar_type gamma = (std::isfinite(scan.deskew_gamma) && scan.deskew_gamma > 0.0)
+                                  ? static_cast<scalar_type>(scan.deskew_gamma)
+                                  : scalar_type(1);
+      const cov extra = gamma * (transition * scan.process * transition.transpose());
       update.qKTop18 += extra;
       const Eigen::Matrix<scalar_type, n, Dim> gain = reset * update.gain;
       scan.shared_feedback_cov = gain * update.sharedNoise * gain.transpose();
-      scan.window_increment = extra + 2.0 * scan.shared_feedback_cov;
+      scan.window_increment = extra + (scalar_type(1) + scalar_type(1) / gamma) * scan.shared_feedback_cov;
     } else {
       scan.shared_feedback_cov.setZero();
     }
@@ -3032,17 +3072,21 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   const GainCols & L,
   const NoiseBlock & R_inflated,
   const cov & dependent,
-  const SplitNoise<MaxRows> * shared_noise)
+  const SplitNoise<MaxRows> * shared_noise,
+  const SplitNoise<MaxRows> * tail_shared_noise)
 {
   using Square = SplitSquare<MaxRows>;
   if ((shared_noise && !shared_noise->topLeftCorner(rows, rows).isZero(scalar_type(0))) ||
       (!shared_noise && !dependent.isZero(scalar_type(0)))) {
     const Square shared =
       shared_noise ? Square(scalar_type(2) * shared_noise->topLeftCorner(rows, rows)) : Square(R_inflated);
+    const Square tail_shared =
+      tail_shared_noise ? Square(scalar_type(2) * tail_shared_noise->topLeftCorner(rows, rows)) : shared;
     const cov addition = L * shared * L.transpose();
+    const cov tail_addition = tail_shared_noise ? cov(L * tail_shared * L.transpose()) : addition;
     wheel_sources_.wheel_imu_source_.add(addition);
-    wheel_sources_.lidar_imu_source_.addNewer(addition);
-    wheel_sources_.addFeedback(addition);
+    wheel_sources_.lidar_imu_source_.addNewer(tail_addition);
+    wheel_sources_.addFeedback(tail_addition);
     wheel_sources_.driven = true;
   }
 }
@@ -3156,7 +3200,8 @@ ESEKFOM_NOINLINE bool esekf<state, process_noise_dof, input, measurement, measur
   UpdateDiagnostics * diagnostics,
   const SplitPersistent<MaxRows> * persistent,
   const SplitNoise<MaxRows> * shared_noise,
-  double now_sec)
+  double now_sec,
+  const SplitNoise<MaxRows> * tail_shared_noise)
 {
   using Square = SplitSquare<MaxRows>;
   using StateRows = SplitStateRows<MaxRows>;
@@ -3174,6 +3219,8 @@ ESEKFOM_NOINLINE bool esekf<state, process_noise_dof, input, measurement, measur
   if (!Hx.allFinite() || !r.allFinite() || !R_inflated.allFinite() || !dependent.allFinite())
     return false;
   if (shared_noise && !shared_noise->topLeftCorner(rows, rows).allFinite())
+    return false;
+  if (tail_shared_noise && !tail_shared_noise->topLeftCorner(rows, rows).allFinite())
     return false;
 
   const bool has_source = persistent && !persistent->topRows(rows).isZero(scalar_type(0));
@@ -3263,7 +3310,8 @@ ESEKFOM_NOINLINE bool esekf<state, process_noise_dof, input, measurement, measur
                              xi_decay,
                              shared_noise,
                              step,
-                             diagnostics);
+                             diagnostics,
+                             tail_shared_noise);
   return true;
 }
 
@@ -3289,7 +3337,8 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   scalar_type xi_decay,
   const SplitNoise<MaxRows> * shared_noise,
   LinearUpdateStep<MaxRows> & step,
-  UpdateDiagnostics * diagnostics)
+  UpdateDiagnostics * diagnostics,
+  const SplitNoise<MaxRows> * tail_shared_noise)
 {
   const auto R_inflated = noise.topLeftCorner(rows, rows);
   if (has_xi) {
@@ -3336,7 +3385,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   } else {
     applyLinearStep(step.transition, Q_post, nullptr, B_xi_ptr, xi_decay, decouple_live);
   }
-  record_split_shared_feedback<MaxRows>(rows, L, R_inflated, dependent, shared_noise);
+  record_split_shared_feedback<MaxRows>(rows, L, R_inflated, dependent, shared_noise, tail_shared_noise);
   if (diagnostics != nullptr)
     diagnostics->covariance_diag_after = P_.diagonal();
 }

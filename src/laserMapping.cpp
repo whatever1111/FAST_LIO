@@ -6225,7 +6225,10 @@ private:
                                    closure.mean_rate - bias,
                                    M3D::Zero(),
                                    closure.rate_noise,
-                                   p.kalman_channel_diag_en ? &diagnostics : nullptr))
+                                   p.kalman_channel_diag_en ? &diagnostics : nullptr,
+                                   nullptr,
+                                   -1.0,
+                                   &closure.tail_rate_noise))
       return;
     state_point = kf.get_x();
     if (before)
@@ -6262,8 +6265,16 @@ private:
     }
     // The legs' persistent errors (closure.persistent_structure) are no window's own noise: the update takes them as
     // its persistent sensitivity (ImuProcess::dependentUpdate()).
-    if (!p_imu->dependentUpdate<2>(
-          kf, 2, H, residual, closure.own_noise, closure.shared_noise, recorded, &closure.persistent_structure)) {
+    if (!p_imu->dependentUpdate<2>(kf,
+                                   2,
+                                   H,
+                                   residual,
+                                   closure.own_noise,
+                                   closure.shared_noise,
+                                   recorded,
+                                   &closure.persistent_structure,
+                                   -1.0,
+                                   &closure.tail_shared_noise)) {
       closure.reject = fast_lio::GravityClosureReject::kUnobservable;
       return false;
     }
@@ -6314,6 +6325,17 @@ private:
       shared5.topLeftCorner<2, 2>() = closure.shared_noise;
       shared5.bottomRightCorner<3, 3>() = closure.rate_noise;
     }
+    Eigen::Matrix<double, 5, 5> tail_shared5 = Eigen::Matrix<double, 5, 5>::Zero();
+    const double a_tail = std::sqrt(std::max(0.0, closure.tail_shared_noise.trace()));
+    const double b_tail = std::max(0.0, closure.duration) * std::sqrt(std::max(0.0, closure.tail_rate_noise.trace()));
+    if (a_tail > 0.0 && b_tail > 0.0) {
+      const double alpha_tail = b_tail / a_tail;
+      tail_shared5.topLeftCorner<2, 2>() = (1.0 + alpha_tail) * closure.tail_shared_noise;
+      tail_shared5.bottomRightCorner<3, 3>() = (1.0 + 1.0 / alpha_tail) * closure.tail_rate_noise;
+    } else {
+      tail_shared5.topLeftCorner<2, 2>() = closure.tail_shared_noise;
+      tail_shared5.bottomRightCorner<3, 3>() = closure.tail_rate_noise;
+    }
     Eigen::Matrix<double, 5, 9> persist5 = Eigen::Matrix<double, 5, 9>::Zero();
     persist5.topRows<2>() = closure.persistent_structure;
     EkfUpdateDiagnostics diagnostics;
@@ -6324,7 +6346,7 @@ private:
       before = kf.get_x();
       covarianceBefore = kf.get_P();
     }
-    if (!p_imu->dependentUpdate<5>(kf, 5, H5, residual5, own5, shared5, recorded, &persist5)) {
+    if (!p_imu->dependentUpdate<5>(kf, 5, H5, residual5, own5, shared5, recorded, &persist5, -1.0, &tail_shared5)) {
       closure.reject = fast_lio::GravityClosureReject::kUnobservable;
       return false;
     }
@@ -6357,6 +6379,7 @@ private:
       deskew_update.tail_start =
         std::max(0.0, static_cast<double>(support.tail_start - fast_lio::exportStampNs(Measures.lidar_beg_time)) / 1e9);
     deskew_update.duration = lidar_end_time - Measures.lidar_beg_time;
+    deskew_update.auto_deskew_gamma = true;
     deskew_update.gyro_psd = p_imu->cov_gyr.maxCoeff();
     deskew_update.accel_psd = p_imu->cov_acc.maxCoeff();
     deskew_update.raiseEffectiveSamplePsd(p_imu->scanEffectiveGyrPsd(), p_imu->scanEffectiveAccPsd());

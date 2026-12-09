@@ -279,6 +279,16 @@ private:
                             UpdateDiagnostics * diagnostics);
 
   template<int ActiveDim>
+  void solve_clustered_gain_impl(const lio_slam_core::HitKeyframePrior & prior,
+                                 const lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> & eq,
+                                 const cov & transport,
+                                 const Eigen::Matrix<scalar_type, 3, 3> * keep,
+                                 ClusteredUpdate<ActiveDim> & update,
+                                 vectorized_state & K_h,
+                                 cov & K_x,
+                                 UpdateDiagnostics * diagnostics);
+
+  template<int ActiveDim>
   void take_clustered_gain(const ClusteredUpdate<ActiveDim> & update,
                            vectorized_state & K_h,
                            cov & K_x,
@@ -488,7 +498,8 @@ public:
                     UpdateDiagnostics * diagnostics = nullptr,
                     const SplitPersistent<MaxRows> * persistent = nullptr,
                     const SplitNoise<MaxRows> * shared_noise = nullptr,
-                    double now_sec = 0.0);
+                    double now_sec = 0.0,
+                    const SplitNoise<MaxRows> * tail_shared_noise = nullptr);
 
 private:
   template<int MaxRows>
@@ -520,7 +531,8 @@ private:
                                     const GainCols & L,
                                     const NoiseBlock & R_inflated,
                                     const cov & dependent,
-                                    const SplitNoise<MaxRows> * shared_noise);
+                                    const SplitNoise<MaxRows> * shared_noise,
+                                    const SplitNoise<MaxRows> * tail_shared_noise = nullptr);
 
   template<int MaxRows>
   void finish_split_step(int rows,
@@ -542,7 +554,8 @@ private:
                          scalar_type xi_decay,
                          const SplitNoise<MaxRows> * shared_noise,
                          LinearUpdateStep<MaxRows> & step,
-                         UpdateDiagnostics * diagnostics);
+                         UpdateDiagnostics * diagnostics,
+                         const SplitNoise<MaxRows> * tail_shared_noise = nullptr);
 
 public:
   void applyLinearStep(const cov & transition,

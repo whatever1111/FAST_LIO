@@ -56,6 +56,9 @@ struct LidarDeskewUpdate
   double tail_start = 0;
   Eigen::Matrix<double, 12, 3> velocity = Eigen::Matrix<double, 12, 3>::Zero();
   double duration = 0, gyro_psd = 0, accel_psd = 0;
+  // Split-CI weight gamma in (0, 1] (0 selects nominal 1x sharedNoise during optimal-gamma evaluation).
+  double deskew_gamma = 1.0;
+  bool auto_deskew_gamma = false;
   bool closed = false, has_shared = false;
   const Eigen::Matrix<double, 23, 13> * live_calibration = nullptr;
   double lidar_theta_scale = 1.0;

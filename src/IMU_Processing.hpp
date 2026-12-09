@@ -240,7 +240,8 @@ public:
                        const Eigen::Matrix<double, MaxRows, MaxRows> & shared,
                        esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics * diagnostics = nullptr,
                        const Eigen::Matrix<double, MaxRows, 9> * persistent = nullptr,
-                       double now_sec = -1.0)
+                       double now_sec = -1.0,
+                       const Eigen::Matrix<double, MaxRows, MaxRows> * tail_shared = nullptr)
   {
     followFilterUpdates(kf_state);
     const double latest_time_sec =
@@ -253,8 +254,17 @@ public:
     const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + (1.0 + 1.0 / gamma) * shared;
     const fast_lio::ImuSpecificForceWindow::StateMatrix scaled_dependent = gamma * G;
     esekfom::esekf<state_ikfom, 12, input_ikfom>::LinearUpdateStep<MaxRows> step;
-    if (!kf_state.template update_split<MaxRows>(
-          rows, H_x, residual, noise, scaled_dependent, step, diagnostics, persistent, &shared, latest_time_sec))
+    if (!kf_state.template update_split<MaxRows>(rows,
+                                                 H_x,
+                                                 residual,
+                                                 noise,
+                                                 scaled_dependent,
+                                                 step,
+                                                 diagnostics,
+                                                 persistent,
+                                                 &shared,
+                                                 latest_time_sec,
+                                                 tail_shared))
       return false;
     fast_lio::ImuSpecificForceWindow::StateMatrix taken;
     kf_state.takeUpdateTransition(taken);

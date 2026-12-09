@@ -346,6 +346,372 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
 }
 #endif
 
+TEST(FrontendMeasurementDeskew, FootfallShearEntersIndependentNoiseWithoutPollutingTailFeedback)
+{
+  fast_lio::FrontendParams params{};
+  fast_lio::FrontendMeasurement measurement{params};
+
+  ::MapBackend localMap;
+  localMap.set_downsample_param(0.05F);
+  PointVector mapPts;
+  for (int i = -12; i <= 12; ++i) {
+    for (int j = -12; j <= 12; ++j) {
+      PointType pFloor;
+      pFloor.x = 2.0F + 0.15F * static_cast<float>(i);
+      pFloor.y = 0.15F * static_cast<float>(j);
+      pFloor.z = -1.0F;
+      mapPts.push_back(pFloor);
+
+      PointType pWallX;
+      pWallX.x = 4.0F;
+      pWallX.y = 0.15F * static_cast<float>(i);
+      pWallX.z = 0.5F + 0.15F * static_cast<float>(j);
+      mapPts.push_back(pWallX);
+
+      PointType pWallY;
+      pWallY.x = 1.5F + 0.15F * static_cast<float>(i);
+      pWallY.y = 4.0F;
+      pWallY.z = 0.5F + 0.15F * static_cast<float>(j);
+      mapPts.push_back(pWallY);
+    }
+  }
+  localMap.Build(mapPts);
+
+  PointCloudXYZI body;
+  PointCloudXYZI world;
+  int idx = 0;
+  for (int a = -2; a <= 2; ++a) {
+    for (int b = -2; b <= 2; ++b) {
+      // All points stamped in [10, 90] ms (t <= 0.090 s).
+      const float tMs = 10.0F + 80.0F * (static_cast<float>(idx % 17) / 16.0F);
+      ++idx;
+      PointType q0;
+      q0.x = 2.0F + 0.30F * static_cast<float>(a);
+      q0.y = 0.30F * static_cast<float>(b);
+      q0.z = -1.0F;
+      q0.curvature = tMs;
+      body.push_back(q0);
+
+      PointType q1;
+      q1.x = 4.0F;
+      q1.y = 0.30F * static_cast<float>(a);
+      q1.z = 0.5F + 0.30F * static_cast<float>(b);
+      q1.curvature = tMs;
+      body.push_back(q1);
+
+      PointType q2;
+      q2.x = 1.5F + 0.30F * static_cast<float>(a);
+      q2.y = 4.0F;
+      q2.z = 0.5F + 0.30F * static_cast<float>(b);
+      q2.curvature = tMs;
+      body.push_back(q2);
+    }
+  }
+  const std::size_t count = body.size();
+  world.resize(count);
+
+  const Eigen::Vector3d gyroPsd = Eigen::Vector3d::Constant(2.85e-7);
+  fast_lio::ScanDeskewSummary quietDeskew;
+  quietDeskew.addStep(gyroPsd, Eigen::Vector3d::Zero(), 0.05, Eigen::Vector3d::Zero());
+  quietDeskew.addStep(gyroPsd, Eigen::Vector3d::Zero(), 0.05, Eigen::Vector3d::Zero());
+  ASSERT_NEAR(quietDeskew.oscillatoryVelCov().norm(), 0.0, 1e-18);
+
+  // Active vertical footfall oscillatory velocity variance = 1.5e-2 m^2/s^2 over 0.10 s scan.
+  const double fOscZ = std::sqrt(3.0 * 1.5e-2) / 0.05;
+  fast_lio::ScanDeskewSummary shearDeskew;
+  shearDeskew.addStep(gyroPsd, Eigen::Vector3d::Zero(), 0.05, Eigen::Vector3d(0.0, 0.0, fOscZ));
+  shearDeskew.addStep(gyroPsd, Eigen::Vector3d::Zero(), 0.05, Eigen::Vector3d(0.0, 0.0, -fOscZ));
+  ASSERT_NEAR(shearDeskew.oscillatoryVelCov()(2, 2), 1.5e-2, 1e-15);
+
+  const esekfom::esekf<state_ikfom, 12, input_ikfom>::CalibrationHistory zeroCal =
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::CalibrationHistory::Zero();
+  const auto evalScan = [&](const fast_lio::ScanDeskewSummary & summary, double tailStart) {
+    lio_slam_core::LidarDeskewUpdate upd;
+    upd.duration = 0.10;
+    upd.tail_start = tailStart;
+    upd.gyro_psd = 2.85e-7;
+    upd.accel_psd = 2.30e-5;
+    upd.auto_deskew_gamma = true;
+    upd.live_calibration = &zeroCal;
+    fast_lio::PriorCovariance priorCov = 1.0e-3 * fast_lio::PriorCovariance::Identity();
+    state_ikfom state;
+    state.grav = S2(V3D(0.0, 0.0, -fast_lio::G_m_s2));
+    int pointCount = 0;
+    int effectiveRows = 0;
+    int iterations = 0;
+    int dumpIter = 0;
+    double meanRes = 0.0;
+    std::ofstream dumpRows;
+    std::ofstream dumpIters;
+    measurement.beginScan();
+    EXPECT_TRUE(measurement.prepareScan(count, pointCount));
+    measurement.resizeNormals(count);
+    measurement.resizeNeighbours(count);
+    measurement.setDeskewUpdate(&upd);
+    esekfom::dyn_share_datastruct<double> data;
+    data.converge = true;
+    data.valid = true;
+    const fast_lio::MeasurementInputs inputs{priorCov, localMap, body, world, pointCount, 1.0, 0.0, false, summary};
+    const fast_lio::MeasurementOutputs outputs{
+      effectiveRows, iterations, meanRes, false, dumpIter, dumpRows, dumpIters};
+    measurement.evaluate(state, data, inputs, outputs);
+    measurement.setDeskewUpdate(nullptr);
+    EXPECT_EQ(effectiveRows, static_cast<int>(count));
+    return upd;
+  };
+
+  // 1. When tail_start = 0.100 s (score.tail_noise == 0, all points at t <= 0.090 s), deskew.tail_shared is exact zero!
+  const auto quietAtEnd = evalScan(quietDeskew, 0.100);
+  const auto shearAtEnd = evalScan(shearDeskew, 0.100);
+  EXPECT_TRUE(quietAtEnd.tail_shared.topLeftCorner(6, 6).isZero(0.0));
+  EXPECT_TRUE(shearAtEnd.tail_shared.topLeftCorner(6, 6).isZero(0.0));
+  EXPECT_GT(shearAtEnd.shared.topLeftCorner(6, 6).norm(), 0.0);
+  EXPECT_TRUE((shearAtEnd.shared.topLeftCorner(6, 6).array() == quietAtEnd.shared.topLeftCorner(6, 6).array()).all());
+
+  // 2. When tail_start = 0.095 s (all points at t <= 0.090 s), deskew.shared == score.noise and
+  // deskew.tail_shared == score.tail_noise bit-for-bit without shear leakage, while deskew.independent
+  // carries pose * (sensor + shared_pose_error) * pose^T!
+  const auto quiet095 = evalScan(quietDeskew, 0.095);
+  const auto shear095 = evalScan(shearDeskew, 0.095);
+  EXPECT_TRUE((shear095.shared.topLeftCorner(6, 6).array() == quiet095.shared.topLeftCorner(6, 6).array()).all());
+  EXPECT_TRUE(
+    (shear095.tail_shared.topLeftCorner(6, 6).array() == quiet095.tail_shared.topLeftCorner(6, 6).array()).all());
+
+  ASSERT_NE(measurement.poseEquations(), nullptr);
+  const Eigen::Matrix<double, 6, 6> pose = measurement.poseEquations()->G.leftCols<6>();
+  state_ikfom refState;
+  const Eigen::Matrix<double, 6, 6> sensor = fast_lio::lidarOriginAnglePoseCov(
+    refState.rot.toRotationMatrix(), refState.offset_T_L_I, params.lidar_noise.alpha_bin_rad);
+  Eigen::Matrix<double, 6, 6> sharedPoseError = Eigen::Matrix<double, 6, 6>::Zero();
+  sharedPoseError.bottomRightCorner<3, 3>() =
+    fast_lio::computeDeskewShearCov(shearDeskew.duration,
+                                    measurement.telemetry().lidar_rot_obs_rp_min,
+                                    static_cast<int>(count),
+                                    Eigen::Vector3d::UnitZ(),
+                                    1.5e-2,
+                                    params.lidar_noise.sigma_r_m);
+  const Eigen::Matrix<double, 6, 6> expectedShearScore = pose * sharedPoseError * pose.transpose();
+  ASSERT_GT(expectedShearScore.norm(), 1.0e-3 * quiet095.independent.topLeftCorner(6, 6).norm());
+  const Eigen::Matrix<double, 6, 6> expectedIndep = pose * (sensor + sharedPoseError) * pose.transpose();
+  EXPECT_LT((shear095.independent.topLeftCorner(6, 6) - expectedIndep).cwiseAbs().maxCoeff(),
+            1e-12 * expectedIndep.cwiseAbs().maxCoeff());
+
+#if defined(__GLIBC__)
+  // 3. Verify steady-state zero heap allocations (`0U`) with `auto_deskew_gamma = true` + 13D Companion sync.
+  namespace fe = lio_slam_core::fe_export_v2;
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+  using Cov = Filter::cov;
+
+  auto kf = std::make_unique<Filter>();
+  double eps[23];
+  std::fill(std::begin(eps), std::end(eps), 1e-3);
+
+  fe::CompanionConfig cfg;
+  cfg.mapInsertionMode = fe::MapInsertionPoseMode::kMainFilterPose;
+  cfg.keyframeConfig = fe::B2CappedConfig::schemeBeta();
+  cfg.clockDomain = "steady";
+  cfg.clockEpoch = 1;
+  cfg.thetaCols = Filter::kConsiderThetaCols;
+  cfg.bodyFrameAttitudeError = true;
+  cfg.liveSourcesWitnessed = true;
+  fe::ThetaColumnGroup extGrp;
+  extGrp.kind = fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic;
+  extGrp.headIndex = 1;
+  extGrp.colOffset = 0;
+  extGrp.colDim = 6;
+  extGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(extGrp.kind);
+  extGrp.relationship = fe::SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(extGrp);
+  fe::ThetaColumnGroup tauGrp;
+  tauGrp.kind = fe::ThetaGroupKind::kHeadTimeOffset;
+  tauGrp.headIndex = 1;
+  tauGrp.colOffset = 6;
+  tauGrp.colDim = 1;
+  tauGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(tauGrp.kind);
+  tauGrp.relationship = fe::SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(tauGrp);
+  fe::ThetaColumnGroup wheelGrp;
+  wheelGrp.kind = fe::ThetaGroupKind::kWheelRigidExtrinsic;
+  wheelGrp.headIndex = 0;
+  wheelGrp.colOffset = 7;
+  wheelGrp.colDim = 6;
+  wheelGrp.calibrationRef = fe::makeUnitWheelCalibrationRef();
+  wheelGrp.relationship = fe::SourceRelationship::kProvenIndependent;
+  cfg.thetaLayout.push_back(wheelGrp);
+
+  fe::FixedMapSkfCompanion companion;
+  kf->change_P(0.05 * Cov::Identity());
+  kf->resetCalibration();
+  fe::EndpointSummary ep{};
+  ep.stamp = fe::ClockStamp{"steady", 1, 100000000LL};
+  ep.construction = fe::EndpointConstruction::kCommittedFeScan;
+  const fe::Row6xLiveMatrix fBase = fast_lio::exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const Eigen::MatrixXd fBaseCol = fBase;
+  const Eigen::MatrixXd lBase = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, 13);
+  ASSERT_TRUE(companion.initialize(cfg,
+                                   fast_lio::exportLiveBlock(kf->get_P()),
+                                   fast_lio::exportLiveTheta(*kf->calibrationHistory()),
+                                   ep,
+                                   fBase,
+                                   lBase));
+
+  std::vector<std::uint16_t> slots;
+  slots.reserve(8);
+  for (int k = 0; k < 8; ++k) {
+    fe::MapWriteWitness commit;
+    commit.writeKey = {static_cast<std::uint64_t>(k + 1), 1, 2};
+    commit.scanTimeSec = 0.1 * (k + 1);
+    commit.positionOdom = Eigen::Vector3d(4.0 * k, 0.0, 0.0);
+    commit.rotationOdom = Eigen::Quaterniond::Identity();
+    commit.fWriteClone = fBase;
+    commit.lWriteTheta = lBase;
+    const fe::MapWriteResult res = companion.onMapWriteCommitted(commit);
+    ASSERT_EQ(res.decision.action, fe::AnchorAction::kCreateNewAnchor);
+    slots.push_back(res.decision.anchorSlot);
+  }
+
+  lio_slam_core::SaturatedLidarNormalEquations<6> eq = *measurement.poseEquations();
+  eq.hit_slots.reserve(8);
+  eq.slot_G.reserve(8);
+  lio_slam_core::LidarDeskewUpdate deskew = shear095;
+  deskew.process = 1.0e-5 * Cov::Identity();
+  deskew.has_shared = true;
+  deskew.auto_deskew_gamma = true;
+  lio_slam_core::HitKeyframePrior prior;
+  prior.deskew = &deskew;
+  prior.gamma.reserve(8);
+  prior.prepareAnchorBlocks(23, 6 * 8);
+  prior.prepareAnchorSensitivity(6 * 8, 13);
+  prior.prepareAnchorXi(6 * 8);
+  prior.thetaCov = kf->thetaCovariance();
+  prior.liveTheta.setZero(23, 13);
+  prior.poseTheta.setZero(6, 13);
+  fast_lio::CompanionFeed feed;
+  feed.prepareWitnessGain(8);
+  feed.prepareWitnessTheta(13);
+  feed.lidarUpdate.hitSlots.reserve(8);
+
+  struct EvalCtx
+  {
+    lio_slam_core::SaturatedLidarNormalEquations<6> * eq;
+    lio_slam_core::HitKeyframePrior * prior;
+  } evalCtx{&eq, &prior};
+
+  kf->init_dyn_share_context(
+    nullptr,
+    nullptr,
+    nullptr,
+    [](void * ctx, state_ikfom &, esekfom::dyn_share_datastruct<double> & data) {
+      auto * c = static_cast<EvalCtx *>(ctx);
+      data.valid = true;
+      data.pose_equations = c->eq;
+      data.keyframes = c->prior;
+    },
+    &evalCtx,
+    2,
+    eps);
+
+  const Cov phi = Cov::Identity();
+  const Cov qStep = 1.0e-5 * Cov::Identity();
+  fe::LiveStateMatrix liveA(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  fe::LiveStateMatrix liveQ(fe::kLiveUpdateDim, fe::kLiveUpdateDim);
+  fe::LiveThetaMatrix liveB(fe::kLiveUpdateDim, 13);
+  fe::LiveXiMatrix liveXi(fe::kLiveUpdateDim, fe::kGaitBiasDim);
+  const fe::LiveThetaMatrix zeroCTheta = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
+
+  auto stepOnce = [&](int frameIdx, int hits) {
+    kf->restartLinearSteps();
+    kf->predict_exact_step(kf->get_x(), phi, qStep, 0.1);
+    liveA = fast_lio::exportLiveBlock(phi);
+    liveA(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+    liveQ = fast_lio::exportLiveBlock(qStep);
+    liveB.setZero();
+    ASSERT_TRUE(companion.onLiveJosephStep(liveA, liveQ, liveB, nullptr, Filter::gaitBiasDecay(0.1)));
+
+    const auto & st = companion.storage();
+    eq.hit_slots.clear();
+    eq.slot_G.clear();
+    prior.gamma.clear();
+    prior.prepareAnchorBlocks(23, 6 * hits);
+    prior.prepareAnchorSensitivity(6 * hits, 13);
+    prior.prepareAnchorXi(6 * hits);
+    for (int r = 0; r < hits; ++r) {
+      const std::uint16_t slot = slots[static_cast<std::size_t>(r)];
+      eq.hit_slots.push_back(slot);
+      fe::Matrix6d gSlot = fe::Matrix6d::Zero();
+      gSlot.diagonal().setConstant(5.0);
+      eq.slot_G.push_back(gSlot);
+      prior.gamma.push_back(fe::Matrix6d::Identity());
+      const Eigen::Index sOff = fe::SkfPackedUpperStorage::poseOffset(slot);
+      const auto liveBlk = st.pLb().block<fe::kLiveUpdateDim, fe::kPoseTangentDim>(0, sOff);
+      for (std::size_t row = 0; row < fast_lio::kExportLiveFromFilter.size(); ++row) {
+        prior.liveAnchor.block<1, 6>(fast_lio::kExportLiveFromFilter[row], 6 * r) =
+          liveBlk.row(static_cast<Eigen::Index>(row));
+      }
+      for (int c = r; c < hits; ++c) {
+        prior.anchor.block<6, 6>(6 * r, 6 * c) = st.getBbBlock(slot, slots[static_cast<std::size_t>(c)]);
+      }
+      prior.anchorTheta.middleRows<6>(6 * r) = st.jB().middleRows<6>(sOff);
+      prior.anchorXi.middleRows<6>(6 * r) = st.mB().middleRows<6>(sOff);
+    }
+    prior.liveTheta = *kf->calibrationHistory();
+    deskew.closed = false;
+    deskew.auto_deskew_gamma = true;
+    double solveTime = 0.0;
+    kf->update_iterated_dyn_share_modified(1e-3, solveTime);
+    ASSERT_TRUE(deskew.closed);
+
+    Cov preA, preQ, postA, postQ;
+    Filter::CalibrationHistory preB, postB;
+    Filter::XiCross preXi, postXi;
+    const auto rec = kf->takeLinearSteps(preA, preQ, preB, postA, postQ, postB, &preXi, &postXi);
+    ASSERT_TRUE(rec.exact && rec.lidar_closed);
+
+    const auto & lu = kf->clusteredPoseUpdate();
+    feed.lidarUpdate.aTop18 = fast_lio::exportLiveBlock(lu.aTop18);
+    feed.lidarUpdate.aTop18(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+    feed.lidarUpdate.hitSlots.assign(eq.hit_slots.begin(), eq.hit_slots.end());
+    feed.prepareWitnessGain(hits);
+    for (std::size_t row = 0; row < fast_lio::kExportLiveFromFilter.size(); ++row) {
+      feed.lidarUpdate.wTop18.row(static_cast<Eigen::Index>(row)) =
+        lu.wTop18.row(fast_lio::kExportLiveFromFilter[row]).leftCols(6 * hits);
+    }
+    feed.lidarUpdate.cThetaTop18 = zeroCTheta;
+    feed.lidarUpdate.qKTop18 = fast_lio::exportLiveBlock(lu.qKTop18);
+    ASSERT_TRUE(companion.onLidarClusterUpdate(feed.lidarUpdate));
+
+    if (rec.stepped) {
+      liveA = fast_lio::exportLiveBlock(postA);
+      liveA(fast_lio::kExportUnusedLiveState, fast_lio::kExportUnusedLiveState) = 1.0;
+      liveQ = fast_lio::exportLiveBlock(postQ);
+      liveB = fast_lio::exportLiveTheta(postB);
+      liveXi = fast_lio::exportLiveXi(postXi);
+      ASSERT_TRUE(companion.onLiveJosephStep(liveA, liveQ, liveB, &liveXi, rec.post_xi_decay));
+    }
+    ep.stamp.ns = 100000000LL + 100000000LL * static_cast<std::int64_t>(frameIdx + 1);
+    ASSERT_TRUE(companion.onScanCommitted(ep, fBaseCol, lBase));
+  };
+
+  for (int w = 0; w < static_cast<int>(fe::kCheckpointRingCapacity); ++w) {
+    stepOnce(w, 8);
+  }
+  stepOnce(static_cast<int>(fe::kCheckpointRingCapacity), 4);
+
+  std::size_t allocations = 0;
+  anchor_allocations = &allocations;
+  const int baseFrame = static_cast<int>(fe::kCheckpointRingCapacity) + 1;
+  for (int i = 0; i < 20; ++i) {
+    stepOnce(baseFrame + i, (i % 2 == 0) ? 8 : 4);
+  }
+  anchor_allocations = nullptr;
+
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_GT(deskew.deskew_gamma, 0.0);
+  EXPECT_LT(deskew.deskew_gamma, 1.0);
+  EXPECT_LT((companion.storage().pLl() - fast_lio::exportLiveBlock(kf->get_P())).cwiseAbs().maxCoeff(), 1e-14);
+#endif
+}
+
 namespace fastlio::lidar_joint
 {
 namespace

@@ -1250,22 +1250,12 @@ void FrontendMeasurement::reduceToClusters(const state_ikfom & state,
         solver.deskewScore(lidar_rows, scan->duration, scan->gyro_psd, scan->accel_psd, scan->tail_start);
       constexpr int dim = std::decay_t<decltype(eq.G)>::RowsAtCompileTime;
       const auto pose = eq.G.template leftCols<6>();
-      scan->independent.template topLeftCorner<dim, dim>().noalias() = pose * sensor * pose.transpose();
+      scan->independent.template topLeftCorner<dim, dim>().noalias() =
+        pose * (sensor + shared_pose_error) * pose.transpose();
       scan->velocity.template topRows<dim>() = score.velocity;
-      const Eigen::Matrix<double, dim, dim> shear = pose * shared_pose_error * pose.transpose();
-      // The oscillation and the walk can share the same IMU. Cauchy-Schwarz with
-      // trace-minimizing scalar weight bounds their sum even at singular rank.
-      const double a = std::sqrt(std::max(0.0, score.noise.trace()));
-      const double b = std::sqrt(std::max(0.0, shear.trace()));
-      auto shared = scan->shared.template topLeftCorner<dim, dim>();
-      auto tail = scan->tail_shared.template topLeftCorner<dim, dim>();
-      tail = score.tail_noise + shear;
-      shared = score.noise + shear;
-      if (a > 0 && b > 0) {
-        shared += (b / a) * score.noise + (a / b) * shear;
-        tail += (b / a) * score.tail_noise + (a / b) * shear;
-      }
-      scan->has_shared = !shared.isZero(0.0);
+      scan->shared.template topLeftCorner<dim, dim>() = score.noise;
+      scan->tail_shared.template topLeftCorner<dim, dim>() = score.tail_noise;
+      scan->has_shared = !score.noise.isZero(0.0);
     } else {
       applyScanCoherentWoodbury6x6(sensor + shared_pose_error, eq);
     }

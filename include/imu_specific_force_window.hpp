@@ -335,8 +335,10 @@ struct SpecificForceClosure
   Eigen::Vector2d residual_offset = Eigen::Vector2d::Zero();
   Eigen::Matrix2d own_noise = Eigen::Matrix2d::Zero();
   Eigen::Matrix2d shared_noise = Eigen::Matrix2d::Zero();
+  Eigen::Matrix2d tail_shared_noise = Eigen::Matrix2d::Zero();
   Eigen::Matrix<double, 2, 9> persistent_structure = Eigen::Matrix<double, 2, 9>::Zero();
   Eigen::Matrix3d rate_noise = Eigen::Matrix3d::Zero();  ///< (rad/s)^2, of mean_rate - b_g(end)
+  Eigen::Matrix3d tail_rate_noise = Eigen::Matrix3d::Zero();
 };
 
 class ImuSpecificForceWindow
@@ -431,6 +433,7 @@ public:
       const ImuSampleNoise * reads[2] = {&pair.head, &pair.tail};
       Eigen::Matrix<double, 6, 6> next = step.f_ww * cov_ww_ * step.f_ww.transpose() + step.q_ww;
       Eigen::Matrix<double, 6, 6> next_cross[2];
+      Eigen::Matrix<double, 6, 6> next_sens[2];
       double next_weight[2] = {0.0, 0.0};
       for (int i = 0; i < count; ++i) {
         const ImuSampleNoise & sample = *reads[i];
@@ -442,11 +445,14 @@ public:
         const OpenSample * open = findOpen(sample.stamp_ns);
         const Eigen::Matrix<double, 6, 6> cross =
           open != nullptr ? open->cross : Eigen::Matrix<double, 6, 6>::Zero().eval();
+        const Eigen::Matrix<double, 6, 6> prev_sens =
+          open != nullptr ? open->sensitivity : Eigen::Matrix<double, 6, 6>::Zero().eval();
         const Eigen::Matrix<double, 6, 6> mixed = step.f_ww * cross * gain.transpose();
         next += mixed + mixed.transpose();
         next.noalias() += gain * reading * gain.transpose();
         next_cross[i] = step.f_ww * cross;
         next_cross[i].noalias() += gain * reading;
+        next_sens[i] = step.f_ww * prev_sens + gain;
         next_weight[i] = (open != nullptr ? open->rate_weight : 0.0) + share * in.h;
       }
       cov_ww_ = 0.5 * (next + next.transpose());
@@ -457,7 +463,8 @@ public:
         open.open = false;
       }
       for (int i = 0; i < count; ++i) {
-        open_[i] = OpenSample{true, reads[i]->stamp_ns, next_cross[i], next_weight[i], reads[i]->gyro_cov};
+        open_[i] =
+          OpenSample{true, reads[i]->stamp_ns, next_cross[i], next_sens[i], next_weight[i], reads[i]->gyro_cov};
       }
       latest_read_ns_ = std::max(latest_read_ns_, pair.tail.stamp_ns);
       gyro_bias_map_ = (step.f_ww * gyro_bias_map_).eval() + step.f_wbg;
@@ -639,13 +646,20 @@ public:
     // The samples' own errors by the weights the mean gave them, sum_k a_k^2 Sigma_k, and the mean of the bias's
     // walk before the end: b(t) = b(T) - int_t^T n_bg.
     Eigen::Matrix3d white = rate_white_;
+    Eigen::Matrix3d white_tail = Eigen::Matrix3d::Zero();
+    Eigen::Matrix<double, 6, 6> cov_ww_tail = Eigen::Matrix<double, 6, 6>::Zero();
     for (const OpenSample & open : open_) {
       if (open.open) {
-        white += open.rate_weight * open.rate_weight * open.gyro_cov;
+        const Eigen::Matrix3d term = open.rate_weight * open.rate_weight * open.gyro_cov;
+        white += term;
+        white_tail += term;
+        cov_ww_tail.noalias() += open.sensitivity * open.cross.transpose();
       }
     }
+    cov_ww_tail = (0.5 * (cov_ww_tail + cov_ww_tail.transpose())).eval();
     out.rate_noise = white / (duration_ * duration_);
     out.rate_noise.diagonal() += psd_b_gyr_ * (duration_ / 3.0);
+    out.tail_rate_noise = white_tail / (duration_ * duration_);
     // Both edges at the bias the rows are taken at (SpecificForceEdge::atGyroBias()).
     const SpecificForceEdge start = startEdge().atGyroBias(gyro_bias);
     const SpecificForceEdge end_edge = end.atGyroBias(gyro_bias);
@@ -684,10 +698,12 @@ public:
     // A leg edge's lever arm reads the gyro: its bias error, the same at both ends but for its walk in between, and
     // the endpoint's own error, both shared with the filter's prediction.
     Eigen::Matrix3d shared_edges = Eigen::Matrix3d::Zero();
+    Eigen::Matrix3d tail_shared_edge = Eigen::Matrix3d::Zero();
     if (end_edge.has_leg_kinematics) {
       const Eigen::Matrix3d lever = skew(end_edge.lever_arm);
       out.gyro_bias_rows += across * lever;
-      shared_edges.noalias() += lever * end_edge.gyro_end_cov * lever.transpose();
+      tail_shared_edge.noalias() = lever * end_edge.gyro_end_cov * lever.transpose();
+      shared_edges += tail_shared_edge;
     }
     if (start.has_leg_kinematics) {
       const Eigen::Matrix3d lever = now_from_start * skew(start.lever_arm);
@@ -707,6 +723,10 @@ public:
     const Eigen::Matrix2d edge_part = across * shared_edges * across.transpose();
     const Eigen::Matrix2d shared = correlatedSumBound<2>(window_part, edge_part);
     out.shared_noise = 0.5 * (shared + shared.transpose());
+    const Eigen::Matrix2d tail_win_part = rows_z * cov_ww_tail * rows_z.transpose();
+    const Eigen::Matrix2d tail_edge_part = across * tail_shared_edge * across.transpose();
+    const Eigen::Matrix2d tail_sh = correlatedSumBound<2>(tail_win_part, tail_edge_part);
+    out.tail_shared_noise = 0.5 * (tail_sh + tail_sh.transpose());
     out.variance =
       0.5 *
       (out.own_noise + out.shared_noise + out.persistent_structure * out.persistent_structure.transpose()).trace();
@@ -814,6 +834,7 @@ private:
     bool open = false;
     std::int64_t stamp_ns = 0;
     Eigen::Matrix<double, 6, 6> cross = Eigen::Matrix<double, 6, 6>::Zero();
+    Eigen::Matrix<double, 6, 6> sensitivity = Eigen::Matrix<double, 6, 6>::Zero();
     double rate_weight = 0.0;
     Eigen::Matrix3d gyro_cov = Eigen::Matrix3d::Zero();
   };

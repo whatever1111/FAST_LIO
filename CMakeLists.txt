@@ -634,9 +634,14 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   # Observe the actual audit inputs in tests without changing processCopyAudit.
   target_link_options(test_frontend_consider_source_filter PRIVATE
     "LINKER:--wrap=_ZN7fastlio12joint_source6detail15auditCovarianceERKN5Eigen6MatrixIdLin1ELin1ELi0ELin1ELin1EEE")
-  ament_add_gtest(test_frontend_lidar_joint_adapter test/test_frontend_lidar_joint_adapter.cpp TIMEOUT 300)
+  ament_add_gtest(test_frontend_lidar_joint_adapter
+    test/test_frontend_lidar_joint_adapter.cpp src/frontend_measurement.cpp include/ikd-Tree/ikd_Tree.cpp
+    TIMEOUT 300)
+  if(USE_IVOX)
+    target_compile_definitions(test_frontend_lidar_joint_adapter PRIVATE USE_IVOX)
+  endif()
   target_link_libraries(test_frontend_lidar_joint_adapter frontend_lidar_joint_adapter ${FASTLIO_TEST_ESEKF_LIB} fast_lio_interfaces::fe_export_v2_headers ${PCL_LIBRARIES})
-  target_include_directories(test_frontend_lidar_joint_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
+  target_include_directories(test_frontend_lidar_joint_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${PCL_INCLUDE_DIRS})
   ament_target_dependencies(test_frontend_lidar_joint_adapter ${dependencies})
   if(cpp_typesupport_target)
     target_link_libraries(test_frontend_lidar_joint_adapter ${cpp_typesupport_target})

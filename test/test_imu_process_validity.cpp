@@ -485,16 +485,19 @@ TEST(ImuProcessValidity, GapPriorHoldsTheVelocityRotatesWithTheGyroAndInflatesTh
   EXPECT_EQ(summary.gaps, 1);
   EXPECT_NEAR(summary.longest_s, 0.5, 1e-6);
   // P carries the gap: (a T)^2 = 0.25 horizontally, (0.2 T)^2 = 0.01 vertically, (0.5 a T^2)^2 on position and the
-  // yaw rate's (10 deg/s T)^2 = 0.0076, on top of the 1e-4 start and the gap's own process noise in closed form
-  // (imu_exact_discretization.hpp) at this test's densities of 0.1 for both sensors: q_a T = 0.05 on every velocity
-  // axis and, horizontally, g^2 q_g T^3 / 3 = 0.40 of the attitude's walk tilting gravity. The 0.1 s after the gap
-  // adds q_a 0.1 = 0.01 on every axis and, horizontally, g^2 (0.05 0.1^2 + q_g 0.1^3 / 3) = 0.05 through the
-  // attitude variance the gap left: about 0.76 horizontally and 0.07 vertically.
+  // yaw rate's (10 deg/s T)^2 = 0.0076, on top of the 1e-4 start. The noise is each sample's reading error, its
+  // density over the 5 ms sample period (0.1 / 0.005 = 20 at this test's densities), charged once over the span of
+  // the pair that drives a step (imu_exact_discretization.hpp): 0.5 (span / h) (20 + 20) per unit h^2. Across the gap
+  // the velocity is held, so no force reading enters it, while the one gyro pair (0.505 s apart) is held over the
+  // 0.5 s: 0.5 (0.505 / 0.5) 40 0.5^2 = 5.05 rad^2 on the attitude. The 0.1 s after the gap tilts gravity through
+  // that attitude error, g^2 5.05 0.1^2 = 4.86 horizontally, and adds its own force readings, 20 steps of
+  // 0.5 40 0.005^2 = 0.01 on every axis, with the gait impulse's 2.5 m/s^2 turned by the attitude error over its
+  // 5 ms step (0.0008 vertically): about 5.1 horizontally and 0.021 vertically.
   const auto P = f.filter.get_P();
-  EXPECT_GT(P(12, 12), 0.70);
-  EXPECT_LT(P(12, 12), 0.80);
-  EXPECT_GT(P(14, 14), 0.065);
-  EXPECT_LT(P(14, 14), 0.075);
+  EXPECT_GT(P(12, 12), 5.0);
+  EXPECT_LT(P(12, 12), 5.2);
+  EXPECT_GT(P(14, 14), 0.020);
+  EXPECT_LT(P(14, 14), 0.022);
   EXPECT_GT(P(0, 0), 0.0156);
   EXPECT_GT(P(5, 5), 0.03);
   EXPECT_TRUE(P.allFinite());
@@ -1446,21 +1449,34 @@ TEST(ImuProcessValidity, DeskewInternalKnotBelongsToPrecedingMotionSegment)
   addImu(input, 10.25, V3D(6, 0, 9.81), V3D(0, 0, 6));
   const double knot = rclcpp::Time(input.imu[1]->header.stamp).seconds() - input.lidar_beg_time;
   ASSERT_DOUBLE_EQ(knot, 0.0625);
+  const auto start = fixture.filter.get_x();
   ASSERT_TRUE(fixture.process.Process(input, fixture.filter, fixture.output));
-  const M3D r1 = Eigen::AngleAxisd(knot, V3D::UnitZ()).toRotationMatrix();
-  const auto end = fixture.filter.get_x();
+  // Each segment holds its pair's mean rate w about z and mean force a along the body's x, the readings' 9.81
+  // balancing gravity: w = a = 1 up to the knot and 4 after it. The closed-form step (imu_exact_discretization.hpp)
+  // moves the body along that constant-rate spiral: s seconds after a knot (R, p, v) it has turned by w s, and is at
+  // p + s v + a R (1 - cos ws, ws - sin ws, 0) / w^2 with velocity v + a R (sin ws, 1 - cos ws, 0) / w.
+  struct Knot
+  {
+    M3D R;
+    V3D p, v;
+  };
+  const auto along = [](const Knot & k, double w, double a, double s) -> Knot {
+    const double ws = w * s;
+    return {k.R * Eigen::AngleAxisd(ws, V3D::UnitZ()).toRotationMatrix(),
+            k.p + s * k.v + a / (w * w) * (k.R * V3D(1.0 - std::cos(ws), ws - std::sin(ws), 0.0)),
+            k.v + a / w * (k.R * V3D(std::sin(ws), 1.0 - std::cos(ws), 0.0))};
+  };
+  const Knot head{start.rot.toRotationMatrix(), start.pos, start.vel};
+  const Knot atKnot = along(head, 1.0, 1.0, knot);
+  const Knot end = along(atKnot, 4.0, 4.0, input.lidar_end_time - input.lidar_beg_time - knot);
+  const auto filterEnd = fixture.filter.get_x();
+  EXPECT_TRUE(filterEnd.rot.toRotationMatrix().isApprox(end.R, 1e-12));
+  EXPECT_LT((filterEnd.pos - end.p).norm(), 1e-12);
+  EXPECT_LT((filterEnd.vel - end.v).norm(), 1e-12);
   for (const auto & point : *fixture.output) {
     const double t = point.curvature / 1000.0;
-    const bool first = t <= knot;
-    const double d = first ? t : t - knot;
-    const M3D headR = first ? M3D::Identity().eval() : r1;
-    const M3D tailR = first ? r1 : end.rot.toRotationMatrix();
-    const V3D headP = first ? V3D::Zero().eval() : V3D(knot, 0, 0);
-    const V3D headV = first ? V3D(1, 0, 0) : V3D(1 + knot, 0, 0);
-    const double rate = first ? 1.0 : 4.0;
-    const V3D worldPoint = headR * Eigen::AngleAxisd(rate * d, V3D::UnitZ()) * V3D(8, 0, 0) + headP + headV * d +
-                           0.5 * tailR * V3D(rate, 0, 0) * d * d;
-    const V3D expected = end.rot.inverse() * (worldPoint - end.pos);
+    const Knot at = t <= knot ? along(head, 1.0, 1.0, t) : along(atKnot, 4.0, 4.0, t - knot);
+    const V3D expected = end.R.transpose() * (at.R * V3D(8, 0, 0) + at.p - end.p);
     EXPECT_NEAR(point.x, expected.x(), 2e-6);
     EXPECT_NEAR(point.y, expected.y(), 2e-6);
   }
@@ -1590,33 +1606,43 @@ TEST(ImuProcessValidity, EndCoverageReanchorsButUnorderedOrInvalidCoverageDoesNo
   }
 }
 
+namespace
+{
+// A log that takes every line but fails to flush the second: written to with badbit exceptions on, the second line
+// throws.
+class SecondLineFails : public std::streambuf
+{
+public:
+  int lines = 0;
+
+protected:
+  int overflow(int c) override { return traits_type::not_eof(c); }
+  std::streamsize xsputn(const char *, std::streamsize n) override { return n; }
+  int sync() override { return ++lines == 2 ? -1 : 0; }
+};
+}  // namespace
+
 TEST(ImuProcessValidity, PartiallyPropagatedExceptionIsFatalInsteadOfAnUncommittedRetry)
 {
+  // The prediction steps the filter in closed form, with no callback of its own to fail inside a step; the IMU log
+  // line written for each sample pair before its step is the failure injected here: the second pair's line throws
+  // after the first pair has moved the filter.
+  SecondLineFails log;
   GapFixture fixture(false);
-  static int calls;
-  calls = 0;
-  double epsilon[23];
-  std::fill(std::begin(epsilon), std::end(epsilon), 0.001);
-  fixture.filter.init_dyn_share(
-    [](state_ikfom & state, const input_ikfom & input) -> Eigen::Matrix<double, 24, 1> {
-      if (++calls == 2)
-        throw std::runtime_error("injected partial propagation");
-      return get_f(state, input);
-    },
-    df_dx,
-    df_dw,
-    [](state_ikfom &, esekfom::dyn_share_datastruct<double> &) {},
-    5,
-    epsilon);
+  fixture.process.fout_imu.open("/dev/null");
+  ASSERT_TRUE(fixture.process.fout_imu.is_open());
+  static_cast<std::ostream &>(fixture.process.fout_imu).rdbuf(&log);
+  fixture.process.fout_imu.exceptions(std::ios::badbit);
+  fixture.process.runtime_log_en = true;
   auto input = scan(10.1);
   for (int i = 0; i < 20; ++i)
     addImu(input, 10.1 + i * 0.005);
   const auto before = fixture.filter.get_x().pos;
   fast_lio::ProcessAudit audit{};
-  EXPECT_THROW(fixture.process.Process(input, fixture.filter, fixture.output, &audit), std::runtime_error);
+  EXPECT_THROW(fixture.process.Process(input, fixture.filter, fixture.output, &audit), std::ios_base::failure);
   EXPECT_TRUE(audit.entered && audit.history_evaluated && audit.history_erase_completed);
   EXPECT_FALSE(audit.completed || audit.deskew_completed || audit.fc_after_known);
-  EXPECT_EQ(calls, 2);
+  EXPECT_EQ(log.lines, 2);
   EXPECT_FALSE(fixture.filter.get_x().pos.isApprox(before, 0.0));
   EXPECT_EQ(fixture.process.lastOutcome().disposition, fast_lio::ImuDisposition::kFatal);
   EXPECT_EQ(fixture.process.lastOutcome().reason, fast_lio::ImuProcessReason::kPartialPropagation);
@@ -1931,10 +1957,14 @@ constexpr double kImuPeriodS = 0.005;
 
 // The heading's variance with no update at all, from a heading without error: the heading error and the gyro bias
 // about the vertical through each prediction step in the closed form the filter takes (imu_exact_discretization.hpp).
-// Over a step of length h the error loses h times the bias and gains the gyro's white noise, q_g h; the bias walks
-// q_b h, which within the step adds q_b h^3 / 3 to the error and -q_b h^2 / 2 to its covariance with the bias. While
-// the platform is level and turns about the vertical alone at a rate that holds, no other state enters, and no update
-// leaves the filter less sure of the heading than this.
+// Over a step of length h the error loses h times the bias and gains the reading noise of the sample pair the step
+// reads: each reading's variance is the density over the sample period, q_g / h here, and a pair is charged once over
+// the time T it is held, 0.5 (T / h) (q_g / h + q_g / h) h^2 = (T / h) q_g h per step. A pair is held over its own
+// step, T = h, except a scan's last one: no sample follows it within the scan, so it is held over the scan's tail as
+// well, and its two steps each charge 2 q_g h. The bias walks q_b h, which within the step adds q_b h^3 / 3 to the
+// error and -q_b h^2 / 2 to its covariance with the bias. While the platform is level and turns about the vertical
+// alone at a rate that holds, no other state enters, and no update leaves the filter less sure of the heading than
+// this.
 struct OpenLoopHeading
 {
   double gyroNoise = 0.0, biasNoise = 0.0;  // densities, rad^2/s and rad^2/s^3
@@ -1943,7 +1973,8 @@ struct OpenLoopHeading
   {
     constexpr double h = kImuPeriodS;
     for (int i = 0; i < kImuPerScan; ++i) {
-      heading += h * (h * bias - 2.0 * cross + gyroNoise + h * h * biasNoise / 3.0);
+      const double hold = i + 2 < kImuPerScan ? 1.0 : 2.0;
+      heading += h * (h * bias - 2.0 * cross + hold * gyroNoise + h * h * biasNoise / 3.0);
       cross -= h * (bias + 0.5 * h * biasNoise);
       bias += h * biasNoise;
     }
@@ -2053,15 +2084,23 @@ struct StartFixture
   StartFixture(const StartFixture &) = delete;
   StartFixture & operator=(const StartFixture &) = delete;
 
+  // The filter's state as the node exports it, its calibration history included: without that history the
+  // companion cannot follow the calibration's columns and lends no keyframes.
   fast_lio::PublishedFilterState filterState(const state_ikfom & state) const
   {
     fast_lio::PublishedFilterState published;
     published.covariance = &filter.get_P();
+    published.calibrationHistory = filter.calibrationHistory();
+    published.gaitBiasCross = &filter.gaitBiasCross();
     published.rotationOdom = Eigen::Quaterniond(state.rot.coeffs());
     published.velocityOdom = state.vel;
     published.angularVelocityBody = process.lastDeskewAngularVelocity();
     published.lidarPositionImu = state.offset_T_L_I;
     published.lidarRotationImu = Eigen::Quaterniond(state.offset_R_L_I.coeffs());
+    published.lidarThetaScale = filter.effectiveLidarThetaScale();
+    published.wheelThetaScale = filter.effectiveWheelThetaScale();
+    published.xiScale = filter.effectiveXiScale();
+    published.liveResetAlreadyDoubled = !filter.isResetLiveDecouplePending();
     return published;
   }
 
@@ -2453,7 +2492,9 @@ TEST(ImuProcessValidity, DrivingTurningAndStandingKeepTheCovarianceAndTheHeading
     open.scan();
     expectCovariance(f.filter.get_P());
     const double prior = f.headingVariance();
-    EXPECT_LE(prior, open.heading);
+    // Until the first update the two are equal, to the rounding of the IMU stamps each step lies between.
+    const double stampRounding = 4.0 * std::numeric_limits<double>::epsilon() * f.scanBegin / kImuPeriodS;
+    EXPECT_LE(prior, open.heading * (1.0 + stampRounding));
     V3D position;
     double heading = 0.0;
     drive.poseAt(f.scanBegin, position, heading);

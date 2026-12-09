@@ -552,6 +552,14 @@ private:
     reading_substeps_.clear();
     export_substeps_.tStartNs = export_cursor_ns_ = fast_lio::exportStampNs(last_lidar_end_time_);
   }
+  // The scan's per-step records, sized for its step bound so that steady-state scans do not reallocate.
+  void reserveScanScratch(std::size_t step_bound)
+  {
+    IMUpose.reserve(step_bound);
+    knot_segments_.reserve(step_bound);
+    export_substeps_.substeps.reserve(step_bound);
+    reading_substeps_.reserve(step_bound);
+  }
   // One prediction step of the filter, from `begin` to `end`, in closed form (imu_exact_discretization.hpp). Every
   // propagation of a scan goes through here, so the filter, the export companion's records, the specific-force
   // window and the scan's deskew summary all take the one step. A gap step (imu_gap_prior.hpp) holds the world
@@ -1016,10 +1024,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   v_imu.push_back(last_imu_);
   v_imu.insert(v_imu.end(), meas.imu.begin(), meas.imu.end());
   const std::size_t step_bound = v_imu.size() * 2 + 4;
-  IMUpose.reserve(step_bound);
-  knot_segments_.reserve(step_bound);
-  export_substeps_.substeps.reserve(step_bound);
-  reading_substeps_.reserve(step_bound);
+  reserveScanScratch(step_bound);
   const double & imu_beg_time = rclcpp::Time(v_imu.front()->header.stamp).seconds();
   const double & imu_end_time = rclcpp::Time(v_imu.back()->header.stamp).seconds();
   const double & pcl_beg_time = meas.lidar_beg_time;

@@ -1857,9 +1857,13 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   prior.anchorTheta.swap(prior.gaugeAnchorTheta);
 }
 
-// K_GS = Pi_G K_N + Pi_N K*: update holds the Schmidt gain K*. Position takes the gauge rows' gain K_N, and so do
-// the extrinsic state rows, which a fixed-extrinsic ledger leaves unobserved, and the attitude along the turn about
-// gravity; the rest of the attitude, velocity, both biases and gravity keep the Schmidt rows.
+// K_GS = Pi_G K_N + Pi_N K*: update holds the Schmidt gain K*. The extrinsic state rows, which a fixed-extrinsic
+// ledger leaves unobserved, and the attitude along the turn about gravity take the gauge rows' gain K_N; the rest of
+// the attitude, velocity, both biases and gravity keep the Schmidt rows. Position reads the frame's registration
+// x = M^+ z, M = modes and M^+ = whiten^T, through its gauge part alone (Theorem 5.3): K_pos = (K_N,pos M) Pi M^+,
+// Pi the identity but u u^T on the attitude. A tilt across u is the Schmidt rows' to estimate, and through the lever
+// of distant rows K_N would turn it into a displacement whatever its source, so position answers it not at all and
+// answers a shift or a turn about gravity as K_N does. A mode the frame does not inform is a zero column of M^+.
 template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>
 template<int ActiveDim>
 void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::mixGaugeRows(
@@ -1873,7 +1877,12 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   const Eigen::Matrix<scalar_type, 3, ActiveDim> schmidt_rot = update.gain.template middleRows<3>(kRot);
   const Eigen::Matrix<scalar_type, 1, ActiveDim> yaw =
     u.transpose() * (k_gauge.template middleRows<3>(kRot) - schmidt_rot);
+  Eigen::Matrix<scalar_type, ActiveDim, ActiveDim> gauge = Eigen::Matrix<scalar_type, ActiveDim, ActiveDim>::Identity();
+  gauge.template block<3, 3>(kRot, kRot) = u * u.transpose();
+  const Eigen::Matrix<scalar_type, 3, ActiveDim> position =
+    (k_gauge.template topRows<3>() * statistic.modes) * gauge * statistic.whiten.transpose();
   update.gain.template topRows<kVel>() = k_gauge.template topRows<kVel>();
+  update.gain.template topRows<3>() = position;
   update.gain.template middleRows<3>(kRot) = schmidt_rot + u * yaw;
   update.kActive.noalias() = update.gain * statistic.modes;
   update.kh.noalias() = update.gain * statistic.z;
@@ -1917,11 +1926,12 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
                                 : scalar_type(1);
     gain_prior += gamma * G_iter;
   }
-  // Gauge separation (Theorem 5.2): position and the turn about gravity take c_p (S_p + D_N Sigma D_N^T)^-1, solved
-  // first with the measurement's tilt-only sensitivities swapped in, so D_N is the tilt the frame and its keyframes
-  // disagree on and no live cross term enters; every other row takes the Schmidt row of the filter's ledger. The
-  // Schmidt solve runs last, so the update's deltaTheta is the whole ledger's. The ledger bookkeeping is exact for
-  // any gain, and the measurement gets its ledger back zeroed.
+  // Gauge separation (Theorem 5.2): the turn about gravity takes c_p (S_p + D_N Sigma D_N^T)^-1, and position that
+  // gain's answer to the gauge part of the frame's registration (Theorem 5.3). The gain is solved first with the
+  // measurement's tilt-only sensitivities swapped in, so D_N is the tilt the frame and its keyframes disagree on and no
+  // live cross term enters; every other row takes the Schmidt row of the filter's ledger. The Schmidt solve runs last,
+  // so the update's deltaTheta is the whole ledger's. The ledger bookkeeping is exact for any gain, and the
+  // measurement gets its ledger back zeroed.
   const bool separated = gaugeSeparatedLedgerApplies(prior);
   Eigen::Matrix<scalar_type, n, ActiveDim> k_gauge;
   if (separated) {

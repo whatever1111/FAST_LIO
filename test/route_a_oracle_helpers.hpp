@@ -181,4 +181,30 @@ inline Eigen::Matrix<double, 2, 23> makeGravityClosureRows(const fast_lio::Speci
   return rows;
 }
 
+// S = diag(0, I - u u^T): of a pose error, the tilt across the frame's up u, the share a gauge-separated gain's
+// gauge rows weigh in their innovation (Theorem 5.2).
+inline Eigen::Matrix<double, 6, 6> poseTiltProjection(const Eigen::Vector3d & u)
+{
+  Eigen::Matrix<double, 6, 6> s = Eigen::Matrix<double, 6, 6>::Zero();
+  s.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() - u * u.transpose();
+  return s;
+}
+
+// The tilt-only sensitivities a gauge-separated gain solves its gauge rows with, by their definition: with u the
+// frame's up at the state and S = poseTiltProjection(u), a zero gaugeLiveTheta, gaugePoseTheta = S (liveTheta's
+// pose rows + poseTheta), and for each hit keyframe gaugeAnchorTheta rows gamma_r^-1 S gamma_r a_r.
+inline void loadGaugeNuisance(const state_ikfom & state, lio_slam_core::HitKeyframePrior & prior)
+{
+  const Eigen::Vector3d up = -state.grav.get_vect().normalized();
+  const Eigen::Matrix<double, 6, 6> tilt = poseTiltProjection(state.rot.toRotationMatrix().transpose() * up);
+  prior.gaugeLiveTheta = Eigen::MatrixXd::Zero(prior.liveTheta.rows(), prior.liveTheta.cols());
+  prior.gaugePoseTheta = tilt * (prior.liveTheta.topRows<6>() + prior.poseTheta);
+  prior.gaugeAnchorTheta = Eigen::MatrixXd::Zero(prior.anchorTheta.rows(), prior.anchorTheta.cols());
+  for (std::size_t r = 0; r < prior.gamma.size(); ++r) {
+    const auto rows = static_cast<Eigen::Index>(6 * r);
+    prior.gaugeAnchorTheta.middleRows<6>(rows) =
+      prior.gamma[r].inverse() * tilt * prior.gamma[r] * prior.anchorTheta.middleRows<6>(rows);
+  }
+}
+
 }  // namespace route_a_oracle_test

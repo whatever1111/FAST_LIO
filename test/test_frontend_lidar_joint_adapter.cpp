@@ -93,7 +93,8 @@ TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnes
 namespace
 {
 // With the gauge-separated ledger gain the frame carries the LiDAR ledger's direct sensitivity and passes the ledger
-// zeroed, so each iteration solves twice and the filter lends the measurement its own ledger in between.
+// zeroed with its tilt-only sensitivities beside it, filled as the measurement fills them: the keyframes' once per
+// frame, the frame's at each evaluation. Each iteration solves twice and the filter lends its own ledger to both.
 void runFull13DSteadyStateLoop(bool gaugeSeparated)
 {
   namespace fe = lio_slam_core::fe_export_v2;
@@ -206,14 +207,17 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated)
   {
     lio_slam_core::SaturatedLidarNormalEquations<6> * eq;
     lio_slam_core::HitKeyframePrior * prior;
-  } evalCtx{&eq, &prior};
+    bool gaugeSeparated;
+  } evalCtx{&eq, &prior, gaugeSeparated};
 
   kf->init_dyn_share_context(
     nullptr,
     nullptr,
     nullptr,
-    [](void * ctx, state_ikfom &, esekfom::dyn_share_datastruct<double> & data) {
+    [](void * ctx, state_ikfom & s, esekfom::dyn_share_datastruct<double> & data) {
       auto * c = static_cast<EvalCtx *>(ctx);
+      if (c->gaugeSeparated)
+        fast_lio::fillGaugePoseTheta(s.rot.toRotationMatrix(), -s.grav.get_vect().normalized(), *c->prior);
       data.valid = true;
       data.pose_equations = c->eq;
       data.keyframes = c->prior;
@@ -294,6 +298,9 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated)
       prior.anchorXi.middleRows<6>(6 * r) = st.mB().middleRows<6>(sOff);
     }
     prior.liveTheta = *kf->calibrationHistory();
+    if (gaugeSeparated)
+      fast_lio::fillGaugeAnchorTheta(
+        prior.gamma, prior.anchorTheta, -kf->get_x().grav.get_vect().normalized(), prior.gaugeAnchorTheta);
     double solveTime = 0.0;
     kf->update_iterated_dyn_share_modified(1e-3, solveTime);
 
@@ -380,6 +387,61 @@ TEST(FrontendMeasurementAnchorScratch, GaugeSeparatedSteadyStateLoopAllocatesZer
   runFull13DSteadyStateLoop(true);
 }
 #endif
+
+// The tilt-only sensitivities as the measurement fills them for the gauge rows (Theorem 5.2): carried to the frame,
+// each hit keyframe's rows are the tilt across the frame's up of its own carried rows, gamma g = S gamma a with
+// S = diag(0, I - u u^T) and u the frame's up, and the frame's own are S (liveTheta's pose rows + poseTheta) beside a
+// zero live sensitivity.
+TEST(FrontendMeasurementAnchorScratch, GaugeNuisanceKeepsOnlyTheTiltAcrossTheFramesUp)
+{
+  std::mt19937 rng(20261214U);
+  std::normal_distribution<double> unit(0.0, 1.0);
+  const auto gaussian = [&](Eigen::Index rows, Eigen::Index cols) {
+    Eigen::MatrixXd m(rows, cols);
+    for (Eigen::Index c = 0; c < cols; ++c) {
+      for (Eigen::Index r = 0; r < rows; ++r) {
+        m(r, c) = unit(rng);
+      }
+    }
+    return m;
+  };
+  const Eigen::Matrix3d rotation =
+    Eigen::AngleAxisd(0.8, Eigen::Vector3d(0.3, -0.2, 0.93).normalized()).toRotationMatrix();
+  const Eigen::Vector3d up = Eigen::Vector3d(0.05, -0.03, 1.0).normalized();
+  const Eigen::Vector3d u = rotation.transpose() * up;
+  Eigen::Matrix<double, 6, 6> tilt = Eigen::Matrix<double, 6, 6>::Zero();
+  tilt.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() - u * u.transpose();
+
+  // Two hits in room for three, as after a wider frame.
+  lio_slam_core::HitKeyframePrior prior;
+  prior.prepareAnchorSensitivity(6 * 3, 13);
+  prior.anchorTheta = gaussian(6 * 3, 13);
+  for (int r = 0; r < 2; ++r) {
+    const Eigen::Vector3d arm = 3.0 * gaussian(3, 1);
+    fast_lio::fe::Matrix6d gamma = fast_lio::fe::Matrix6d::Identity();
+    gamma.block<3, 3>(0, 3) << 0.0, arm.z(), -arm.y(), -arm.z(), 0.0, arm.x(), arm.y(), -arm.x(), 0.0;
+    gamma.block<3, 3>(3, 3) = rotation.transpose();
+    prior.gamma.push_back(gamma);
+  }
+  prior.liveTheta = gaussian(23, 13);
+  prior.poseTheta = gaussian(6, 13);
+  fast_lio::fillGaugeAnchorTheta(prior.gamma, prior.anchorTheta, up, prior.gaugeAnchorTheta);
+  fast_lio::fillGaugePoseTheta(rotation, up, prior);
+
+  for (std::size_t r = 0; r < prior.gamma.size(); ++r) {
+    const auto row = static_cast<Eigen::Index>(6 * r);
+    const Eigen::Matrix<double, 6, 13> carried = prior.gamma[r] * prior.anchorTheta.middleRows<6>(row);
+    const Eigen::Matrix<double, 6, 13> gauge = prior.gamma[r] * prior.gaugeAnchorTheta.middleRows<6>(row);
+    EXPECT_LT((gauge - tilt * carried).cwiseAbs().maxCoeff(), 1e-12 * carried.cwiseAbs().maxCoeff());
+  }
+  ASSERT_EQ(prior.gaugeLiveTheta.rows(), 23);
+  ASSERT_EQ(prior.gaugeLiveTheta.cols(), 13);
+  EXPECT_TRUE(prior.gaugeLiveTheta.isZero(0.0));
+  const Eigen::Matrix<double, 6, 13> frame = tilt * (prior.liveTheta.topRows<6>() + prior.poseTheta);
+  ASSERT_EQ(prior.gaugePoseTheta.rows(), 6);
+  ASSERT_EQ(prior.gaugePoseTheta.cols(), 13);
+  EXPECT_LT((prior.gaugePoseTheta - frame).cwiseAbs().maxCoeff(), 1e-14 * frame.cwiseAbs().maxCoeff());
+}
 
 TEST(FrontendMeasurementDeskew, FootfallShearEntersIndependentNoiseWithoutPollutingTailFeedback)
 {

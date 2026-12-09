@@ -1147,11 +1147,12 @@ TEST(StartupAndReacquireOracles, GaitBiasReacquireImmediateAnd25sCutoffExpiry)
 
 // Across a 45-scan multi-regime trajectory (15 parked + 15 90-deg yaw turn + 15 straight -Y walk with wheel +
 // gravity_walk + spatial keyframe cloning into 13D FixedMapSkfCompanion), the gauge-separated ledger gain
-// (kf.setGaugeSeparatedLedgerGain(true), the measurement's 13x13 LiDAR prior.thetaCov zeroed, the full 13x13 ledger
-// kept in kf.totalCovariance() and the wheel rigid cols 7..12 active) keeps the ledger exact: it bounds the
-// full-history factor-Gram oracle at every step and holds < 1e-14 / < 1e-13 Companion parity. Its tilt takes the
-// Schmidt rows of the whole ledger, so its stochastic covariance stays where the full-ledger gain leaves it instead
-// of shrinking as if the ledger's error were observed. Its position follows the map on the passive rows: the walk's
+// (kf.setGaugeSeparatedLedgerGain(true), the measurement's 13x13 LiDAR prior.thetaCov zeroed with its tilt-only
+// sensitivities beside it, the full 13x13 ledger kept in kf.totalCovariance() and the wheel rigid cols 7..12 active)
+// keeps the ledger exact: it bounds the full-history factor-Gram oracle at every step and holds < 1e-14 / < 1e-13
+// Companion parity. Its tilt takes the Schmidt rows of the whole ledger, so its stochastic covariance stays where the
+// full-ledger gain leaves it instead of shrinking as if the ledger's error were observed. Its position follows the
+// map on the gauge rows, which weigh only the ledger's tilt the frame and its keyframes disagree on: the walk's
 // lateral velocity no longer takes the full-ledger gain's inflation, and the total position covariance carries the
 // ledger's share.
 TEST(RouteAOracles, GaugeSeparatedLedgerKeepsFactorGramDominanceAndSchmidtTurnWalkRows)
@@ -1442,6 +1443,9 @@ TEST(RouteAOracles, GaugeSeparatedLedgerKeepsFactorGramDominanceAndSchmidtTurnWa
         model.prior.poseTheta.leftCols<7>() = fast_lio::calibrationAsPoseError(rotWb, lidarRil, lidarTil, velW, omegaB);
         model.prior.thetaCov = gaugeSeparated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(13, 13))
                                               : Eigen::MatrixXd(model.filter.thetaCovariance());
+        if (gaugeSeparated) {
+          loadGaugeNuisance(model.filter.get_x(), model.prior);
+        }
       } else {
         model.prior.thetaCov.resize(0, 0);
       }
@@ -1623,20 +1627,20 @@ TEST(RouteAOracles, GaugeSeparatedLedgerKeepsFactorGramDominanceAndSchmidtTurnWa
   EXPECT_GT(fullActive.turnProtRp / calFree.turnProtRp, 1.45);
   EXPECT_GT(gaugeSeparated.turnProtRp / calFree.turnProtRp, 1.45);
   EXPECT_NEAR(gaugeSeparated.turnProtRp / fullActive.turnProtRp, 1.0, 0.05);
-  // Position follows the map on the passive rows, so the full-ledger gain's position discount, which ends this
-  // walk's lateral velocity at about 2.2 times the ledger-free one, no longer reaches the velocity; its own Schmidt
-  // rows keep it above the ledger-free filter's.
+  // Position follows the map on the gauge rows, so the full-ledger gain's position discount, which ends this walk's
+  // lateral velocity at about 2.2 times the ledger-free one, no longer reaches the velocity; its own Schmidt rows
+  // keep it above the ledger-free filter's.
   EXPECT_GT(fullActive.walkVxx / calFree.walkVxx, 2.0);
   EXPECT_LT(gaugeSeparated.walkVxx, 0.75 * fullActive.walkVxx);
   EXPECT_GT(gaugeSeparated.walkVxx, calFree.walkVxx);
-  // The passive position rows leave the ledger's share in J: the total position covariance exceeds the one the
+  // The gauge position rows leave the ledger's share in J: the total position covariance exceeds the one the
   // Schmidt-optimal rows reach.
   EXPECT_GT(gaugeSeparated.walkPosTotal, fullActive.walkPosTotal);
 }
 
 namespace
 {
-// Single-update scenes for the gauge-separated ledger gain (Theorem 5.1): a LiDAR frame, on its own or registered
+// Single-update scenes for the gauge-separated ledger gain (Theorem 5.2): a LiDAR frame, on its own or registered
 // against one keyframe, and a stationary gravity closure, each run under the three gains it can take.
 namespace gauge
 {
@@ -1653,7 +1657,8 @@ enum class LedgerGain
 {
   kPassive,         // the measurement passes the ledger zeroed and the filter lends none: K_p on every row
   kSchmidt,         // the measurement passes the whole ledger: K* on every row
-  kGaugeSeparated,  // the measurement passes the ledger zeroed and the filter lends its own: K_GS
+  kGaugeSeparated,  // the measurement passes the ledger zeroed, the tilt-only sensitivities beside it, and the
+                    // filter lends its own: K_GS
 };
 
 Filter::LidarThetaCovariance lidarLedger()
@@ -1758,7 +1763,8 @@ void prepareFilter(Filter & filter,
   filter.restartUpdateTransition();
 }
 
-// The frame as the measurement hands it over: the whole ledger for the Schmidt gain, the ledger zeroed otherwise.
+// The frame as the measurement hands it over: the whole ledger for the Schmidt gain, the ledger zeroed otherwise,
+// and for the gauge-separated gain the tilt-only sensitivities at the filter's state.
 void loadLidarFrame(TimedLidar & model,
                     const LidarScene & scene,
                     const Filter::CalibrationHistory & liveTheta,
@@ -1783,6 +1789,9 @@ void loadLidarFrame(TimedLidar & model,
   model.prior.poseTheta = scene.poseTheta;
   model.prior.thetaCov = gain == LedgerGain::kSchmidt ? Eigen::MatrixXd(model.filter.thetaCovariance())
                                                       : Eigen::MatrixXd(Eigen::MatrixXd::Zero(13, 13));
+  if (gain == LedgerGain::kGaugeSeparated) {
+    loadGaugeNuisance(model.filter.get_x(), model.prior);
+  }
   model.scan = lio_slam_core::LidarDeskewUpdate{};
   model.prior.deskew = &model.scan;
 }
@@ -1797,15 +1806,31 @@ std::unique_ptr<TimedLidar> runLidarScene(const LidarScene & scene, LedgerGain g
   return model;
 }
 
-// K_GS = Pi_G K_p + Pi_N K*: position, the extrinsic state rows and the attitude along u from K_p, the rest of the
-// attitude and every row from velocity on from K*.
-Gain6 gaugeSeparatedGain(const Gain6 & passive, const Gain6 & schmidt, const Eigen::Vector3d & u)
+// K_GS = Pi_G K_N + Pi_N K*: position, the extrinsic state rows and the attitude along u from the gauge rows' gain
+// K_N, the rest of the attitude and every row from velocity on from K*.
+Gain6 gaugeSeparatedGain(const Gain6 & gauge, const Gain6 & schmidt, const Eigen::Vector3d & u)
 {
   Gain6 k = schmidt;
-  k.topRows<3>() = passive.topRows<3>();
-  k.middleRows<6>(6) = passive.middleRows<6>(6);
-  k.middleRows<3>(3) += u * (u.transpose() * (passive.middleRows<3>(3) - schmidt.middleRows<3>(3)));
+  k.topRows<3>() = gauge.topRows<3>();
+  k.middleRows<6>(6) = gauge.middleRows<6>(6);
+  k.middleRows<3>(3) += u * (u.transpose() * (gauge.middleRows<3>(3) - schmidt.middleRows<3>(3)));
   return k;
+}
+
+// The gauge rows' correction c_p (S_p + D_N Sigma D_N^T)^-1 z in unwhitened form: the rows' own covariance G^-1, the
+// frame's prior pose covariance, the keyframe's carried to the frame, and the ledger's tilt across u that the frame
+// and the keyframe disagree on, d_N = S (J's pose rows + D - gamma a). The keyframe is uncorrelated with the state.
+Delta gaugeRowsCorrection(const LidarScene & scene, const Filter::ThetaCovariance & sigma, const Eigen::Vector3d & u)
+{
+  PoseTheta disagreement = scene.J.topRows<6>() + scene.poseTheta;
+  Eigen::Matrix<double, 6, 6> innovation = scene.P.topLeftCorner<6, 6>() + scene.G.inverse();
+  if (scene.keyframe) {
+    disagreement -= scene.gamma * scene.keyframeTheta;
+    innovation += scene.gamma * scene.keyframeCov * scene.gamma.transpose();
+  }
+  const PoseTheta tilt = poseTiltProjection(u) * disagreement;
+  innovation += tilt * sigma * tilt.transpose();
+  return scene.P.leftCols<6>() * innovation.ldlt().solve(scene.G.ldlt().solve(scene.b));
 }
 
 // Lemma A after a frame without keyframes and a zero residual, so the reset is the identity: with the update's own
@@ -1853,6 +1878,47 @@ double gelfandBound256(const Eigen::Matrix<double, 6, 6> & m)
 double spectralRadius(const Eigen::Matrix<double, 6, 6> & m)
 {
   return Eigen::EigenSolver<Eigen::Matrix<double, 6, 6>>(m, false).eigenvalues().cwiseAbs().maxCoeff();
+}
+
+// The bound the contraction guard holds the update's gain to, at most 0.95; below it the guard left the gain alone.
+double guardedBound(const TimedLidar & model)
+{
+  const Eigen::Matrix<double, 6, 6> modes = lio_slam_core::whitenLidarStatistic(model.equations).modes;
+  return gelfandBound256(modes * model.filter.clusteredPoseUpdate().gain.topRows<6>());
+}
+
+// A frame turned 90 degrees from the keyframe it registers against, at the origin with the same extrinsic: the
+// extrinsic's attitude error tilts the two apart, (I - R_s^T R_a) R_IL phi, and the frame reads that tilt for the
+// extrinsic's roll at one sigma. The attitude's error correlates with the accelerometer bias and the gravity's
+// tangent across it.
+LidarScene turnScene()
+{
+  LidarScene scene;
+  scene.rotation = Eigen::AngleAxisd(0.5 * M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  scene.P = diagonalPrior(4e-6);
+  const double tiltSigma = 2e-3;
+  const double biasSigma = 6e-3;
+  const double gravitySigma = 1e-3;
+  scene.P.diagonal().segment<3>(15).setConstant(1e-8);
+  scene.P.diagonal().segment<3>(18).setConstant(biasSigma * biasSigma);
+  scene.P.diagonal().segment<2>(21).setConstant(gravitySigma * gravitySigma);
+  scene.P(3, 19) = scene.P(19, 3) = 0.6 * tiltSigma * biasSigma;
+  scene.P(4, 18) = scene.P(18, 4) = -0.6 * tiltSigma * biasSigma;
+  scene.P(3, 22) = scene.P(22, 3) = 0.3 * tiltSigma * gravitySigma;
+  scene.P(4, 21) = scene.P(21, 4) = 0.3 * tiltSigma * gravitySigma;
+  scene.G = lidarInformation(3e5);
+  const Eigen::Vector3d still = Eigen::Vector3d::Zero();
+  scene.poseTheta.leftCols<7>() =
+    fast_lio::calibrationAsPoseError(scene.rotation, kLidarRotationImu, kLidarPositionImu, still, still);
+  scene.keyframe = true;
+  scene.gamma.block<3, 3>(3, 3) = scene.rotation.transpose();
+  scene.keyframeCov.diagonal().setConstant(1e-10);
+  scene.keyframeTheta.leftCols<7>() =
+    fast_lio::calibrationAsPoseError(Eigen::Matrix3d::Identity(), kLidarRotationImu, kLidarPositionImu, still, still);
+  Theta theta = Theta::Zero();
+  theta(kExtrinsicRollCol) = kExtrinsicAngleSigma;
+  scene.b = scene.G * (scene.poseTheta - scene.gamma * scene.keyframeTheta) * theta;
+  return scene;
 }
 
 // The stationary closure's two rows at `rotation`: the specific force's direction, a = R^T g_up, read in a basis
@@ -1916,6 +1982,71 @@ TEST(GaugeSeparatedLedgerGain, ManifoldFixedPointKeepsThePassiveGain)
   EXPECT_LT((xs.ba - xp.ba).norm(), 1e-15);
 }
 
+// Theorem 5.2: where the frame and the keyframe tilt the map alike, D_N = 0, the gauge rows' gain is the passive
+// one however far apart the ledger puts their positions and headings. Position follows the map without the
+// discount the Schmidt rows would give it, and every other row is the Schmidt one.
+TEST(GaugeSeparatedLedgerGain, SameTiltPlacementKeepsThePassiveGaugeRows)
+{
+  std::mt19937 rng(20261211U);
+  gauge::LidarScene scene;
+  scene.rotation = expSO3(Eigen::Vector3d(0.1, -0.05, 0.6));
+  Eigen::Matrix<double, 23, 1> sigmas = gauge::priorSigmas();
+  sigmas.head<3>().setConstant(5e-3);
+  scene.P = gauge::correlatedCovariance<23>(rng, sigmas);
+  // A wide ledger: 5 cm and 0.5 degrees.
+  const double wideTranslation = 0.05;
+  const double wideAngle = 0.5 * M_PI / 180.0;
+  scene.ledger.diagonal().head<3>().setConstant(wideTranslation * wideTranslation);
+  scene.ledger.diagonal().segment<3>(3).setConstant(wideAngle * wideAngle);
+  scene.G = gauge::lidarInformation(3e5);
+  scene.poseTheta.leftCols<7>() = fast_lio::calibrationAsPoseError(scene.rotation,
+                                                                   gauge::kLidarRotationImu,
+                                                                   gauge::kLidarPositionImu,
+                                                                   Eigen::Vector3d(0.4, -0.1, 0.0),
+                                                                   Eigen::Vector3d(0.0, 0.0, 0.3));
+  // Only velocity, the biases and gravity carry a live sensitivity.
+  scene.J.bottomRows<11>().leftCols<7>() = 0.3 * gauge::gaussian<11, 7>(rng);
+  // The keyframe 3.6 m away agrees with the frame's attitude rows across the frame's up and differs along it; its
+  // position rows differ by twice the frame's sensitivity to the extrinsic translation and more.
+  const Eigen::Vector3d u = scene.rotation.transpose() * Eigen::Vector3d::UnitZ();
+  scene.keyframe = true;
+  scene.gamma.block<3, 3>(0, 3) = -makeSkew3(Eigen::Vector3d(3.0, -2.0, 0.5));
+  scene.gamma.block<3, 3>(3, 3) = scene.rotation.transpose();
+  scene.keyframeCov.diagonal().setConstant(1e-10);
+  Eigen::Matrix<double, 1, 13> heading = Eigen::Matrix<double, 1, 13>::Zero();
+  heading.leftCols<7>() = gauge::gaussian<1, 7>(rng);
+  Eigen::Matrix<double, 3, 13> offset = Eigen::Matrix<double, 3, 13>::Zero();
+  offset.leftCols<3>() = 2.0 * Eigen::Matrix3d::Identity();
+  offset.middleCols<4>(3) = 0.2 * gauge::gaussian<3, 4>(rng);
+  scene.keyframeTheta.bottomRows<3>() = scene.rotation * (scene.poseTheta.bottomRows<3>() + u * heading);
+  scene.keyframeTheta.topRows<3>() =
+    scene.poseTheta.topRows<3>() - scene.gamma.block<3, 3>(0, 3) * scene.keyframeTheta.bottomRows<3>() + offset;
+  const gauge::PoseTheta disagreement = scene.poseTheta - scene.gamma * scene.keyframeTheta;
+  ASSERT_LT((poseTiltProjection(u) * disagreement).cwiseAbs().maxCoeff(), 1e-12);
+  gauge::Theta theta = gauge::Theta::Zero();
+  theta(0) = wideTranslation;
+  scene.b = scene.G * disagreement * theta;
+
+  const auto passive = gauge::runLidarScene(scene, gauge::LedgerGain::kPassive);
+  const auto schmidt = gauge::runLidarScene(scene, gauge::LedgerGain::kSchmidt);
+  const auto separated = gauge::runLidarScene(scene, gauge::LedgerGain::kGaugeSeparated);
+  ASSERT_LT(gauge::guardedBound(*passive), 0.9);
+  ASSERT_LT(gauge::guardedBound(*schmidt), 0.9);
+  ASSERT_LT(gauge::guardedBound(*separated), 0.9);
+  const gauge::Gain6 & kp = passive->filter.clusteredPoseUpdate().gain;
+  const gauge::Gain6 & ks = schmidt->filter.clusteredPoseUpdate().gain;
+  const gauge::Gain6 & kg = separated->filter.clusteredPoseUpdate().gain;
+  const double passiveScale = kp.cwiseAbs().maxCoeff();
+  const double schmidtScale = ks.cwiseAbs().maxCoeff();
+  EXPECT_LT((kg.topRows<3>() - kp.topRows<3>()).cwiseAbs().maxCoeff(), 1e-12 * passiveScale);
+  EXPECT_LT((kg.middleRows<6>(6) - kp.middleRows<6>(6)).cwiseAbs().maxCoeff(), 1e-12 * passiveScale);
+  EXPECT_LT((u.transpose() * (kg.middleRows<3>(3) - kp.middleRows<3>(3))).cwiseAbs().maxCoeff(), 1e-12 * passiveScale);
+  const Eigen::Matrix3d across = Eigen::Matrix3d::Identity() - u * u.transpose();
+  EXPECT_LT((across * (kg.middleRows<3>(3) - ks.middleRows<3>(3))).cwiseAbs().maxCoeff(), 1e-12 * schmidtScale);
+  EXPECT_LT((kg.bottomRows<11>() - ks.bottomRows<11>()).cwiseAbs().maxCoeff(), 1e-12 * schmidtScale);
+  EXPECT_LT(ks.topRows<3>().norm(), 0.75 * kp.topRows<3>().norm());
+}
+
 // Lemma A: whichever gain the update takes, the ledger it keeps is exact. Random P, J, Sigma, H and D; the mixed
 // gain is neither the passive nor the Schmidt one, and the total covariance is still the propagated one.
 TEST(GaugeSeparatedLedgerGain, LedgerIdentityHoldsUnderTheMixedGain)
@@ -1948,40 +2079,62 @@ TEST(GaugeSeparatedLedgerGain, LedgerIdentityHoldsUnderTheMixedGain)
   gauge::expectLedgerIdentity(*separated, scene);
 }
 
+// Theorem 5.2, property (e): the Joseph posterior's block of the rows outside the gauge depends on their own gain
+// rows alone. Those rows, velocity, both biases, gravity and the attitude across u, are the Schmidt ones, so their
+// posterior block is the one the Schmidt gain on every row leaves, and the ledger stays exact.
+TEST(GaugeSeparatedLedgerGain, NonGaugeRowsAndTheirCovarianceAreTheSchmidtOnes)
+{
+  std::mt19937 rng(20261212U);
+  gauge::LidarScene scene;
+  scene.rotation = expSO3(Eigen::Vector3d(-0.4, 0.25, 2.3));
+  Eigen::Matrix<double, 23, 1> sigmas = gauge::priorSigmas();
+  sigmas.head<3>().setConstant(5e-3);
+  scene.P = gauge::correlatedCovariance<23>(rng, sigmas);
+  Eigen::Matrix<double, 7, 1> ledgerSigma;
+  ledgerSigma << 0.01, 0.01, 0.01, gauge::kExtrinsicAngleSigma, gauge::kExtrinsicAngleSigma,
+    gauge::kExtrinsicAngleSigma, 0.001;
+  scene.ledger = gauge::correlatedCovariance<7>(rng, ledgerSigma);
+  scene.J.leftCols<7>() = 0.3 * gauge::gaussian<23, 7>(rng);
+  scene.J.topRows<6>() /= 3.0;
+  scene.J.rightCols<6>() = 1e-3 * gauge::gaussian<23, 6>(rng);
+  scene.poseTheta.leftCols<7>() = 0.5 * gauge::gaussian<6, 7>(rng);
+  const Eigen::HouseholderQR<Eigen::Matrix<double, 6, 6>> qr(gauge::gaussian<6, 6>(rng));
+  const Eigen::Matrix<double, 6, 6> q = qr.householderQ();
+  Eigen::Matrix<double, 6, 1> information;
+  information << 2e3, 5e3, 1e4, 3e4, 5e4, 1e5;
+  scene.G = q * information.asDiagonal() * q.transpose();
+  scene.G = 0.5 * (scene.G + scene.G.transpose()).eval();
+
+  const auto schmidt = gauge::runLidarScene(scene, gauge::LedgerGain::kSchmidt);
+  const auto separated = gauge::runLidarScene(scene, gauge::LedgerGain::kGaugeSeparated);
+  ASSERT_LT(gauge::guardedBound(*schmidt), 0.9);
+  ASSERT_LT(gauge::guardedBound(*separated), 0.9);
+  const gauge::Gain6 & ks = schmidt->filter.clusteredPoseUpdate().gain;
+  const gauge::Gain6 & kg = separated->filter.clusteredPoseUpdate().gain;
+  const double gainScale = ks.cwiseAbs().maxCoeff();
+  EXPECT_GT((kg.topRows<3>() - ks.topRows<3>()).cwiseAbs().maxCoeff(), 1e-3 * gainScale);
+  EXPECT_TRUE(kg.bottomRows<11>() == ks.bottomRows<11>());
+  const Eigen::Vector3d u = scene.rotation.transpose() * Eigen::Vector3d::UnitZ();
+  const Eigen::Matrix3d across = Eigen::Matrix3d::Identity() - u * u.transpose();
+  EXPECT_LT((across * (kg.middleRows<3>(3) - ks.middleRows<3>(3))).cwiseAbs().maxCoeff(), 1e-14 * gainScale);
+
+  Cov outside = Cov::Zero();
+  outside.block<3, 3>(3, 3) = across;
+  outside.bottomRightCorner<11, 11>().setIdentity();
+  const Cov schmidtBlock = outside * schmidt->filter.get_P() * outside.transpose();
+  const Cov separatedBlock = outside * separated->filter.get_P() * outside.transpose();
+  EXPECT_LT((separatedBlock - schmidtBlock).cwiseAbs().maxCoeff(), 1e-12 * schmidtBlock.cwiseAbs().maxCoeff());
+  gauge::expectLedgerIdentity(*separated, scene);
+}
+
 // Lemma C(ii): a frame turned 90 degrees from the keyframe it registers against sees the extrinsic attitude error
 // tilt the two apart, (I - R_s^T R_a) R_IL phi. With no attitude error of its own the frame reads that tilt; the
 // passive rows spend it on the gravity and the accelerometer bias through their correlation with the attitude,
-// the Schmidt rows charge it to the ledger. Position and the turn about gravity keep the passive rows.
+// the Schmidt rows charge it to the ledger. Position and the turn about gravity take the gauge rows' closed form.
 TEST(GaugeSeparatedLedgerGain, TurnWithoutPseudoObservabilityLeavesGravityAndBiasToTheSchmidtRows)
 {
-  gauge::LidarScene scene;
-  scene.rotation = Eigen::AngleAxisd(0.5 * M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  scene.P = gauge::diagonalPrior(4e-6);
-  // The attitude's error correlates with the accelerometer bias and the gravity's tangent across it.
-  const double tiltSigma = 2e-3;
-  const double biasSigma = 6e-3;
-  const double gravitySigma = 1e-3;
-  scene.P.diagonal().segment<3>(15).setConstant(1e-8);
-  scene.P.diagonal().segment<3>(18).setConstant(biasSigma * biasSigma);
-  scene.P.diagonal().segment<2>(21).setConstant(gravitySigma * gravitySigma);
-  scene.P(3, 19) = scene.P(19, 3) = 0.6 * tiltSigma * biasSigma;
-  scene.P(4, 18) = scene.P(18, 4) = -0.6 * tiltSigma * biasSigma;
-  scene.P(3, 22) = scene.P(22, 3) = 0.3 * tiltSigma * gravitySigma;
-  scene.P(4, 21) = scene.P(21, 4) = 0.3 * tiltSigma * gravitySigma;
+  const gauge::LidarScene scene = gauge::turnScene();
   ASSERT_GT(minEigenvalue23(scene.P), 0.0);
-  scene.G = gauge::lidarInformation(3e5);
-  const Eigen::Vector3d still = Eigen::Vector3d::Zero();
-  scene.poseTheta.leftCols<7>() =
-    fast_lio::calibrationAsPoseError(scene.rotation, gauge::kLidarRotationImu, gauge::kLidarPositionImu, still, still);
-  // The keyframe at the origin, written at yaw 0 with the same extrinsic.
-  scene.keyframe = true;
-  scene.gamma.block<3, 3>(3, 3) = scene.rotation.transpose();
-  scene.keyframeCov.diagonal().setConstant(1e-10);
-  scene.keyframeTheta.leftCols<7>() = fast_lio::calibrationAsPoseError(
-    Eigen::Matrix3d::Identity(), gauge::kLidarRotationImu, gauge::kLidarPositionImu, still, still);
-  gauge::Theta theta = gauge::Theta::Zero();
-  theta(gauge::kExtrinsicRollCol) = gauge::kExtrinsicAngleSigma;
-  scene.b = scene.G * (scene.poseTheta - scene.gamma * scene.keyframeTheta) * theta;
 
   const auto passive = gauge::runLidarScene(scene, gauge::LedgerGain::kPassive);
   const auto schmidt = gauge::runLidarScene(scene, gauge::LedgerGain::kSchmidt);
@@ -2002,10 +2155,108 @@ TEST(GaugeSeparatedLedgerGain, TurnWithoutPseudoObservabilityLeavesGravityAndBia
 
   const Eigen::Vector3d u = scene.rotation.transpose() * Eigen::Vector3d::UnitZ();
   const Eigen::Matrix3d across = Eigen::Matrix3d::Identity() - u * u.transpose();
-  ASSERT_GT(dp.head<3>().norm(), 1e-4);
-  EXPECT_LT((dg.head<3>() - dp.head<3>()).norm(), 1e-12 * dp.head<3>().norm());
-  EXPECT_NEAR(u.dot(dg.segment<3>(3)), u.dot(dp.segment<3>(3)), 1e-12 * dp.segment<3>(3).norm());
+  const Delta closed = gauge::gaugeRowsCorrection(scene, separated->filter.thetaCovariance(), u);
+  ASSERT_GT(closed.head<3>().norm(), 1e-4);
+  EXPECT_LT((dg.head<3>() - closed.head<3>()).norm(), 1e-10 * closed.head<3>().norm());
+  EXPECT_NEAR(u.dot(dg.segment<3>(3)), u.dot(closed.segment<3>(3)), 1e-10 * dp.segment<3>(3).norm());
   EXPECT_LT((across * (dg.segment<3>(3) - ds.segment<3>(3))).norm(), 1e-12 * ds.segment<3>(3).norm());
+}
+
+// Theorem 5.2: a frame registered against a keyframe written at the opposite heading reads the extrinsic's roll
+// twice over as a tilt of the map. Its ground rows lie on one side, 30 m out, where that tilt moves the ground like a
+// height. The passive rows take it for height, about the lever times the tilt difference; the gauge rows weigh the
+// tilt difference in their innovation and leave the height alone.
+TEST(GaugeSeparatedLedgerGain, TiltDifferenceIsNotTurnedIntoHeightThroughTheLever)
+{
+  constexpr double kLever = 30.0;
+  constexpr double kRowSigma = 0.03;
+  gauge::LidarScene scene;
+  scene.P = gauge::diagonalPrior(1e-9);
+  // Ground rows over x in [-10, 10] m and y in [28, 32] m, so the information-weighted lever is kLever; two walls at
+  // the sensor's height hold the horizontal position and the heading.
+  const auto addRow = [&scene](const Eigen::Vector3d & point, const Eigen::Vector3d & normal) {
+    Eigen::Matrix<double, 6, 1> h;
+    h << normal, point.cross(normal);
+    scene.G += h * h.transpose() / (kRowSigma * kRowSigma);
+  };
+  for (int i = 0; i < 9; ++i) {
+    for (int j = 0; j < 9; ++j) {
+      addRow(Eigen::Vector3d(-10.0 + 2.5 * i, kLever - 2.0 + 0.5 * j, 0.0), Eigen::Vector3d::UnitZ());
+    }
+  }
+  for (int k = 0; k < 6; ++k) {
+    addRow(Eigen::Vector3d(15.0, -5.0 + 2.0 * k, 0.0), Eigen::Vector3d::UnitX());
+    addRow(Eigen::Vector3d(-5.0 + 2.0 * k, -15.0, 0.0), Eigen::Vector3d::UnitY());
+  }
+  const Eigen::Vector3d still = Eigen::Vector3d::Zero();
+  scene.poseTheta.leftCols<7>() = fast_lio::calibrationAsPoseError(
+    Eigen::Matrix3d::Identity(), gauge::kLidarRotationImu, gauge::kLidarPositionImu, still, still);
+  // The keyframe 2.3 m off, turned 180 degrees; its sensitivity carries its attitude in the odometry frame.
+  const Eigen::Matrix3d turned = Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  scene.keyframe = true;
+  scene.gamma.block<3, 3>(0, 3) = -makeSkew3(Eigen::Vector3d(2.0, -1.0, 0.3));
+  scene.keyframeCov.diagonal().setConstant(1e-10);
+  scene.keyframeTheta.leftCols<7>() =
+    fast_lio::calibrationAsPoseError(turned, gauge::kLidarRotationImu, gauge::kLidarPositionImu, still, still);
+  scene.keyframeTheta.bottomRows<3>() = (turned * scene.keyframeTheta.bottomRows<3>()).eval();
+  // The frame reads only the tilt the two disagree on.
+  const gauge::PoseTheta tilt =
+    poseTiltProjection(Eigen::Vector3d::UnitZ()) * (scene.poseTheta - scene.gamma * scene.keyframeTheta);
+  gauge::Theta theta = gauge::Theta::Zero();
+  theta(gauge::kExtrinsicRollCol) = gauge::kExtrinsicAngleSigma;
+  scene.b = scene.G * tilt * theta;
+  const double tiltDifference = (tilt * theta)(3);
+
+  const auto passive = gauge::runLidarScene(scene, gauge::LedgerGain::kPassive);
+  const auto separated = gauge::runLidarScene(scene, gauge::LedgerGain::kGaugeSeparated);
+  ASSERT_LT(gauge::guardedBound(*passive), 0.94);
+  ASSERT_LT(gauge::guardedBound(*separated), 0.94);
+  const Delta & dp = passive->filter.clusteredPoseUpdate().kh;
+  const Delta & dg = separated->filter.clusteredPoseUpdate().kh;
+  const Delta closed = gauge::gaugeRowsCorrection(scene, separated->filter.thetaCovariance(), Eigen::Vector3d::UnitZ());
+  EXPECT_LT((dg.head<3>() - closed.head<3>()).norm(), 1e-10 * closed.head<3>().norm());
+  EXPECT_LT(std::abs(dg(2)), 0.1 * std::abs(dp(2)));
+  EXPECT_GT(dp(2) / (kLever * tiltDifference), 0.8);
+  EXPECT_LT(dp(2) / (kLever * tiltDifference), 1.0);
+}
+
+// The gauge rows' solve borrows the measurement's sensitivities and hands them back: after the update the frame's
+// liveTheta, poseTheta and anchorTheta, and the tilt-only ones beside them, are as the measurement wrote them, its
+// ledger is zero again, and the update's deltaTheta is the whole ledger's, modes (J + D - gamma a), as the Schmidt
+// update's is.
+TEST(GaugeSeparatedLedgerGain, GaugeSolveLeavesTheLedgerInputsAsTheyWere)
+{
+  std::mt19937 rng(20261213U);
+  gauge::LidarScene scene = gauge::turnScene();
+  scene.J.leftCols<7>() = 0.3 * gauge::gaussian<23, 7>(rng);
+  auto separated = std::make_unique<TimedLidar>(0);
+  gauge::prepareFilter(
+    separated->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
+  gauge::loadLidarFrame(*separated, scene, scene.J, gauge::LedgerGain::kGaugeSeparated);
+  const lio_slam_core::HitKeyframePrior lent = separated->prior;
+  ASSERT_FALSE(lent.liveTheta.isZero(0.0));
+  ASSERT_TRUE(lent.gaugeLiveTheta.isZero(0.0));
+  separated->close();
+
+  const lio_slam_core::HitKeyframePrior & returned = separated->prior;
+  EXPECT_TRUE(returned.liveTheta == lent.liveTheta);
+  EXPECT_TRUE(returned.poseTheta == lent.poseTheta);
+  EXPECT_TRUE(returned.anchorTheta == lent.anchorTheta);
+  EXPECT_TRUE(returned.gaugeLiveTheta == lent.gaugeLiveTheta);
+  EXPECT_TRUE(returned.gaugePoseTheta == lent.gaugePoseTheta);
+  EXPECT_TRUE(returned.gaugeAnchorTheta == lent.gaugeAnchorTheta);
+  ASSERT_EQ(returned.thetaCov.rows(), 13);
+  ASSERT_EQ(returned.thetaCov.cols(), 13);
+  EXPECT_TRUE(returned.thetaCov.isZero(0.0));
+
+  const auto schmidt = gauge::runLidarScene(scene, gauge::LedgerGain::kSchmidt);
+  const auto & delta = separated->filter.clusteredPoseUpdate().deltaTheta;
+  EXPECT_TRUE(delta == schmidt->filter.clusteredPoseUpdate().deltaTheta);
+  const Eigen::Matrix<double, 6, 6> modes = lio_slam_core::whitenLidarStatistic(separated->equations).modes;
+  const Eigen::Matrix<double, 6, 13> whole =
+    modes * (scene.J.topRows<6>() + scene.poseTheta - scene.gamma * scene.keyframeTheta);
+  ASSERT_EQ(delta.cols(), 13);
+  EXPECT_LT((delta - whole).cwiseAbs().maxCoeff(), 1e-12 * whole.cwiseAbs().maxCoeff());
 }
 
 // Lemma C(iv): the ledger tilts the state together with the map; a stationary gravity closure takes the tilt out,
@@ -2149,12 +2400,15 @@ TEST(GaugeSeparatedLedgerGain, ContractionGuardCoversTheMixedGain)
   gauge::prepareFilter(model->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
   gauge::loadLidarFrame(*model, scene, scene.J, gauge::LedgerGain::kGaugeSeparated);
   lio_slam_core::HitKeyframePrior prior = model->prior;
-  lio_slam_core::CollectiveSkfUpdate<6, 23> passive;
+  lio_slam_core::CollectiveSkfUpdate<6, 23> gaugeRows;
   lio_slam_core::CollectiveSkfUpdate<6, 23> schmidt;
-  lio_slam_core::solveCollectiveGain<6, 23>(scene.P, prior, model->equations, Cov::Identity(), nullptr, passive);
   prior.thetaCov = model->filter.thetaCovariance();
   lio_slam_core::solveCollectiveGain<6, 23>(scene.P, prior, model->equations, Cov::Identity(), nullptr, schmidt);
-  const gauge::Gain6 mixed = gauge::gaugeSeparatedGain(passive.gain, schmidt.gain, Eigen::Vector3d::UnitZ());
+  prior.liveTheta = prior.gaugeLiveTheta;
+  prior.poseTheta = prior.gaugePoseTheta;
+  prior.anchorTheta = prior.gaugeAnchorTheta;
+  lio_slam_core::solveCollectiveGain<6, 23>(scene.P, prior, model->equations, Cov::Identity(), nullptr, gaugeRows);
+  const gauge::Gain6 mixed = gauge::gaugeSeparatedGain(gaugeRows.gain, schmidt.gain, Eigen::Vector3d::UnitZ());
   const Eigen::Matrix<double, 6, 6> modes = lio_slam_core::whitenLidarStatistic(model->equations).modes;
   ASSERT_GT(gauge::spectralRadius(modes * mixed.topRows<6>()), 1.5);
 

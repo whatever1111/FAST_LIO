@@ -101,6 +101,13 @@ struct HitKeyframePrior
   Eigen::MatrixXd liveTheta;
   Eigen::MatrixXd poseTheta;
   Eigen::MatrixXd anchorTheta;
+  // What a gauge-separated gain solves its gauge rows with in place of the three above: only the tilt of Theta
+  // that the frame and the hit keyframes can disagree on. gaugeLiveTheta is zero, gaugePoseTheta is S (liveTheta's
+  // pose rows + poseTheta) with S = diag(0, I - u u^T) and u the frame's up, and keyframe r's gaugeAnchorTheta rows
+  // satisfy gamma[r] g_r = S gamma[r] a_r for its anchorTheta rows a_r. The filter swaps them in and back.
+  Eigen::MatrixXd gaugeLiveTheta;
+  Eigen::MatrixXd gaugePoseTheta;
+  Eigen::MatrixXd gaugeAnchorTheta;
   // Cross-covariance Cov(e_anchor, xi) of each hit keyframe with the 3D Gauss-Markov gait bias (6 k x 3),
   // carried through the LiDAR gain back into the live state's gait cross-covariance.
   Eigen::Matrix<double, Eigen::Dynamic, fe_export_v2::kGaitBiasDim> anchorXi;
@@ -123,6 +130,8 @@ struct HitKeyframePrior
   {
     if (anchorTheta.cols() != parameters || anchorTheta.rows() < rows)
       anchorTheta.resize(rows, parameters);
+    if (gaugeAnchorTheta.cols() != parameters || gaugeAnchorTheta.rows() < rows)
+      gaugeAnchorTheta.resize(rows, parameters);
   }
   void prepareAnchorXi(Eigen::Index rows)
   {

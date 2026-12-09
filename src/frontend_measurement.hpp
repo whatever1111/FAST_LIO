@@ -238,6 +238,21 @@ struct MeasurementClusters
   Eigen::Quaterniond linearization_rot = Eigen::Quaterniond::Identity();
 };
 
+/// The hit keyframes' share of HitKeyframePrior::gaugeAnchorTheta, read once per frame: with up the gravity state's
+/// up in the odometry frame and a_r the anchorTheta rows of keyframe r (attitude in the odometry frame),
+/// out_r = [-B_r w_r; w_r] with w_r = (I - up up^T) a_r,rot and B_r the lever block of gamma[r]. out holds rows for
+/// every hit keyframe and anchorTheta's columns (HitKeyframePrior::prepareAnchorSensitivity()).
+void fillGaugeAnchorTheta(const std::vector<lio_slam_core::fe_export_v2::Matrix6d> & gamma,
+                          const Eigen::MatrixXd & anchorTheta,
+                          const Eigen::Vector3d & up,
+                          Eigen::MatrixXd & out);
+
+/// HitKeyframePrior::gaugeLiveTheta and gaugePoseTheta at one evaluation, from its liveTheta and poseTheta: the
+/// frame's up is u = rotation^T up.
+void fillGaugePoseTheta(const Eigen::Matrix3d & rotation,
+                        const Eigen::Vector3d & up,
+                        lio_slam_core::HitKeyframePrior & prior);
+
 /// The lidar measurement model of the iterated update. The node holds one by value and binds it with
 /// init_dyn_share_context; the filter keeps its address until the node clears that binding, so it is neither copied
 /// nor moved.

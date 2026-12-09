@@ -1186,6 +1186,7 @@ void populatePoseKeyframesAndCalibration(const FrontendParams & params,
                                          const std::vector<std::uint16_t> & slots,
                                          MeasurementClusters & clusters)
 {
+  const V3D up = -state.grav.get_vect().normalized();
   if (!clusters.keyframes_read || clusters.covariance_slots != slots) {
     if (slots.empty()) {
       clusters.keyframes.gamma.clear();
@@ -1209,10 +1210,12 @@ void populatePoseKeyframesAndCalibration(const FrontendParams & params,
                                  slots,
                                  params.fe_calibration_ledger,
                                  clusters.keyframes);
-      // A gauge-separated gain takes the ledger zeroed; the filter lends its own for the Schmidt rows.
+      // A gauge-separated gain takes the ledger zeroed; the filter lends its own for both of its solves.
       if (clusters.gauge_separated_ledger_gain && clusters.keyframes.thetaCov.rows() == kConsiderThetaCols &&
           clusters.keyframes.thetaCov.cols() == kConsiderThetaCols) {
         clusters.keyframes.thetaCov.setZero();
+        fillGaugeAnchorTheta(
+          clusters.keyframes.gamma, clusters.keyframes.anchorTheta, up, clusters.keyframes.gaugeAnchorTheta);
       }
     } else {
       clusters.keyframes.thetaCov.resize(0, 0);
@@ -1238,9 +1241,39 @@ void populatePoseKeyframesAndCalibration(const FrontendParams & params,
       clusters.keyframes.poseTheta.leftCols<kLidarLedgerThetaCols>() = clusters.calibration_pose;
       clusters.calibration_considered = true;
     }
+    if (clusters.gauge_separated_ledger_gain)
+      fillGaugePoseTheta(state.rot.toRotationMatrix(), up, clusters.keyframes);
   }
 }
 }  // namespace
+
+void fillGaugeAnchorTheta(const std::vector<fe::Matrix6d> & gamma,
+                          const Eigen::MatrixXd & anchorTheta,
+                          const V3D & up,
+                          Eigen::MatrixXd & out)
+{
+  assert(out.cols() == anchorTheta.cols() &&
+         out.rows() >= fe::kPoseTangentDim * static_cast<Eigen::Index>(gamma.size()));
+  const Eigen::Matrix3d tilt = Eigen::Matrix3d::Identity() - up * up.transpose();
+  for (std::size_t r = 0; r < gamma.size(); ++r) {
+    const Eigen::Index row = fe::kPoseTangentDim * static_cast<Eigen::Index>(r);
+    out.middleRows<3>(row + 3).noalias() = tilt * anchorTheta.middleRows<3>(row + 3);
+    out.middleRows<3>(row).noalias() = -gamma[r].topRightCorner<3, 3>() * out.middleRows<3>(row + 3);
+  }
+}
+
+void fillGaugePoseTheta(const Eigen::Matrix3d & rotation, const V3D & up, lio_slam_core::HitKeyframePrior & prior)
+{
+  using AttitudeRows = Eigen::Matrix<double, 3, Eigen::Dynamic, Eigen::ColMajor, 3, fe::kMaxThetaCols>;
+  prior.gaugeLiveTheta.setZero(prior.liveTheta.rows(), prior.liveTheta.cols());
+  prior.gaugePoseTheta.resize(prior.poseTheta.rows(), prior.poseTheta.cols());
+  const V3D u = rotation.transpose() * up;
+  const Eigen::Matrix3d tilt = Eigen::Matrix3d::Identity() - u * u.transpose();
+  // A bounded temporary: Eigen would otherwise evaluate the sum to a heap matrix to nest it in the product.
+  const AttitudeRows attitude = prior.liveTheta.middleRows<3>(3) + prior.poseTheta.bottomRows<3>();
+  prior.gaugePoseTheta.topRows<3>().setZero();
+  prior.gaugePoseTheta.bottomRows<3>().noalias() = tilt * attitude;
+}
 
 // One of the two solvers reduces the rows, as the configuration estimates the lidar extrinsic or not. Only the
 // pose equations name keyframes and the fixed calibration: the companion holds no extrinsic for them to correlate

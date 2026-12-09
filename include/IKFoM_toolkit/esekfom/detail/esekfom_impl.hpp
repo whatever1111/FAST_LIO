@@ -1846,24 +1846,35 @@ bool esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
          !prior.anchorTheta.topRows(anchor_rows).isZero(scalar_type(0));
 }
 
-// K_GS = Pi_G K_p + Pi_N K*: update holds the passive gain K_p. Position keeps it, and so does the attitude along
-// the turn about gravity; the rest of the attitude, velocity, both biases and gravity take the Schmidt rows. The
-// extrinsic state rows, which a fixed-extrinsic ledger leaves unobserved, keep K_p.
+// The measurement's tilt-only sensitivities in place of liveTheta, poseTheta and anchorTheta, and back: the gauge
+// rows' solve reads them where the Schmidt solve reads the whole ones. Swapping moves no coefficients.
+template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>
+void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::swapGaugeNuisance(
+  lio_slam_core::HitKeyframePrior & prior) noexcept
+{
+  prior.liveTheta.swap(prior.gaugeLiveTheta);
+  prior.poseTheta.swap(prior.gaugePoseTheta);
+  prior.anchorTheta.swap(prior.gaugeAnchorTheta);
+}
+
+// K_GS = Pi_G K_N + Pi_N K*: update holds the Schmidt gain K*. Position takes the gauge rows' gain K_N, and so do
+// the extrinsic state rows, which a fixed-extrinsic ledger leaves unobserved, and the attitude along the turn about
+// gravity; the rest of the attitude, velocity, both biases and gravity keep the Schmidt rows.
 template<typename state, int process_noise_dof, typename input, typename measurement, int measurement_noise_dof>
 template<int ActiveDim>
 void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::mixGaugeRows(
   const lio_slam_core::WhitenedLidarStatistic<ActiveDim> & statistic,
-  const Eigen::Matrix<scalar_type, n, ActiveDim> & k_schmidt,
+  const Eigen::Matrix<scalar_type, n, ActiveDim> & k_gauge,
   ClusteredUpdate<ActiveDim> & update) const
 {
   constexpr int kRot = decltype(x_.rot)::IDX;
   constexpr int kVel = decltype(x_.vel)::IDX;
   const vector3 u = gaugeYawDirection();
-  const auto schmidt_rot = k_schmidt.template middleRows<3>(kRot);
+  const Eigen::Matrix<scalar_type, 3, ActiveDim> schmidt_rot = update.gain.template middleRows<3>(kRot);
   const Eigen::Matrix<scalar_type, 1, ActiveDim> yaw =
-    u.transpose() * (update.gain.template middleRows<3>(kRot) - schmidt_rot);
+    u.transpose() * (k_gauge.template middleRows<3>(kRot) - schmidt_rot);
+  update.gain.template topRows<kVel>() = k_gauge.template topRows<kVel>();
   update.gain.template middleRows<3>(kRot) = schmidt_rot + u * yaw;
-  update.gain.template bottomRows<n - kVel>() = k_schmidt.template bottomRows<n - kVel>();
   update.kActive.noalias() = update.gain * statistic.modes;
   update.kh.noalias() = update.gain * statistic.z;
 }
@@ -1906,18 +1917,23 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
                                 : scalar_type(1);
     gain_prior += gamma * G_iter;
   }
-  // Gauge separation (Theorem 5.1): position and the turn about gravity keep the passive gain's rows, every other
-  // row takes the Schmidt row of the filter's ledger, solved first. The passive solve runs last, so the update's
-  // other fields are those of the zeroed ledger the measurement passed. The ledger bookkeeping is exact for any gain.
+  // Gauge separation (Theorem 5.2): position and the turn about gravity take c_p (S_p + D_N Sigma D_N^T)^-1, solved
+  // first with the measurement's tilt-only sensitivities swapped in, so D_N is the tilt the frame and its keyframes
+  // disagree on and no live cross term enters; every other row takes the Schmidt row of the filter's ledger. The
+  // Schmidt solve runs last, so the update's deltaTheta is the whole ledger's. The ledger bookkeeping is exact for
+  // any gain, and the measurement gets its ledger back zeroed.
   const bool separated = gaugeSeparatedLedgerApplies(prior);
-  Eigen::Matrix<scalar_type, n, ActiveDim> k_schmidt;
+  Eigen::Matrix<scalar_type, n, ActiveDim> k_gauge;
   if (separated) {
     prior.thetaCov = theta_cov_;
+    swapGaugeNuisance(prior);
     lio_slam_core::solveCollectiveGain(gain_prior, prior, eq, transport, keep, update);
-    k_schmidt = update.gain;
-    prior.thetaCov.setZero();
+    swapGaugeNuisance(prior);
+    k_gauge = update.gain;
   }
   lio_slam_core::solveCollectiveGain(gain_prior, prior, eq, transport, keep, update);
+  if (separated)
+    prior.thetaCov.setZero();
   // Pillar 5.A.3: Guaranteed stack-only Gelfand-2^8 upper bound rho(H_L K) <= ||(H_L K)^256||_inf^(1/256).
   // When SKF anchor cross-terms, active calibration cross-terms or the gauge-separated rows are present and push
   // rho(H_L K) > 0.95, under-relaxing K -> (0.95 / rho_ub) * K preserves 100% of -P_LB * T_anc^T drift
@@ -1931,7 +1947,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
     ActiveSquare m_proj = eq.G;
     const auto statistic = lio_slam_core::whitenLidarStatistic(eq);
     if (separated)
-      mixGaugeRows(statistic, k_schmidt, update);
+      mixGaugeRows(statistic, k_gauge, update);
     m_proj.noalias() = statistic.modes * update.gain.template topRows<ActiveDim>();
     if constexpr (n >= 15) {
       m_proj.noalias() += update.velocityRows * update.gain.template middleRows<3>(12);

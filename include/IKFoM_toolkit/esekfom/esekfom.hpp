@@ -359,9 +359,10 @@ public:
                                        const cov & qd_step,
                                        const cov & transition = cov::Identity());
   const CalibrationHistory * calibrationHistory() const { return calibration_known_ ? &calibration_history_ : nullptr; }
-  // Gauge-separated ledger gain. Position and the turn about gravity, which no channel observes absolutely, keep the
-  // gain that leaves the LiDAR ledger out of its numerator; every other row takes the Schmidt row of the whole
-  // ledger. The measurement then passes the ledger zeroed, and the filter lends it its own for the Schmidt rows.
+  // Gauge-separated ledger gain. Position and the turn about gravity, which no channel observes absolutely, take the
+  // gain that leaves the LiDAR ledger out of its numerator and weighs in its innovation only the tilt the frame and
+  // its keyframes disagree on; every other row takes the Schmidt row of the whole ledger. The measurement then
+  // passes the ledger zeroed with the tilt-only sensitivities beside it, and the filter lends it its own ledger.
   void setGaugeSeparatedLedgerGain(bool enable) noexcept { gauge_separated_ledger_gain_ = enable; }
   bool gaugeSeparatedLedgerGain() const noexcept { return gauge_separated_ledger_gain_; }
 
@@ -388,9 +389,10 @@ private:
   double resolveSourceTimeSec(double now_sec) const;
   vector3 gaugeYawDirection() const;
   bool gaugeSeparatedLedgerApplies(const lio_slam_core::HitKeyframePrior & prior) const noexcept;
+  static void swapGaugeNuisance(lio_slam_core::HitKeyframePrior & prior) noexcept;
   template<int ActiveDim>
   void mixGaugeRows(const lio_slam_core::WhitenedLidarStatistic<ActiveDim> & statistic,
-                    const Eigen::Matrix<scalar_type, n, ActiveDim> & k_schmidt,
+                    const Eigen::Matrix<scalar_type, n, ActiveDim> & k_gauge,
                     ClusteredUpdate<ActiveDim> & update) const;
 
   struct RollingImuSource

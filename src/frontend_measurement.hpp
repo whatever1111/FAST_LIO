@@ -216,7 +216,7 @@ struct MeasurementClusters
   Eigen::Vector3d prior_vel = Eigen::Vector3d::Zero();
   Eigen::Matrix3d prior_to_body = Eigen::Matrix3d::Identity();
   bool prior_pose_read = false;
-  bool passive_calibration_ledger_gain = false;
+  bool gauge_separated_ledger_gain = false;
   // Per point of the scan. An entry stands while attachment_epoch is the one it was read under: a search, a new
   // scan and a new loan each start another.
   std::vector<RowAttachment> attachments;
@@ -297,7 +297,7 @@ public:
 
   const MeasurementTelemetry & telemetry() const { return telemetry_; }
   void setDeskewUpdate(lio_slam_core::LidarDeskewUpdate * scan) { clusters_.keyframes.deskew = scan; }
-  void setPassiveCalibrationLedgerGain(bool enable) noexcept { clusters_.passive_calibration_ledger_gain = enable; }
+  void setGaugeSeparatedLedgerGain(bool enable) noexcept { clusters_.gauge_separated_ledger_gain = enable; }
   /// Each point's neighbours from its last search, for the map update.
   const std::vector<PointVector> & nearestPoints() const { return scratch_.Nearest_Points; }
   fast_lio::MapIdentityStatus identityStatus() const { return scratch_.identity_status; }

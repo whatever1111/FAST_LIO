@@ -90,7 +90,11 @@ TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnes
 // 4 <-> 16 hit keyframes + update_simple_consider + update_split + apply_linear_state_transform + Companion replay)
 // performs strictly 0 heap allocations (malloc/calloc/realloc) after warmup and keeps Companion (P_LL, J_L, M_L)
 // synchronized with esekf to < 1e-14.
-TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesAndMatchesCompanion)
+namespace
+{
+// With the gauge-separated ledger gain the frame carries the LiDAR ledger's direct sensitivity and passes the ledger
+// zeroed, so each iteration solves twice and the filter lends the measurement its own ledger in between.
+void runFull13DSteadyStateLoop(bool gaugeSeparated)
 {
   namespace fe = lio_slam_core::fe_export_v2;
   using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
@@ -137,6 +141,12 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
   Cov p0 = 0.05 * Cov::Identity();
   kf->change_P(p0);
   kf->resetCalibration();
+  if (gaugeSeparated) {
+    Filter::LidarThetaCovariance ledger = Filter::LidarThetaCovariance::Zero();
+    ledger.diagonal() << 1e-4, 1e-4, 1e-4, 1.2e-5, 1.2e-5, 1.2e-5, 1e-6;
+    kf->setLidarThetaCovariance(ledger);
+    kf->setGaugeSeparatedLedgerGain(true);
+  }
   fe::EndpointSummary ep{};
   ep.stamp = fe::ClockStamp{"steady", 1, 100000000LL};
   ep.pOdomBase = Eigen::Vector3d::Zero();
@@ -177,9 +187,16 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
   prior.prepareAnchorBlocks(23, 6 * 16);
   prior.prepareAnchorSensitivity(6 * 16, 13);
   prior.prepareAnchorXi(6 * 16);
-  prior.thetaCov = kf->thetaCovariance();
+  prior.thetaCov =
+    gaugeSeparated ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(13, 13)) : Eigen::MatrixXd(kf->thetaCovariance());
   prior.liveTheta.setZero(23, 13);
   prior.poseTheta.setZero(6, 13);
+  if (gaugeSeparated) {
+    const Eigen::Vector3d still = Eigen::Vector3d::Zero();
+    prior.poseTheta.leftCols<7>() = fast_lio::calibrationAsPoseError(
+      Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.25, 0.0, -0.18), still, still);
+  }
+  Filter::CalibrationHistory cTheta = Filter::CalibrationHistory::Zero();
   fast_lio::CompanionFeed feed;
   feed.prepareWitnessGain(16);
   feed.prepareWitnessTheta(13);
@@ -309,7 +326,12 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
       feed.lidarUpdate.wTop18.row(static_cast<Eigen::Index>(row)) =
         lu.wTop18.row(fast_lio::kExportLiveFromFilter[row]).leftCols(6 * hits);
     }
-    feed.lidarUpdate.cThetaTop18 = zeroCTheta;
+    if (gaugeSeparated) {
+      cTheta.noalias() = lu.resetGain * prior.poseTheta;
+      feed.lidarUpdate.cThetaTop18 = fast_lio::exportLiveTheta(cTheta);
+    } else {
+      feed.lidarUpdate.cThetaTop18 = zeroCTheta;
+    }
     feed.lidarUpdate.qKTop18 = fast_lio::exportLiveBlock(lu.qKTop18);
     ASSERT_TRUE(companion.onLidarClusterUpdate(feed.lidarUpdate));
 
@@ -329,6 +351,8 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
     runFrame(w, 16);
   }
   runFrame(static_cast<int>(fe::kCheckpointRingCapacity), 4);
+  // The lent ledger is handed back zeroed, as the measurement passed it.
+  ASSERT_EQ(prior.thetaCov.isZero(0.0), gaugeSeparated);
 
   std::size_t allocations = 0;
   anchor_allocations = &allocations;
@@ -343,6 +367,17 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
   EXPECT_LT((companion.storage().jL() - fast_lio::exportLiveTheta(*kf->calibrationHistory())).cwiseAbs().maxCoeff(),
             1e-14);
   EXPECT_LT((companion.storage().mL() - fast_lio::exportLiveXi(kf->gaitBiasCross())).cwiseAbs().maxCoeff(), 1e-14);
+}
+}  // namespace
+
+TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesAndMatchesCompanion)
+{
+  runFull13DSteadyStateLoop(false);
+}
+
+TEST(FrontendMeasurementAnchorScratch, GaugeSeparatedSteadyStateLoopAllocatesZeroBytesAndMatchesCompanion)
+{
+  runFull13DSteadyStateLoop(true);
 }
 #endif
 

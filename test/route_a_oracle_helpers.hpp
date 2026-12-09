@@ -39,7 +39,8 @@ struct TimedLidar
   lio_slam_core::SaturatedLidarNormalEquations<6> equations;
   Filter filter;
 
-  TimedLidar()
+  // The iterated update solves at most maximumIteration + 1 times; 0 is a single solve at the prior state.
+  explicit TimedLidar(int maximumIteration = 1)
   {
     prior.deskew = &scan;
     std::array<double, 23> limit{};
@@ -53,7 +54,7 @@ struct TimedLidar
         data.keyframes = &model.prior;
       },
       this,
-      1,
+      maximumIteration,
       limit.data());
   }
   void update(Cov p)

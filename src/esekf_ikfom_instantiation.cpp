@@ -98,7 +98,7 @@ template bool esekfom::esekf<state_ikfom, 12, input_ikfom>::update_split<5>(
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::SplitNoise<5> *);
 
 template void esekfom::esekf<state_ikfom, 12, input_ikfom>::solve_clustered_gain_impl<6>(
-  const lio_slam_core::HitKeyframePrior &,
+  lio_slam_core::HitKeyframePrior &,
   const lio_slam_core::SaturatedLidarNormalEquations<6> &,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
   const Eigen::Matrix<state_ikfom::scalar, 3, 3> *,
@@ -108,7 +108,7 @@ template void esekfom::esekf<state_ikfom, 12, input_ikfom>::solve_clustered_gain
   esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics *);
 
 template void esekfom::esekf<state_ikfom, 12, input_ikfom>::solve_clustered_gain_impl<12>(
-  const lio_slam_core::HitKeyframePrior &,
+  lio_slam_core::HitKeyframePrior &,
   const lio_slam_core::SaturatedLidarNormalEquations<12> &,
   const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &,
   const Eigen::Matrix<state_ikfom::scalar, 3, 3> *,

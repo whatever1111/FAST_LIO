@@ -1209,7 +1209,8 @@ void populatePoseKeyframesAndCalibration(const FrontendParams & params,
                                  slots,
                                  params.fe_calibration_ledger,
                                  clusters.keyframes);
-      if (clusters.passive_calibration_ledger_gain && clusters.keyframes.thetaCov.rows() == kConsiderThetaCols &&
+      // A gauge-separated gain takes the ledger zeroed; the filter lends its own for the Schmidt rows.
+      if (clusters.gauge_separated_ledger_gain && clusters.keyframes.thetaCov.rows() == kConsiderThetaCols &&
           clusters.keyframes.thetaCov.cols() == kConsiderThetaCols) {
         clusters.keyframes.thetaCov.setZero();
       }

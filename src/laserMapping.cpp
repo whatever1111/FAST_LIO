@@ -5823,8 +5823,8 @@ private:
       lidar_cov(6, 6) = ledger.tau_s * ledger.tau_s;
     }
     kf.setLidarThetaCovariance(lidar_cov);
-    kf.setPassiveCalibrationLedgerGain(true);
-    measurement_.setPassiveCalibrationLedgerGain(true);
+    kf.setGaugeSeparatedLedgerGain(true);
+    measurement_.setGaugeSeparatedLedgerGain(true);
     setup.extrinsicEstimated = p.extrinsic_est_en;
     if (p.kalman_channel_diag_en)
       setup.pairwiseDiagnosticsFile = kalmanDiagnosticFile("pairwise_1s_cov.csv");

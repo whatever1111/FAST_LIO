@@ -92,9 +92,10 @@ struct dyn_share_datastruct
   // A model that has reduced its rows to the normal equations of their plane clusters sets one of the two: over
   // the pose, or over the pose and the lidar extrinsic. The update then solves from them and reads no row of h_x.
   // keyframes are the keyframes the pose equations hit, in the order of their hit_slots; none when no row has one.
+  // The filter writes through it: the scan's deskew weight, and the ledger it lends thetaCov for one solve.
   const lio_slam_core::SaturatedLidarNormalEquations<6> * pose_equations = nullptr;
   const lio_slam_core::SaturatedLidarNormalEquations<12> * extrinsic_equations = nullptr;
-  const lio_slam_core::HitKeyframePrior * keyframes = nullptr;
+  lio_slam_core::HitKeyframePrior * keyframes = nullptr;
 };
 
 // used for iterated error state EKF update
@@ -279,7 +280,7 @@ private:
                             UpdateDiagnostics * diagnostics);
 
   template<int ActiveDim>
-  void solve_clustered_gain_impl(const lio_slam_core::HitKeyframePrior & prior,
+  void solve_clustered_gain_impl(lio_slam_core::HitKeyframePrior & prior,
                                  const lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> & eq,
                                  const cov & transport,
                                  const Eigen::Matrix<scalar_type, 3, 3> * keep,
@@ -358,8 +359,11 @@ public:
                                        const cov & qd_step,
                                        const cov & transition = cov::Identity());
   const CalibrationHistory * calibrationHistory() const { return calibration_known_ ? &calibration_history_ : nullptr; }
-  void setPassiveCalibrationLedgerGain(bool enable) noexcept { passive_calibration_ledger_gain_ = enable; }
-  bool passiveCalibrationLedgerGain() const noexcept { return passive_calibration_ledger_gain_; }
+  // Gauge-separated ledger gain. Position and the turn about gravity, which no channel observes absolutely, keep the
+  // gain that leaves the LiDAR ledger out of its numerator; every other row takes the Schmidt row of the whole
+  // ledger. The measurement then passes the ledger zeroed, and the filter lends it its own for the Schmidt rows.
+  void setGaugeSeparatedLedgerGain(bool enable) noexcept { gauge_separated_ledger_gain_ = enable; }
+  bool gaugeSeparatedLedgerGain() const noexcept { return gauge_separated_ledger_gain_; }
 
   void apply_linear_state_transform(const cov & F,
                                     const cov & Q_ext,
@@ -382,6 +386,12 @@ private:
   static void symmetrizeInPlace(cov & m);
   static ThetaCovariance defaultThetaCovariance();
   double resolveSourceTimeSec(double now_sec) const;
+  vector3 gaugeYawDirection() const;
+  bool gaugeSeparatedLedgerApplies(const lio_slam_core::HitKeyframePrior & prior) const noexcept;
+  template<int ActiveDim>
+  void mixGaugeRows(const lio_slam_core::WhitenedLidarStatistic<ActiveDim> & statistic,
+                    const Eigen::Matrix<scalar_type, n, ActiveDim> & k_schmidt,
+                    ClusteredUpdate<ActiveDim> & update) const;
 
   struct RollingImuSource
   {
@@ -452,7 +462,7 @@ private:
   scalar_type xi_scale_ = scalar_type(1), marked_xi_scale_ = scalar_type(1);
   bool reset_live_decouple_pending_ = false, marked_reset_live_decouple_pending_ = false;
   bool reset_live_decoupled_since_take_ = false, marked_reset_live_decoupled_since_take_ = false;
-  bool passive_calibration_ledger_gain_ = false, marked_passive_calibration_ledger_gain_ = false;
+  bool gauge_separated_ledger_gain_ = false, marked_gauge_separated_ledger_gain_ = false;
 
 public:
   void update_simple(const dyn_state_jac_ref & H,
@@ -519,6 +529,9 @@ private:
 
   template<int MaxRows>
   static bool solve_split_pseudoinverse(const SplitSquare<MaxRows> & S_in, int rows, SplitSquare<MaxRows> & S_plus);
+
+  template<int MaxRows, typename ConsiderRows>
+  void keepWheelOnlyCrossOnGaugeRows(const ConsiderRows & D_theta, SplitStateRows<MaxRows> & cal_cross) const;
 
   template<int MaxRows>
   void record_split_diagnostics(int rows,

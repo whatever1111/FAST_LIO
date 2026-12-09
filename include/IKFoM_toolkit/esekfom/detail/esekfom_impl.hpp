@@ -1857,6 +1857,48 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   } else {
     lio_slam_core::solveCollectiveGain(base_prior, prior, eq, transport, keep, update);
   }
+  // Pillar 5.A.3: Guaranteed stack-only Gelfand-2^8 upper bound rho(H_L K) <= ||(H_L K)^256||_inf^(1/256).
+  // When SKF anchor cross-terms or active calibration cross-terms are present and push rho(H_L K) > 0.95,
+  // under-relaxing K -> (0.95 / rho_ub) * K preserves 100% of -P_LB * T_anc^T drift cancellation, satisfies
+  // P^+(c K) = P^- - c(2 - c) K S K^T <= P^-, and enforces rho(K_x) <= 0.95 < 1.0 across all iEKF iterations
+  // while leaving unanchored symmetric Kalman conditioning (spectrum strictly in [0, 1)) bit-identical.
+  const bool has_active_theta = prior.thetaCov.cols() > 0 && !prior.thetaCov.isZero(scalar_type(0)) &&
+                                (!prior.liveTheta.isZero(scalar_type(0)) || !prior.poseTheta.isZero(scalar_type(0)));
+  if (update.anchor.cols > 0 || has_active_theta) {
+    using ActiveSquare = Eigen::Matrix<scalar_type, ActiveDim, ActiveDim>;
+    ActiveSquare m_proj = eq.G;
+    const auto statistic = lio_slam_core::whitenLidarStatistic(eq);
+    m_proj.noalias() = statistic.modes * update.gain.template topRows<ActiveDim>();
+    if constexpr (n >= 15) {
+      m_proj.noalias() += update.velocityRows * update.gain.template middleRows<3>(12);
+    }
+    const scalar_type norm_inf = m_proj.cwiseAbs().rowwise().sum().maxCoeff();
+    if (std::isfinite(norm_inf) && norm_inf > scalar_type(0.95)) {
+      ActiveSquare power = m_proj / norm_inf;
+      scalar_type log_rho = std::log(norm_inf);
+      scalar_type inv_exp = scalar_type(1);
+      bool zeroed = false;
+      for (int sq = 0; sq < 8; ++sq) {
+        const ActiveSquare next_p = power * power;
+        inv_exp *= scalar_type(0.5);
+        const scalar_type p_norm = next_p.cwiseAbs().rowwise().sum().maxCoeff();
+        if (!(p_norm > scalar_type(0)) || !std::isfinite(p_norm)) {
+          zeroed = true;
+          break;
+        }
+        log_rho += inv_exp * std::log(p_norm);
+        power = next_p / p_norm;
+      }
+      const scalar_type rho_ub = zeroed ? scalar_type(0) : std::exp(log_rho);
+      constexpr scalar_type kMaxContractionRho = scalar_type(0.95);
+      if (rho_ub > kMaxContractionRho) {
+        const scalar_type scale = kMaxContractionRho / rho_ub;
+        update.gain *= scale;
+        update.kActive *= scale;
+        update.kh *= scale;
+      }
+    }
+  }
   take_clustered_gain(update, K_h, K_x, diagnostics);
 }
 
@@ -1888,6 +1930,9 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   K_h = update.kh;
   K_x.setZero();
   K_x.template leftCols<ActiveDim>() = update.kActive;
+  if constexpr (n >= 15) {
+    K_x.template middleCols<3>(12).noalias() = update.gain * update.velocityRows;
+  }
   if (diagnostics != nullptr)
     diagnostics->gain_row_norm = update.gain.rowwise().norm();
 }
@@ -3170,7 +3215,10 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::opti
       D_theta.noalias() = Hx * calibration_history_;
     if (has_rigid)
       D_theta.template rightCols<kWheelRigidThetaCols>() += s6;
-    const ConsiderCols theta_spread = theta_cov_ * D_theta.transpose();
+    ThetaCovariance gain_theta_cov = theta_cov_;
+    if (passive_calibration_ledger_gain_)
+      gain_theta_cov.template topLeftCorner<kLidarThetaCols, kLidarThetaCols>().setZero();
+    const ConsiderCols theta_spread = gain_theta_cov * D_theta.transpose();
     S0.noalias() += D_theta * theta_spread;
   }
   Square S0_plus = Square::Zero(rows, rows);
@@ -3276,7 +3324,10 @@ ESEKFOM_NOINLINE bool esekf<state, process_noise_dof, input, measurement, measur
       D_theta.noalias() = Hx * calibration_history_;
     if (has_rigid)
       D_theta.template rightCols<kWheelRigidThetaCols>() += s6;
-    const ConsiderCols theta_spread = theta_cov_ * D_theta.transpose();
+    ThetaCovariance gain_theta_cov = theta_cov_;
+    if (passive_calibration_ledger_gain_)
+      gain_theta_cov.template topLeftCorner<kLidarThetaCols, kLidarThetaCols>().setZero();
+    const ConsiderCols theta_spread = gain_theta_cov * D_theta.transpose();
     if (calibration_active_)
       V.noalias() += calibration_history_ * theta_spread;
     S.noalias() += D_theta * theta_spread;
@@ -3515,6 +3566,7 @@ ESEKFOM_NOINLINE void esekf<state, process_noise_dof, input, measurement, measur
   marked_xi_scale_ = xi_scale_;
   marked_reset_live_decouple_pending_ = reset_live_decouple_pending_;
   marked_reset_live_decoupled_since_take_ = reset_live_decoupled_since_take_;
+  marked_passive_calibration_ledger_gain_ = passive_calibration_ledger_gain_;
   mark_pre_decoupled_live_ = pre_decoupled_live_;
   mark_post_decoupled_live_ = post_decoupled_live_;
   mark_P_ = P_;
@@ -3561,6 +3613,7 @@ ESEKFOM_NOINLINE void esekf<state, process_noise_dof, input, measurement, measur
   xi_scale_ = marked_xi_scale_;
   reset_live_decouple_pending_ = marked_reset_live_decouple_pending_;
   reset_live_decoupled_since_take_ = marked_reset_live_decoupled_since_take_;
+  passive_calibration_ledger_gain_ = marked_passive_calibration_ledger_gain_;
   pre_decoupled_live_ = mark_pre_decoupled_live_;
   post_decoupled_live_ = mark_post_decoupled_live_;
   P_ = mark_P_;

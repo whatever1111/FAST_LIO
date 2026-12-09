@@ -140,6 +140,7 @@ struct WheelAngularEndpoint
   WheelAngularStatus status = WheelAngularStatus::kNoImu;
   Eigen::Vector3d raw = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
   Eigen::Matrix3d covariance = Eigen::Matrix3d::Constant(std::numeric_limits<double>::quiet_NaN());
+  Eigen::Matrix3d tail_covariance = Eigen::Matrix3d::Zero();
   double t0 = std::numeric_limits<double>::quiet_NaN();
   double t1 = std::numeric_limits<double>::quiet_NaN();
   Eigen::Vector2d weights = Eigen::Vector2d::Constant(std::numeric_limits<double>::quiet_NaN());
@@ -190,6 +191,7 @@ WheelAngularEndpoint angularRateAtEndOf(const Samples & samples, double t_end, c
     out.first_stamp_ns = out.last_stamp_ns = samples[tail].stamp_ns;
     out.weights = Eigen::Vector2d(0.0, 1.0);
     out.covariance = gyro_variance.asDiagonal();
+    out.tail_covariance.setZero();
   } else {
     std::size_t first = tail;
     std::size_t second = tail + 1;
@@ -216,6 +218,14 @@ WheelAngularEndpoint angularRateAtEndOf(const Samples & samples, double t_end, c
     out.weights = Eigen::Vector2d(1.0 - beta, beta);
     out.raw = out.weights(0) * samples[first].raw + out.weights(1) * samples[second].raw;
     out.covariance = (out.weights.squaredNorm() * gyro_variance).asDiagonal();
+    const std::int64_t end_ns = static_cast<std::int64_t>(std::llround(t_end * 1e9));
+    const bool has_stamps = out.first_stamp_ns != 0 || out.last_stamp_ns != 0;
+    const bool first_after = has_stamps ? (out.first_stamp_ns > end_ns) : (out.t0 > t_end);
+    const bool last_after =
+      has_stamps ? (out.last_stamp_ns > end_ns && out.last_stamp_ns != out.first_stamp_ns) : (out.t1 > t_end);
+    const double tail_w2 =
+      (first_after ? out.weights(0) * out.weights(0) : 0.0) + (last_after ? out.weights(1) * out.weights(1) : 0.0);
+    out.tail_covariance = (tail_w2 * gyro_variance).asDiagonal();
   }
   if (!out.raw.allFinite() || !out.weights.allFinite() || !out.covariance.allFinite()) {
     out.status = WheelAngularStatus::kNonFiniteEndpoint;
@@ -267,6 +277,12 @@ WheelAngularEndpoint angularEndpointFromImu(const ImuSamples & imu_samples,
         last = angularSampleCovariance(*imu_samples[i], fallback, 0);
     }
     out.covariance = out.weights(0) * out.weights(0) * first + out.weights(1) * out.weights(1) * last;
+    const std::int64_t end_ns = static_cast<std::int64_t>(std::llround(t_end * 1e9));
+    out.tail_covariance.setZero();
+    if (out.first_stamp_ns > end_ns)
+      out.tail_covariance += out.weights(0) * out.weights(0) * first;
+    if (out.last_stamp_ns > end_ns && out.last_stamp_ns != out.first_stamp_ns)
+      out.tail_covariance += out.weights(1) * out.weights(1) * last;
   }
   if (out.status == WheelAngularStatus::kValid && after_stamp_ns && !(out.first_stamp_ns > *after_stamp_ns)) {
     out.status = WheelAngularStatus::kEndpointUnavailable;
@@ -678,9 +694,10 @@ struct WheelNoise
   double fit_vy = 0.0;  ///< (m/s)^2, Rfit_y when observed
   double fit_vz = 0.0;  ///< (m/s)^2, Rfit_z before the lever and gyro terms
   double lever_variance = 0.0;
-  double excitation = 1.0;                         ///< dimensionless kinetic excitation s in [0, 1]
-  Eigen::Matrix3d gyro = Eigen::Matrix3d::Zero();  ///< A_r C_omega A_r^T, (m/s)^2
-  Eigen::Matrix3d R = Eigen::Matrix3d::Zero();     ///< native covariance in the robot frame, (m/s)^2
+  double excitation = 1.0;                              ///< dimensionless kinetic excitation s in [0, 1]
+  Eigen::Matrix3d gyro = Eigen::Matrix3d::Zero();       ///< A_r C_omega A_r^T, (m/s)^2
+  Eigen::Matrix3d tail_gyro = Eigen::Matrix3d::Zero();  ///< post-T_k boundary share of A_r C_omega A_r^T, (m/s)^2
+  Eigen::Matrix3d R = Eigen::Matrix3d::Zero();          ///< native covariance in the robot frame, (m/s)^2
 };
 
 /// Add the effective common noise budget once, then the lever's geometric uncertainty.
@@ -795,6 +812,7 @@ struct WheelSplitRows
   Eigen::Matrix<double, 3, kWheelStateDim> h = Eigen::Matrix<double, 3, kWheelStateDim>::Zero();
   Eigen::Vector3d residual = Eigen::Vector3d::Zero();
   Eigen::Matrix3d own = Eigen::Matrix3d::Zero(), shared = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d tail_shared = Eigen::Matrix3d::Zero();
   Eigen::Matrix<double, 3, 9> persistent = Eigen::Matrix<double, 3, 9>::Zero();
 };
 
@@ -832,6 +850,7 @@ inline WheelSplitRows wheelSplitRows(
     own(0, 0) = std::max(own(0, 0), d * d * indep_var);
   }
   Eigen::Matrix3d shared = scale.asDiagonal() * m.noise.gyro * scale.asDiagonal();
+  Eigen::Matrix3d tail_shared = scale.asDiagonal() * m.noise.tail_gyro * scale.asDiagonal();
   const double variance_d = params.slip_k * params.slip_k * phi_variance;
   shared(0, 0) += variance_d * (m.h.x() * m.h.x() + m.noise.gyro(0, 0) + m.structure.row(0).squaredNorm());
   const Eigen::Vector3d raw(fit.v * params.speed_scale, 0, 0);
@@ -847,6 +866,7 @@ inline WheelSplitRows wheelSplitRows(
       const int col = j == 1 && !m.noise.lateral ? 2 : j;
       out.own(i, j) = own(axis, col);
       out.shared(i, j) = shared(axis, col);
+      out.tail_shared(i, j) = tail_shared(axis, col);
     }
   }
   return out;
@@ -908,6 +928,7 @@ inline std::optional<WheelMeasurement> wheelMeasurement(const WheelFit & fit,
   m.structure.rightCols<3>() *= std::sqrt(m.noise.excitation);
   const Eigen::Matrix3d A = R_wheel_imu * wheel_detail::skew(params.lever_arm);
   m.noise.gyro = A * endpoint.covariance * A.transpose();
+  m.noise.tail_gyro = A * endpoint.tail_covariance * A.transpose();
   m.noise.R += m.noise.gyro;
   m.noise.var_vx = m.noise.R(0, 0);
   m.noise.var_vy = m.noise.R(1, 1);

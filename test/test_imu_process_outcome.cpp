@@ -14,6 +14,7 @@
 
 #include "IMU_Processing.hpp"
 #include "imu_process_outcome.hpp"
+#include "wheel_measurement.hpp"
 
 namespace
 {
@@ -503,7 +504,8 @@ TEST(ImuGapPolicy, ConsecutiveEmptyImuScansAccumulateQuadraticPairHoldVariance)
   }
 
   // Exact gyro reading variance per sample is sigma_g^2 = kGyroDensity / kPeriod (initialized from 200 Hz still start).
-  // Over 3h reading the same pair mean (w0 + w1)/2, true angle variance is (3h)^2 * (sigma_g^2 / 2) = 4.5 h^2 sigma_g^2.
+  // Over 3h reading the same pair mean (w0 + w1)/2, true angle variance is (3h)^2 * (sigma_g^2 / 2) = 4.5 h^2
+  // sigma_g^2.
   const double sigma_g_sq = kGyroDensity / kPeriod;
   const double true_held_var = 4.5 * kStepH * kStepH * sigma_g_sq;
   for (int axis = 0; axis < 3; ++axis) {
@@ -568,4 +570,214 @@ TEST(ImuGapPolicy, BridgedImuGapPreservesExactPreLidarStepsAndCalibration)
   EXPECT_LT((p_replayed - p_after).cwiseAbs().maxCoeff(), 1e-12);
   ASSERT_NE(start.filter.calibrationHistory(), nullptr);
   EXPECT_NEAR((*start.filter.calibrationHistory())(kRotation, 7), 0.25, 1e-3);
+}
+
+// Pillar 5.C behavioral regression test:
+// Separating L2-orthogonal sampled-reading noise (`ImuProcess::scanReadingProcessNoise`) from continuous Brownian bias
+// walk (`walk_only = total_process - read_process`) inside `beginLidarImuSources`, together with boundary-only wheel
+// `rows.tail_shared`, keeps `deskew_update.process.block<3, 3>(18, 18)` equal to `walk_only.block<3, 3>(18, 18)`
+// (`1.000x`, < 1e-16) with zero Cauchy-Schwarz cross-inflation from wheel gyro feedback.
+TEST(ImuProcessOutcome, OrthogonalReadingDeskewProcessEliminatesBiasWalkCrossInflation)
+{
+  StillStart thm5(0.0);
+  StillStart thm14(0.0);
+
+  const auto makeImuAt = [](double tSec) {
+    auto imu = std::make_shared<sensor_msgs::msg::Imu>();
+    imu->header.stamp = rclcpp::Time(static_cast<std::int64_t>(std::llround(tSec * 1e9)));
+    imu->angular_velocity.x = kGyroBiasTruth.x();
+    imu->angular_velocity.y = kGyroBiasTruth.y();
+    imu->angular_velocity.z = kGyroBiasTruth.z();
+    imu->linear_acceleration.z = 9.81;
+    return imu;
+  };
+
+  fast_lio::WheelModelParams wheelParams;
+  wheelParams.lever_arm = Eigen::Vector3d(0.3238, 0.0, 0.2793);
+  wheelParams.sigma_lever = 0.04;
+  wheelParams.sigma_mount = 0.005;
+  wheelParams.sigma_still = 0.02 / 3.0;
+  wheelParams.sigma_vx_floor = 0.075;
+  wheelParams.sigma_vy = 0.15;
+  wheelParams.sigma_vz = 0.12;
+  wheelParams.slip_k = 0.0;
+  fast_lio::WheelFit fit;
+  fit.v = 1.2;
+  fit.sample_max_vx = 0.075 * 0.075;
+  fit.endpoint_bound_vx = 0.075 * 0.075;
+  fit.endpoint_bound_lat = 0.15 * 0.15;
+  fit.lateral_observed = true;
+
+  // Verify WheelAngularEndpoint & WheelSplitRows tail_shared contract for both <= end_ns and > end_ns.
+  {
+    const Eigen::Vector3d gyrVar = thm5.process.gyroSampleVariance();
+    const double tEnd = 20.0;
+    std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> exactImu{makeImuAt(19.995), makeImuAt(20.000)};
+    const auto epExact = fast_lio::angularEndpointFromImu(exactImu, tEnd, gyrVar);
+    ASSERT_EQ(epExact.status, fast_lio::WheelAngularStatus::kValid);
+    EXPECT_LE(epExact.last_stamp_ns, static_cast<std::int64_t>(std::llround(tEnd * 1e9)));
+    const auto mExact = fast_lio::wheelMeasurement(fit,
+                                                   0.0,
+                                                   Eigen::Matrix3d::Identity(),
+                                                   Eigen::Vector3d(1.2, 0.0, 0.0),
+                                                   kGyroBiasTruth,
+                                                   epExact,
+                                                   Eigen::Matrix3d::Identity(),
+                                                   wheelParams);
+    ASSERT_TRUE(mExact.has_value());
+    const auto rowsExact = fast_lio::wheelSplitRows(*mExact, fit, wheelParams, 0.0, 0.0);
+    EXPECT_TRUE(rowsExact.tail_shared.isZero(0.0));
+    EXPECT_FALSE(rowsExact.shared.isZero(0.0));
+
+    std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> straddleImu{makeImuAt(19.9975), makeImuAt(20.0025)};
+    const auto epStraddle = fast_lio::angularEndpointFromImu(straddleImu, tEnd, gyrVar);
+    ASSERT_EQ(epStraddle.status, fast_lio::WheelAngularStatus::kValid);
+    EXPECT_GT(epStraddle.last_stamp_ns, static_cast<std::int64_t>(std::llround(tEnd * 1e9)));
+    EXPECT_NEAR(epStraddle.weights(0), 0.5, 1e-12);
+    EXPECT_NEAR(epStraddle.weights(1), 0.5, 1e-12);
+    const auto mStraddle = fast_lio::wheelMeasurement(fit,
+                                                      0.0,
+                                                      Eigen::Matrix3d::Identity(),
+                                                      Eigen::Vector3d(1.2, 0.0, 0.0),
+                                                      kGyroBiasTruth,
+                                                      epStraddle,
+                                                      Eigen::Matrix3d::Identity(),
+                                                      wheelParams);
+    ASSERT_TRUE(mStraddle.has_value());
+    const auto rowsStraddle = fast_lio::wheelSplitRows(*mStraddle, fit, wheelParams, 0.0, 0.0);
+    // Only w1^2 * last_cov enters tail_shared (0.25 vs w0^2 + w1^2 = 0.50 in shared -> exact 0.5x!).
+    EXPECT_LT((rowsStraddle.tail_shared - 0.5 * rowsStraddle.shared).cwiseAbs().maxCoeff(), 1e-18);
+  }
+
+  // Seed Scan 0 boundary on both arms, then run 10 scans with wheel boundary feedback + prepareLidarDeskewUpdate.
+  fast_lio::ScanImuBoundary bnd5;
+  fast_lio::ScanImuBoundary bnd14;
+  {
+    const MeasureGroup seedScan = stillScan(thm5.next_scan, 0.0);
+    ++thm5.next_scan;
+    ++thm14.next_scan;
+    ASSERT_TRUE(thm5.process.Process(seedScan, thm5.filter, thm5.output));
+    ASSERT_TRUE(thm14.process.Process(seedScan, thm14.filter, thm14.output));
+    for (const auto & imu : seedScan.imu) {
+      const std::int64_t ns = rclcpp::Time(imu->header.stamp).nanoseconds();
+      bnd5.observe(ns);
+      bnd14.observe(ns);
+    }
+    const std::int64_t endNs = fast_lio::exportStampNs(seedScan.lidar_end_time);
+    const std::int64_t latestNs = rclcpp::Time(seedScan.imu.back()->header.stamp).nanoseconds();
+    thm5.filter.noteMeasurementImuStamp(latestNs);
+    thm14.filter.noteMeasurementImuStamp(latestNs);
+    bnd5.seed(endNs, latestNs);
+    bnd14.seed(endNs, latestNs);
+    thm5.filter.seedImuSourcesAtMapSeed(
+      thm5.process.scanReadingProcessNoise(), seedScan.lidar_beg_time, 1e-9 * static_cast<double>(latestNs));
+    thm14.filter.seedImuSourcesAtMapSeed(fast_lio::scanProcessNoise(thm14.process.exportSubsteps()),
+                                         seedScan.lidar_beg_time,
+                                         1e-9 * static_cast<double>(latestNs));
+  }
+
+  double maxThm14BaRatio = 0.0;
+  for (int sc = 0; sc < 10; ++sc) {
+    const MeasureGroup scan = stillScan(thm5.next_scan++, 0.0);
+    ++thm14.next_scan;
+    thm5.process.setFrameTailImu(nullptr);
+    thm14.process.setFrameTailImu(nullptr);
+
+    thm5.filter.restartLinearSteps();
+    thm14.filter.restartLinearSteps();
+    ASSERT_TRUE(thm5.process.Process(scan, thm5.filter, thm5.output));
+    ASSERT_TRUE(thm14.process.Process(scan, thm14.filter, thm14.output));
+
+    const std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> wheelImu(scan.imu.begin(), scan.imu.end());
+    for (const auto & imu : wheelImu) {
+      const std::int64_t ns = rclcpp::Time(imu->header.stamp).nanoseconds();
+      bnd5.observe(ns);
+      bnd14.observe(ns);
+    }
+    const std::int64_t latestRaw = rclcpp::Time(wheelImu.back()->header.stamp).nanoseconds();
+    const std::int64_t endNs = fast_lio::exportStampNs(scan.lidar_end_time);
+    thm5.filter.noteMeasurementImuStamp(latestRaw);
+    thm14.filter.noteMeasurementImuStamp(latestRaw);
+
+    // Theorem 5 orthogonal reading + walk decomposition.
+    const auto & steps5 = thm5.process.exportSubsteps();
+    const auto sup5 = bnd5.finish(steps5.tStartNs, endNs, latestRaw);
+    const bool credible5 = thm5.filter.linearStepsUntouched() && sup5.continuous;
+    ASSERT_TRUE(credible5);
+    const Filter::cov total5 = fast_lio::scanProcessNoise(steps5);
+    const Filter::cov read5 = thm5.process.scanReadingProcessNoise();
+    const Filter::cov head5 = thm5.process.scanReadingProcessNoise(fast_lio::ScanImuBoundary::none, sup5.head_end);
+    const Filter::cov tail5 = sup5.fresh_tail ? thm5.process.scanReadingProcessNoise(sup5.tail_start) : read5;
+    EXPECT_TRUE((read5.block<3, 3>(18, 18).isZero(0.0)));
+    const Filter::cov readDeskew5 = thm5.filter.beginLidarImuSources(read5, head5, tail5, sup5.fresh_tail, credible5);
+    const Filter::cov walkDiff5 = total5 - read5;
+    const Filter::cov walkOnly5 = 0.5 * (walkDiff5 + walkDiff5.transpose());
+    const Filter::cov deskewProc5 = readDeskew5 + walkOnly5;
+
+    const Eigen::Matrix3d expectedBaWalk = (kAccelBiasWalk * kScanPeriod) * Eigen::Matrix3d::Identity();
+    EXPECT_LT((walkOnly5.block<3, 3>(18, 18) - expectedBaWalk).cwiseAbs().maxCoeff(), 1e-16) << "sc=" << sc;
+    if (sc == 0) {
+      EXPECT_LT((deskewProc5.block<3, 3>(18, 18) - walkOnly5.block<3, 3>(18, 18)).cwiseAbs().maxCoeff(), 1e-16);
+    }
+    EXPECT_NEAR(deskewProc5(18, 18) / walkOnly5(18, 18), 1.0, 1e-5) << "sc=" << sc;
+
+    // Thm14 control (mixed total_process inside beginLidarImuSources without boundary-only tail_shared).
+    const auto & steps14 = thm14.process.exportSubsteps();
+    const auto sup14 = bnd14.finish(steps14.tStartNs, endNs, latestRaw);
+    const Filter::cov total14 = fast_lio::scanProcessNoise(steps14);
+    const Filter::cov head14 =
+      fast_lio::scanProcessNoise(steps14, nullptr, fast_lio::ScanImuBoundary::none, sup14.head_end);
+    const Filter::cov tail14 =
+      sup14.fresh_tail ? fast_lio::scanProcessNoise(steps14, nullptr, sup14.tail_start) : total14;
+    const Filter::cov deskewProc14 =
+      thm14.filter.beginLidarImuSources(total14, head14, tail14, sup14.fresh_tail, sup14.continuous);
+    maxThm14BaRatio = std::max(maxThm14BaRatio, deskewProc14(18, 18) / expectedBaWalk(0, 0));
+
+    // Wheel update: last_stamp_ns <= end_ns -> rows.tail_shared is identically zero.
+    const auto ep = fast_lio::angularEndpointFromImu(wheelImu, scan.lidar_end_time, thm5.process.gyroSampleVariance());
+    ASSERT_EQ(ep.status, fast_lio::WheelAngularStatus::kValid);
+    const auto wm = fast_lio::wheelMeasurement(fit,
+                                               0.0,
+                                               Eigen::Matrix3d::Identity(),
+                                               Eigen::Vector3d::Zero(),
+                                               kGyroBiasTruth,
+                                               ep,
+                                               Eigen::Matrix3d::Identity(),
+                                               wheelParams);
+    ASSERT_TRUE(wm.has_value());
+    const auto rows = fast_lio::wheelSplitRows(*wm, fit, wheelParams, 0.0, 0.0);
+    EXPECT_TRUE(rows.tail_shared.isZero(0.0));
+
+    const auto & recent5 = thm5.filter.wheelImuPrior(ep.t0, 1e-9 * static_cast<double>(latestRaw));
+    const double gamma5 = thm5.filter.optimalSplitGamma<3>(
+      rows.rows, rows.h, rows.own, rows.shared, recent5, &rows.persistent, scan.lidar_end_time);
+    Filter::LinearUpdateStep<3> corr5;
+    ASSERT_TRUE(thm5.filter.update_split<3>(rows.rows,
+                                            rows.h,
+                                            rows.residual,
+                                            rows.own + (1.0 + 1.0 / gamma5) * rows.shared,
+                                            gamma5 * recent5,
+                                            corr5,
+                                            nullptr,
+                                            &rows.persistent,
+                                            &rows.shared,
+                                            scan.lidar_end_time,
+                                            &rows.tail_shared));
+
+    const auto & recent14 = thm14.filter.wheelImuPrior(ep.t0, 1e-9 * static_cast<double>(latestRaw));
+    const double gamma14 = thm14.filter.optimalSplitGamma<3>(
+      rows.rows, rows.h, rows.own, rows.shared, recent14, &rows.persistent, scan.lidar_end_time);
+    Filter::LinearUpdateStep<3> corr14;
+    ASSERT_TRUE(thm14.filter.update_split<3>(rows.rows,
+                                             rows.h,
+                                             rows.residual,
+                                             rows.own + (1.0 + 1.0 / gamma14) * rows.shared,
+                                             gamma14 * recent14,
+                                             corr14,
+                                             nullptr,
+                                             &rows.persistent,
+                                             &rows.shared,
+                                             scan.lidar_end_time));
+  }
+  EXPECT_GT(maxThm14BaRatio, 1.5);
 }

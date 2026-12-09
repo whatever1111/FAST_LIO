@@ -4280,7 +4280,8 @@ private:
                                                &wheelDiagnostics,
                                                &rows.persistent,
                                                &rows.shared,
-                                               lidar_end_time);
+                                               lidar_end_time,
+                                               &rows.tail_shared);
       wheel_speed_.finishNativeStep(step, accepted);
       if (!accepted) {
         RCLCPP_INFO(get_logger(), "%s", fast_lio::wheelLine(lidar_end_time, step, wheel_speed_.counts()).c_str());
@@ -5822,6 +5823,8 @@ private:
       lidar_cov(6, 6) = ledger.tau_s * ledger.tau_s;
     }
     kf.setLidarThetaCovariance(lidar_cov);
+    kf.setPassiveCalibrationLedgerGain(true);
+    measurement_.setPassiveCalibrationLedgerGain(true);
     setup.extrinsicEstimated = p.extrinsic_est_en;
     if (p.kalman_channel_diag_en)
       setup.pairwiseDiagnosticsFile = kalmanDiagnosticFile("pairwise_1s_cov.csv");
@@ -5897,7 +5900,7 @@ private:
     kf.noteMeasurementImuStamp(latest_raw);
     lidar_imu_boundary_.seed(end_ns, latest_raw);
     const auto & steps = p_imu->exportSubsteps();
-    const auto seed_tail = !steps.substeps.empty() ? fast_lio::scanProcessNoise(steps) : decltype(kf)::cov(kf.get_P());
+    const auto seed_tail = !steps.substeps.empty() ? p_imu->scanReadingProcessNoise() : decltype(kf)::cov(kf.get_P());
     kf.seedImuSourcesAtMapSeed(seed_tail, Measures.lidar_beg_time, 1e-9 * static_cast<double>(latest_raw));
   }
 
@@ -6314,28 +6317,6 @@ private:
     residual5.tail<3>() = closure.mean_rate - bias;
     Eigen::Matrix<double, 5, 5> own5 = Eigen::Matrix<double, 5, 5>::Zero();
     own5.topLeftCorner<2, 2>() = closure.own_noise;
-    Eigen::Matrix<double, 5, 5> shared5 = Eigen::Matrix<double, 5, 5>::Zero();
-    const double a = std::sqrt(std::max(0.0, closure.shared_noise.trace()));
-    const double b = std::max(0.0, closure.duration) * std::sqrt(std::max(0.0, closure.rate_noise.trace()));
-    if (a > 0.0 && b > 0.0) {
-      const double alpha = b / a;
-      shared5.topLeftCorner<2, 2>() = (1.0 + alpha) * closure.shared_noise;
-      shared5.bottomRightCorner<3, 3>() = (1.0 + 1.0 / alpha) * closure.rate_noise;
-    } else {
-      shared5.topLeftCorner<2, 2>() = closure.shared_noise;
-      shared5.bottomRightCorner<3, 3>() = closure.rate_noise;
-    }
-    Eigen::Matrix<double, 5, 5> tail_shared5 = Eigen::Matrix<double, 5, 5>::Zero();
-    const double a_tail = std::sqrt(std::max(0.0, closure.tail_shared_noise.trace()));
-    const double b_tail = std::max(0.0, closure.duration) * std::sqrt(std::max(0.0, closure.tail_rate_noise.trace()));
-    if (a_tail > 0.0 && b_tail > 0.0) {
-      const double alpha_tail = b_tail / a_tail;
-      tail_shared5.topLeftCorner<2, 2>() = (1.0 + alpha_tail) * closure.tail_shared_noise;
-      tail_shared5.bottomRightCorner<3, 3>() = (1.0 + 1.0 / alpha_tail) * closure.tail_rate_noise;
-    } else {
-      tail_shared5.topLeftCorner<2, 2>() = closure.tail_shared_noise;
-      tail_shared5.bottomRightCorner<3, 3>() = closure.tail_rate_noise;
-    }
     Eigen::Matrix<double, 5, 9> persist5 = Eigen::Matrix<double, 5, 9>::Zero();
     persist5.topRows<2>() = closure.persistent_structure;
     EkfUpdateDiagnostics diagnostics;
@@ -6346,7 +6327,17 @@ private:
       before = kf.get_x();
       covarianceBefore = kf.get_P();
     }
-    if (!p_imu->dependentUpdate<5>(kf, 5, H5, residual5, own5, shared5, recorded, &persist5, -1.0, &tail_shared5)) {
+    if (!p_imu->dependentUpdate<5>(kf,
+                                   5,
+                                   H5,
+                                   residual5,
+                                   own5,
+                                   closure.static_shared5,
+                                   recorded,
+                                   &persist5,
+                                   -1.0,
+                                   &closure.static_tail_shared5,
+                                   1.0)) {
       closure.reject = fast_lio::GravityClosureReject::kUnobservable;
       return false;
     }
@@ -6371,10 +6362,18 @@ private:
     const auto support =
       lidar_imu_boundary_.finish(steps.tStartNs, fast_lio::exportStampNs(lidar_end_time), latest_raw);
     const bool credible = kf.linearStepsUntouched() && support.continuous;
-    const auto process = fast_lio::scanProcessNoise(steps);
-    const auto head = fast_lio::scanProcessNoise(steps, nullptr, fast_lio::ScanImuBoundary::none, support.head_end);
-    const auto tail = support.fresh_tail ? fast_lio::scanProcessNoise(steps, nullptr, support.tail_start) : process;
-    deskew_update.process = kf.beginLidarImuSources(process, head, tail, support.fresh_tail, credible);
+    const auto total_process = fast_lio::scanProcessNoise(steps);
+    const auto read_process = p_imu->scanReadingProcessNoise();
+    const auto read_head = p_imu->scanReadingProcessNoise(fast_lio::ScanImuBoundary::none, support.head_end);
+    const auto read_tail = support.fresh_tail ? p_imu->scanReadingProcessNoise(support.tail_start) : read_process;
+    const auto read_deskew = kf.beginLidarImuSources(read_process, read_head, read_tail, support.fresh_tail, credible);
+    if (credible) {
+      const decltype(kf)::cov walk_diff = total_process - read_process;
+      const decltype(kf)::cov walk_only = 0.5 * (walk_diff + walk_diff.transpose());
+      deskew_update.process = read_deskew + walk_only;
+    } else {
+      deskew_update.process = read_deskew;
+    }
     if (credible && support.fresh_tail)
       deskew_update.tail_start =
         std::max(0.0, static_cast<double>(support.tail_start - fast_lio::exportStampNs(Measures.lidar_beg_time)) / 1e9);

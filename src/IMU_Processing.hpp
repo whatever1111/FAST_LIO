@@ -108,6 +108,18 @@ public:
   /// buffer of its own, so nothing is copied.
   const fast_lio::fe::ScanImuCompound & exportSubsteps() const { return export_substeps_; }
   fast_lio::fe::ScanImuCompound & exportSubsteps() { return export_substeps_; }
+  Eigen::Matrix<double, 23, 23>
+  scanReadingProcessNoise(std::int64_t first_after = fast_lio::ScanImuBoundary::none,
+                          std::int64_t last_at = std::numeric_limits<std::int64_t>::max()) const noexcept
+  {
+    Eigen::Matrix<double, 23, 23> q = Eigen::Matrix<double, 23, 23>::Zero();
+    for (const auto & s : reading_substeps_) {
+      q = (s.phi * q * s.phi.transpose()).eval();
+      if (s.tEndNs > first_after && s.tEndNs <= last_at)
+        q += s.qReading;
+    }
+    return 0.5 * (q + q.transpose());
+  }
   int export_theta_cols = 0;  // columns of the companion's parameter layout
   fast_lio::ImuCoverageParams coverage_params;
   fast_lio::ImuCoverageResult coverage_result;
@@ -241,7 +253,8 @@ public:
                        esekfom::esekf<state_ikfom, 12, input_ikfom>::UpdateDiagnostics * diagnostics = nullptr,
                        const Eigen::Matrix<double, MaxRows, 9> * persistent = nullptr,
                        double now_sec = -1.0,
-                       const Eigen::Matrix<double, MaxRows, MaxRows> * tail_shared = nullptr)
+                       const Eigen::Matrix<double, MaxRows, MaxRows> * tail_shared = nullptr,
+                       double fixed_gamma = -1.0)
   {
     followFilterUpdates(kf_state);
     const double latest_time_sec =
@@ -250,7 +263,9 @@ public:
       kf_state.noteMeasurementImuStamp(step_pair_.tail.stamp_ns);
     const auto & G = specific_force_window_.dependentCovariance();
     const double gamma =
-      kf_state.template optimalSplitGamma<MaxRows>(rows, H_x, own, shared, G, persistent, latest_time_sec);
+      (std::isfinite(fixed_gamma) && fixed_gamma > 0.0 && fixed_gamma <= 1.0)
+        ? fixed_gamma
+        : kf_state.template optimalSplitGamma<MaxRows>(rows, H_x, own, shared, G, persistent, latest_time_sec);
     const Eigen::Matrix<double, MaxRows, MaxRows> noise = own + (1.0 + 1.0 / gamma) * shared;
     const fast_lio::ImuSpecificForceWindow::StateMatrix scaled_dependent = gamma * G;
     esekfom::esekf<state_ikfom, 12, input_ikfom>::LinearUpdateStep<MaxRows> step;
@@ -534,6 +549,7 @@ private:
     has_scan_end_pose_ = false;
     specific_force_window_.openScan();
     export_substeps_.substeps.clear();
+    reading_substeps_.clear();
     export_substeps_.tStartNs = export_cursor_ns_ = fast_lio::exportStampNs(last_lidar_end_time_);
   }
   // One prediction step of the filter, from `begin` to `end`, in closed form (imu_exact_discretization.hpp). Every
@@ -597,7 +613,9 @@ private:
     // reads is its pair's head (earliest_raw_sample_ns = step_pair_.head.stamp_ns). Continuous Brownian bias random
     // walk on (t_0, t_0 + dt] is independent of the raw endpoint reading at t_0, so cross-budget only step_qd_reading_.
     const std::int64_t earliest_raw_sample_ns = step_pair_.head.stamp_ns;
-    step_.qd += kf_state.consumeSampleFeedbackCrossBudget(earliest_raw_sample_ns, step_qd_reading_, step_.phi);
+    const auto q_cb = kf_state.consumeSampleFeedbackCrossBudget(earliest_raw_sample_ns, step_qd_reading_, step_.phi);
+    step_.qd += q_cb;
+    reading_substeps_.push_back(ReadingSubstepRecord{fast_lio::exportStampNs(end), step_.phi, step_qd_reading_ + q_cb});
     scan_support_.step(step_pair_, dt, !gap);
     if (gap) {
       specific_force_window_.onGapStep(step_pair_);
@@ -645,6 +663,13 @@ private:
   V3D scan_end_pos_world_ = V3D::Zero();
   double scan_end_offset_s_ = 0.0;
   bool has_scan_end_pose_ = false;
+  struct ReadingSubstepRecord
+  {
+    std::int64_t tEndNs = 0;
+    Eigen::Matrix<double, 23, 23> phi = Eigen::Matrix<double, 23, 23>::Identity();
+    Eigen::Matrix<double, 23, 23> qReading = Eigen::Matrix<double, 23, 23>::Zero();
+  };
+  std::vector<ReadingSubstepRecord> reading_substeps_;
   fast_lio::fe::ScanImuCompound export_substeps_;
   std::int64_t export_cursor_ns_ = 0;  // the stamp export_substeps_ reaches
 
@@ -693,6 +718,7 @@ ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true), start_tim
   acc_s_last = Zero3d;
   Lidar_T_wrt_IMU = Zero3d;
   Lidar_R_wrt_IMU = Eye3d;
+  reading_substeps_.reserve(64);
   last_imu_ = std::make_shared<sensor_msgs::msg::Imu>();
 }
 
@@ -712,6 +738,7 @@ void ImuProcess::Reset()
   v_imu_.clear();
   IMUpose.clear();
   knot_segments_.clear();
+  reading_substeps_.clear();
   scan_end_pos_world_.setZero();
   scan_end_offset_s_ = 0.0;
   has_scan_end_pose_ = false;
@@ -992,6 +1019,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup & meas,
   IMUpose.reserve(step_bound);
   knot_segments_.reserve(step_bound);
   export_substeps_.substeps.reserve(step_bound);
+  reading_substeps_.reserve(step_bound);
   const double & imu_beg_time = rclcpp::Time(v_imu.front()->header.stamp).seconds();
   const double & imu_end_time = rclcpp::Time(v_imu.back()->header.stamp).seconds();
   const double & pcl_beg_time = meas.lidar_beg_time;

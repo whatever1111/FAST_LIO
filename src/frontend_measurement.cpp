@@ -185,8 +185,12 @@ void matchPoints(fast_lio::MeasurementScratch & scratch,
                  state_ikfom & s,
                  bool searching,
                  bool gate_on,
-                 const Eigen::Matrix<double, 6, 6> & gate_P6)
+                 const Eigen::Matrix<double, 6, 6> & gate_P6,
+                 const Eigen::Vector3d & prior_vel,
+                 double scan_duration,
+                 bool redeskew_velocity)
 {
+  const V3D delta_vel = redeskew_velocity ? V3D(V3D(s.vel) - prior_vel) : V3D(V3D::Zero());
 #ifdef MP_EN
   // Respect OMP_NUM_THREADS when set so the runtime CPU budget (cgroup
   // --cpus) can be honoured; the compile-time MP_PROC_NUM (8 on x86) would
@@ -206,9 +210,13 @@ void matchPoints(fast_lio::MeasurementScratch & scratch,
     PointType & point_body = inputs.body.points[i];
     PointType & point_world = inputs.world.points[i];
 
-    /* transform to world frame */
+    /* transform to world frame, including exact first-order velocity re-deskew across iEKF iterates */
     V3D p_body(point_body.x, point_body.y, point_body.z);
     V3D p_global(s.rot * (s.offset_R_L_I * p_body + s.offset_T_L_I) + s.pos);
+    if (redeskew_velocity && scan_duration > 0.0) {
+      const double t_pt = std::clamp(static_cast<double>(point_body.curvature) * 1e-3, 0.0, scan_duration);
+      p_global += (t_pt - scan_duration) * delta_vel;
+    }
     point_world.x = p_global(0);
     point_world.y = p_global(1);
     point_world.z = p_global(2);
@@ -597,6 +605,7 @@ void readPriorPose(MeasurementClusters & clusters, const state_ikfom & state)
   if (clusters.prior_pose_read)
     return;
   clusters.prior_pos = state.pos;
+  clusters.prior_vel = state.vel;
   clusters.prior_to_body = state.rot.toRotationMatrix().transpose();
   clusters.prior_pose_read = true;
 }
@@ -910,7 +919,11 @@ void fillClusterRows(const MeasurementScratch & scratch,
     const lio_slam_core::ClusterPlaneUncertainty & plane = clusters.planes[row.cluster];
     row.h = data.h_x.template block<1, Dim>(static_cast<Eigen::Index>(r), 0).transpose();
     row.residual = data.h(static_cast<Eigen::Index>(r));
-    row.point = rot * (ray + lidar_pos) + pos;
+    const double clamped_time = duration > 0.0 ? std::clamp(row.time, 0.0, duration) : 0.0;
+    const V3D vel_inc = (deskew != nullptr && duration > 0.0)
+                          ? V3D((clamped_time - duration) * (vel - clusters.prior_vel))
+                          : V3D(V3D::Zero());
+    row.point = rot * (ray + lidar_pos) + pos + vel_inc;
     // A fit is oriented by its own intercept, so two fits of one surface can face opposite ways. The cluster's
     // plane error enters every row of the cluster along the cluster's normal: a row facing the other way is
     // turned to it, residual and Jacobian together.
@@ -919,10 +932,9 @@ void fillClusterRows(const MeasurementScratch & scratch,
       row.residual = -row.residual;
     }
     const V3D normal = row.h.template head<3>();
-    const double clamped_time = duration > 0.0 ? std::clamp(row.time, 0.0, duration) : 0.0;
     const V3D delta_p_world = (world_disp != nullptr && raw_point < world_disp->size())
-                                ? (*world_disp)[raw_point]
-                                : (clamped_time - duration) * vel;
+                                ? V3D((*world_disp)[raw_point] + vel_inc)
+                                : V3D((clamped_time - duration) * vel);
     if (delta_p_world.isZero(0.0)) {
       row.opticalLever = Eigen::Vector3d(row.h.template segment<3>(3));
     } else {
@@ -1190,15 +1202,20 @@ void populatePoseKeyframesAndCalibration(const FrontendParams & params,
                              slots,
                              clusters.keyframes);
     }
-    if (calibration)
+    if (calibration) {
       readCalibrationSensitivity(borrowed_calibration ? clusters.companion : nullptr,
                                  clusters.scan_transition,
                                  clusters.has_pre_theta ? &clusters.pre_theta : nullptr,
                                  slots,
                                  params.fe_calibration_ledger,
                                  clusters.keyframes);
-    else
+      if (clusters.passive_calibration_ledger_gain && clusters.keyframes.thetaCov.rows() == kConsiderThetaCols &&
+          clusters.keyframes.thetaCov.cols() == kConsiderThetaCols) {
+        clusters.keyframes.thetaCov.setZero();
+      }
+    } else {
       clusters.keyframes.thetaCov.resize(0, 0);
+    }
     prepareOneShotPreEpochDecoupling(
       clusters.companion, slots, calibration && params.fe_calibration_ledger.present, clusters.keyframes);
     clusters.covariance_slots = slots;
@@ -1440,7 +1457,16 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
   Eigen::Matrix<double, 6, 6> gate_P6 = Eigen::Matrix<double, 6, 6>::Zero();
   const bool gate_on = gatePrior(telemetry_, params_, inputs, gate_P6);
   prepareIdentities(scratch_, inputs);
-  matchPoints(scratch_, params_, inputs, state, searching, gate_on, gate_P6);
+  matchPoints(scratch_,
+              params_,
+              inputs,
+              state,
+              searching,
+              gate_on,
+              gate_P6,
+              clusters_.prior_vel,
+              inputs.scan_deskew.duration,
+              clusters_.keyframes.deskew != nullptr);
   applyGate(scratch_, telemetry_, params_, inputs, gate_on);
   // P0-02 / NEW-P1-03: drop unanchored non-prior self-map correspondences BEFORE holdCommittedRows / compactRows
   // when a companion is borrowed, so effct_feat_num, observability metrics, and CommittedWitness never count rows

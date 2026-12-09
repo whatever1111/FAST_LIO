@@ -358,6 +358,8 @@ public:
                                        const cov & qd_step,
                                        const cov & transition = cov::Identity());
   const CalibrationHistory * calibrationHistory() const { return calibration_known_ ? &calibration_history_ : nullptr; }
+  void setPassiveCalibrationLedgerGain(bool enable) noexcept { passive_calibration_ledger_gain_ = enable; }
+  bool passiveCalibrationLedgerGain() const noexcept { return passive_calibration_ledger_gain_; }
 
   void apply_linear_state_transform(const cov & F,
                                     const cov & Q_ext,
@@ -450,6 +452,7 @@ private:
   scalar_type xi_scale_ = scalar_type(1), marked_xi_scale_ = scalar_type(1);
   bool reset_live_decouple_pending_ = false, marked_reset_live_decouple_pending_ = false;
   bool reset_live_decoupled_since_take_ = false, marked_reset_live_decoupled_since_take_ = false;
+  bool passive_calibration_ledger_gain_ = false, marked_passive_calibration_ledger_gain_ = false;
 
 public:
   void update_simple(const dyn_state_jac_ref & H,

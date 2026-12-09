@@ -2248,3 +2248,275 @@ TEST(ScanDeskewSplit, OptimalClusteredGammaDominatesAdversarialWalkingFactorGram
               pLegacy.block<2, 2>(kGravIdx, kGravIdx).trace() / pUnsplit.block<2, 2>(kGravIdx, kGravIdx).trace()});
   EXPECT_GT(legacyMaxRatio, 4.0);
 }
+
+// Pillar 5.A mandatory behavioral regression test:
+// Mixed old+new anchor cancellation (25% anchor 0 with P_B0 = 0 + 75% anchor 1 with P_B1 = 4e-3 I_3) combined with
+// propagation-coupled velocity-position covariance (P_vv = 0.08 I_3, P_pv = T P_vv, P_pp_inc = T^2 P_vv + 5e-7 I_3)
+// pushes the unguarded SKF projection spectral radius above 2.5 (> 1.0). Under correspondence gating shift beta = 0.68
+// after iterate 1 moves > 5 cm, pre-5.A (frozen velocity residual, truncated K_x[:,12:15] = 0, unguarded K_SKF)
+// diverges oscillatorily (> 0.7 m). Theorem 5.A (complete K_x[:,12:15], incremental velocity re-deskew, and stack-only
+// Gelfand-2^8 under-relaxed SKF guard) enforces rho(K_x) <= 0.95 < 1.0, monotone iterate contraction, P^+ <= P_gain,
+// and zero global-anchor drift leakage into P_ba.
+TEST(ClusteredUpdate, ClusteredIekfVelocityRedeskewAndUnderRelaxedSkfPreventOscillatoryDivergence)
+{
+  constexpr double kScanDt = 0.10;
+  constexpr double kShiftThresh = 0.05;
+  constexpr double kBetaShift = 0.68;
+
+  const Eigen::Matrix3d pLoop = 4.0e-3 * Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d pVv = 0.08 * Eigen::Matrix3d::Identity();
+  const Eigen::Matrix3d pPv = kScanDt * pVv;
+  const Eigen::Matrix3d pPp = pLoop + (kScanDt * kScanDt) * pVv + 5.0e-7 * Eigen::Matrix3d::Identity();
+
+  Cov pPrior = Cov::Zero();
+  pPrior.block<3, 3>(0, 0) = pPp;
+  pPrior.block<3, 3>(0, 12) = pPv;
+  pPrior.block<3, 3>(12, 0) = pPv.transpose();
+  pPrior.block<3, 3>(3, 3) = 2.0e-6 * Eigen::Matrix3d::Identity();
+  pPrior.block<3, 3>(6, 6) = 1.0e-5 * Eigen::Matrix3d::Identity();
+  pPrior.block<3, 3>(9, 9) = 1.0e-5 * Eigen::Matrix3d::Identity();
+  pPrior.block<3, 3>(12, 12) = pVv;
+  pPrior.block<3, 3>(15, 15) = 1.0e-6 * Eigen::Matrix3d::Identity();
+  pPrior.block<3, 3>(18, 18) = 1.0e-5 * Eigen::Matrix3d::Identity();
+  pPrior.block<2, 2>(21, 21) = 1.0e-7 * Eigen::Matrix2d::Identity();
+
+  // Verify the full 35x35 joint prior [live(23), anchor0(6), anchor1(6)] is PSD before running.
+  Eigen::Matrix<double, 35, 35> pJoint = Eigen::Matrix<double, 35, 35>::Zero();
+  pJoint.topLeftCorner<23, 23>() = pPrior;
+  pJoint.block<3, 3>(29, 29) = pLoop;
+  pJoint.block<3, 3>(0, 29) = pLoop;
+  pJoint.block<3, 3>(29, 0) = pLoop;
+  const double minJointEig =
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 35, 35>>(pJoint).eigenvalues().minCoeff();
+  ASSERT_GE(minJointEig, -1e-18);
+
+  std::vector<lio_slam_core::ClusterPlaneUncertainty> planes(6);
+  const std::array<Eigen::Vector3d, 6> normals = {Eigen::Vector3d::UnitX(),
+                                                  -Eigen::Vector3d::UnitX(),
+                                                  Eigen::Vector3d::UnitY(),
+                                                  -Eigen::Vector3d::UnitY(),
+                                                  Eigen::Vector3d::UnitZ(),
+                                                  -Eigen::Vector3d::UnitZ()};
+  for (std::size_t c = 0; c < 6; ++c) {
+    planes[c].normal = normals[c];
+    planes[c].center = 3.0 * normals[c];
+    Eigen::Vector3d axis =
+      std::abs(normals[c].z()) < 0.9 ? Eigen::Vector3d(0.0, 0.0, 1.0) : Eigen::Vector3d(1.0, 0.0, 0.0);
+    planes[c].e1 = (axis - axis.dot(normals[c]) * normals[c]).normalized();
+    planes[c].e2 = normals[c].cross(planes[c].e1);
+  }
+
+  // True state is at p* = 0, v* = 0, R* = I; propagated prior starts offset so iterate 0 steps > 5 cm.
+  const Eigen::Vector3d priorPos(-0.085, 0.048, -0.032);
+  const Eigen::Vector3d priorVel(-0.85, 0.48, -0.32);
+
+  struct RawSample
+  {
+    std::size_t cluster = 0;
+    std::uint16_t slot = 0;
+    double time = 0.0;
+    Eigen::Vector3d bodyPoint = Eigen::Vector3d::Zero();
+  };
+  std::vector<RawSample> samples(24);
+  for (int i = 0; i < 24; ++i) {
+    const std::size_t c = static_cast<std::size_t>(i % 6);
+    const int grp = i / 6;  // grp == 0 -> anchor 0 (25%), grp in {1,2,3} -> anchor 1 (75%)
+    const double s1 = (grp % 2 == 0) ? -0.8 : 0.8;
+    const double s2 = (grp < 2) ? -0.6 : 0.6;
+    const Eigen::Vector3d trueWorld = planes[c].center + s1 * planes[c].e1 + s2 * planes[c].e2;
+    const double tPt = 0.005 + (0.090 * i) / 23.0;
+    // UndistortPcl deskews once before the iEKF loop using propagated prior (priorPos, priorVel):
+    // p_body(prior) = trueWorld - priorPos - (tPt - T) * priorVel.
+    samples[static_cast<std::size_t>(i)] = RawSample{
+      c, static_cast<std::uint16_t>(grp == 0 ? 0 : 1), tPt, trueWorld - priorPos - (tPt - kScanDt) * priorVel};
+  }
+
+  struct IekfContext
+  {
+    lio_slam_core::ClusterWoodburySolver<6> solver{32, 8, 1};
+    const std::vector<lio_slam_core::ClusterPlaneUncertainty> * planes = nullptr;
+    const std::vector<RawSample> * samples = nullptr;
+    Eigen::Vector3d priorPos = Eigen::Vector3d::Zero();
+    Eigen::Vector3d priorVel = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d pLoop = Eigen::Matrix3d::Zero();
+    lio_slam_core::LidarDeskewUpdate scan;
+    lio_slam_core::HitKeyframePrior prior;
+    std::vector<lio_slam_core::ClusterLidarRow<6>> rows;
+    std::vector<Eigen::Vector3d> iterPos;
+  } ctx;
+  ctx.planes = &planes;
+  ctx.samples = &samples;
+  ctx.priorPos = priorPos;
+  ctx.priorVel = priorVel;
+  ctx.pLoop = pLoop;
+  ctx.scan.duration = kScanDt;
+  ctx.scan.auto_deskew_gamma = true;
+  ctx.scan.gyro_psd = 2.85e-7;
+  ctx.scan.accel_psd = 2.30e-5;
+  ctx.scan.process.setZero();
+  ctx.prior.deskew = &ctx.scan;
+  ctx.prior.prepareAnchorBlocks(23, 12);
+  ctx.prior.gamma.assign(2, fast_lio::fe::Matrix6d::Identity());
+  ctx.prior.liveAnchor.setZero();
+  ctx.prior.anchor.setZero();
+  ctx.prior.liveAnchor.block<3, 3>(0, 6) = pLoop;
+  ctx.prior.anchor.block<3, 3>(6, 6) = pLoop;
+
+  Filter kf;
+  state_ikfom xInit = kf.get_x();
+  xInit.pos = priorPos;
+  xInit.vel = priorVel;
+  xInit.rot = SO3(Eigen::Matrix3d::Identity());
+  xInit.offset_R_L_I = SO3(Eigen::Matrix3d::Identity());
+  xInit.offset_T_L_I = Eigen::Vector3d::Zero();
+  kf.change_x(xInit);
+  kf.change_P(pPrior);
+  kf.restartLinearSteps();
+  kf.restartUpdateTransition();
+
+  // Zero convergence threshold forces all 4 iEKF iterations to execute so iterate decay is measured directly.
+  std::array<double, 23> zeroEps{};
+  zeroEps.fill(0.0);
+  kf.init_dyn_share_context(
+    get_f,
+    df_dx,
+    df_dw,
+    [](void * ptr, state_ikfom & s, esekfom::dyn_share_datastruct<double> & data) {
+      auto & c = *static_cast<IekfContext *>(ptr);
+      c.iterPos.push_back(Eigen::Vector3d(s.pos));
+      const Eigen::Matrix3d rot = s.rot.toRotationMatrix();
+      const Eigen::Vector3d pos(s.pos);
+      const Eigen::Vector3d vel(s.vel);
+      const bool shifted = (pos - c.priorPos).norm() > kShiftThresh;
+      const double gateKeep = shifted ? (1.0 - kBetaShift) : 1.0;
+
+      c.rows.resize(c.samples->size());
+      for (std::size_t i = 0; i < c.samples->size(); ++i) {
+        const RawSample & smp = (*c.samples)[i];
+        const auto & pl = (*c.planes)[smp.cluster];
+        const Eigen::Vector3d velInc = (smp.time - kScanDt) * (vel - c.priorVel);
+        const Eigen::Vector3d pWorld = rot * smp.bodyPoint + pos + velInc;
+        auto & r = c.rows[i];
+        r.cluster = smp.cluster;
+        r.slot = smp.slot;
+        r.time = smp.time;
+        r.point = pWorld;
+        r.h.head<3>() = pl.normal;
+        r.h.tail<3>() = smp.bodyPoint.cross(rot.transpose() * pl.normal);
+        r.opticalLever = r.h.tail<3>();
+        // MAD/innovation gate shift after > 5 cm move attenuates residual slope by (1 - beta).
+        r.residual = -gateKeep * pl.normal.dot(pWorld - pl.center);
+        r.diagonalVariance = 2.5e-4;
+      }
+      auto & eq = c.solver.solve(c.rows, *c.planes);
+      const auto score = c.solver.deskewScore(c.rows, kScanDt, c.scan.gyro_psd, c.scan.accel_psd);
+      c.scan.velocity.topRows<6>() = score.velocity;
+      c.scan.shared.topLeftCorner<6, 6>() = score.noise;
+      c.scan.tail_shared.topLeftCorner<6, 6>() = score.tail_noise;
+      c.scan.independent.setZero();
+      c.scan.has_shared = !score.noise.isZero(0.0);
+      data.pose_equations = &eq;
+      data.keyframes = &c.prior;
+      data.valid = true;
+    },
+    &ctx,
+    3,
+    zeroEps.data());
+
+  // Verify pre-5.A control (frozen velocity residual, truncated K_x[:,12:15]=0, unguarded K_SKF) diverges > 0.7 m.
+  double unguardedDisplacement = 0.0;
+  {
+    state_ikfom s0 = xInit;
+    esekfom::dyn_share_datastruct<double> d0;
+    ctx.iterPos.clear();
+    // Evaluate once at prior to obtain baseline normal equations & unguarded SKF gain.
+    const Eigen::Matrix3d rot0 = Eigen::Matrix3d::Identity();
+    ctx.rows.resize(samples.size());
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+      const auto & smp = samples[i];
+      const auto & pl = planes[smp.cluster];
+      const Eigen::Vector3d pWorld = rot0 * smp.bodyPoint + priorPos;
+      auto & r = ctx.rows[i];
+      r.cluster = smp.cluster;
+      r.slot = smp.slot;
+      r.time = smp.time;
+      r.point = pWorld;
+      r.h.head<3>() = pl.normal;
+      r.h.tail<3>() = smp.bodyPoint.cross(pl.normal);
+      r.opticalLever = r.h.tail<3>();
+      r.residual = -pl.normal.dot(pWorld - pl.center);
+      r.diagonalVariance = 2.5e-4;
+    }
+    const auto & eq0 = ctx.solver.solve(ctx.rows, planes);
+    const auto score0 = ctx.solver.deskewScore(ctx.rows, kScanDt, ctx.scan.gyro_psd, ctx.scan.accel_psd);
+    ctx.scan.velocity.topRows<6>() = score0.velocity;
+    ctx.scan.shared.topLeftCorner<6, 6>() = score0.noise;
+    ctx.scan.deskew_gamma = 1.0;
+    lio_slam_core::CollectiveSkfUpdate<6, 23> rawUpd;
+    const Cov ident23 = Cov::Identity();
+    lio_slam_core::solveCollectiveGain(pPrior, ctx.prior, eq0, ident23, nullptr, rawUpd);
+    const auto stat0 = lio_slam_core::whitenLidarStatistic(eq0);
+    const Eigen::Matrix<double, 6, 6> m6Raw =
+      stat0.modes * rawUpd.gain.topRows<6>() + rawUpd.velocityRows * rawUpd.gain.middleRows<3>(12);
+    const double rhoRaw = Eigen::EigenSolver<Eigen::Matrix<double, 6, 6>>(m6Raw).eigenvalues().cwiseAbs().maxCoeff();
+    ASSERT_GT(rhoRaw, 2.0);
+    Cov kxTrunc = Cov::Zero();
+    kxTrunc.leftCols<6>() = rawUpd.kActive;  // missing velocity cols 12..14!
+    Eigen::Matrix<double, 23, 1> dx = Eigen::Matrix<double, 23, 1>::Zero();
+    for (int it = 0; it < 4; ++it) {
+      const bool sh = dx.head<3>().norm() > kShiftThresh;
+      const double gk = sh ? (1.0 - kBetaShift) : 1.0;
+      const Eigen::Matrix<double, 6, 1> zFrozen = gk * (stat0.z - stat0.modes * dx.head<6>());
+      dx = rawUpd.gain * zFrozen + kxTrunc * dx;
+    }
+    unguardedDisplacement = dx.head<3>().norm();
+    EXPECT_GT(unguardedDisplacement, 0.70);
+    (void)s0;
+    (void)d0;
+  }
+
+  ctx.iterPos.clear();
+  double solveTime = 0.0;
+  Filter::UpdateDiagnostics diag;
+  kf.updateLidarScan(1.0, solveTime, &diag, ctx.scan, xInit);
+  ASSERT_EQ(ctx.iterPos.size(), 4u);
+  ctx.iterPos.push_back(Eigen::Vector3d(kf.get_x().pos));
+
+  // 1. Reconstruct K_x from final clusteredPoseUpdate() and verify take_clustered_gain populated cols 12..14
+  //    (via exact match with diagnostics.correction_projection_row_norm) and rho(K_x) <= 0.950001 < 1.0.
+  const auto & lu = kf.clusteredPoseUpdate();
+  EXPECT_GT(lu.velocityRows.norm(), 1.0);
+  Cov kxActual = Cov::Zero();
+  kxActual.leftCols<6>() = lu.kActive;
+  kxActual.middleCols<3>(12).noalias() = lu.gain * lu.velocityRows;
+  for (int row = 0; row < 23; ++row) {
+    EXPECT_NEAR(diag.correction_projection_row_norm(row), kxActual.row(row).norm(), 1e-13) << "row=" << row;
+  }
+  const double rhoKx = Eigen::EigenSolver<Cov>(kxActual).eigenvalues().cwiseAbs().maxCoeff();
+  EXPECT_LE(rhoKx, 0.950001);
+  EXPECT_GT(rhoKx, 0.85);
+
+  // 2. Iterate step norms decrease monotonically with ||dpos_3|| < 0.25 * ||dpos_0|| (zero runaway).
+  const double step0 = (ctx.iterPos[1] - ctx.iterPos[0]).norm();
+  const double step1 = (ctx.iterPos[2] - ctx.iterPos[1]).norm();
+  const double step2 = (ctx.iterPos[3] - ctx.iterPos[2]).norm();
+  const double step3 = (ctx.iterPos[4] - ctx.iterPos[3]).norm();
+  EXPECT_GT(step0, kShiftThresh);
+  EXPECT_LT(step1, step0);
+  EXPECT_LT(step2, step1);
+  EXPECT_LT(step3, step2);
+  EXPECT_LT(step3, 0.25 * step0);
+  EXPECT_LT((Eigen::Vector3d(kf.get_x().pos) - priorPos).norm(), 0.20);
+
+  // 3. Posterior covariance satisfies P^+ <= P_gain and P_ba^+ <= P_ba^- (zero global-anchor drift leakage).
+  const double gamma =
+    (std::isfinite(ctx.scan.deskew_gamma) && ctx.scan.deskew_gamma > 0.0) ? ctx.scan.deskew_gamma : 1.0;
+  const Cov pGain = pPrior + gamma * ctx.scan.process;
+  const Cov pPost = kf.get_P();
+  const double minDiffEig =
+    Eigen::SelfAdjointEigenSolver<Cov>(0.5 * ((pGain - pPost) + (pGain - pPost).transpose())).eigenvalues().minCoeff();
+  EXPECT_GE(minDiffEig, -1e-14);
+  for (int ax = 0; ax < 3; ++ax) {
+    EXPECT_LE(pPost(18 + ax, 18 + ax), pPrior(18 + ax, 18 + ax) + 1e-18) << "ba axis=" << ax;
+  }
+}

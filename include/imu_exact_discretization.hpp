@@ -97,6 +97,7 @@ struct ExactWindowStep
   Eigen::Matrix<double, 6, 3> f_wbg = Eigen::Matrix<double, 6, 3>::Zero();
   Eigen::Matrix<double, 6, 6> f_wn = Eigen::Matrix<double, 6, 6>::Zero();
   Eigen::Matrix<double, 6, 6> q_ww = Eigen::Matrix<double, 6, 6>::Zero();
+  Eigen::Matrix<double, 6, 3> q_wr = Eigen::Matrix<double, 6, 3>::Zero();
 };
 
 /// How a gap step's rate w(x) depends on the error state, over which its transition differentiates it: the attitude's
@@ -374,7 +375,8 @@ inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
                                               const ImuContinuousPsd & psd,
                                               const Eigen::Matrix3d & window_rotation,
                                               const Eigen::Matrix3d & window_bias_integral,
-                                              const Eigen::Matrix<double, 6, 3> & gyro_bias_map)
+                                              const Eigen::Matrix<double, 6, 3> & gyro_bias_map,
+                                              double window_duration = 0.0)
 {
   using namespace imu_step_detail;
   const Eigen::Vector3d & f = in.specific_force;
@@ -409,6 +411,7 @@ inline ExactWindowStep computeExactWindowStep(const ImuStepInput & in,
     Eigen::Matrix<double, 6, 1> density;
     density << psd.b_gyr, psd.b_acc;
     out.q_ww.noalias() += walk * (weight * (density.asDiagonal() * walk.transpose()));
+    out.q_wr.noalias() += walk.leftCols<3>() * ((-weight * (window_duration + tau)) * psd.b_gyr.asDiagonal());
   }
   out.q_ww = (0.5 * (out.q_ww + out.q_ww.transpose())).eval();
   return out;

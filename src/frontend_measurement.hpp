@@ -163,12 +163,15 @@ inline constexpr int kPoseAndExtrinsicDim = 12;
 /// What a point's row takes from the point's neighbours alone: the voxel of their fit's centre, by its key and
 /// by its number among the voxels of the same search, the keyframe the row is attached to and whether a
 /// neighbour is of this session's map and of no keyframe. It holds from the search that found the neighbours to
-/// the next one, within one loan of the companion: read_under names both.
+/// the next one, within one loan of the companion. read_under names the search the key and the voxel's number
+/// were read under, keyframe_under the one slot and unanchored were: the keyframe is read first, when the
+/// evaluation drops the rows no keyframe holds, and the voxel only for the rows that remain.
 struct RowAttachment
 {
   lio_slam_core::VoxelClusterKey key;
   std::uint32_t voxel = 0;
   std::uint64_t read_under = 0;
+  std::uint64_t keyframe_under = 0;
   std::uint16_t slot = lio_slam_core::kNoAnchorSlot;
   bool unanchored = false;
 };
@@ -237,6 +240,17 @@ struct MeasurementClusters
   // The attitude the last evaluation's rows were linearised at.
   Eigen::Quaterniond linearization_rot = Eigen::Quaterniond::Identity();
 };
+
+/// The keyframe the row of scan point `point` is attached to, as the borrowed companion numbers its keyframes: the
+/// one that wrote the nearest of the map points its plane is fitted to that a keyframe holds; kNoAnchorSlot when
+/// every one of them is of the prior map. Every point of the fit moves the plane, so one that is neither of the
+/// prior map nor held by a keyframe sets unanchored, whichever keyframe the row is attached to; without map point
+/// identities every row is unanchored. Neighbours of one write share a verdict and are looked up once. Reads
+/// scratch's identity status and, with identities, the point's neighbour identities.
+std::uint16_t rowKeyframe(const MeasurementScratch & scratch,
+                          std::uint32_t point,
+                          const lio_slam_core::fe_export_v2::FixedMapSkfCompanion * companion,
+                          bool & unanchored);
 
 /// The hit keyframes' share of HitKeyframePrior::gaugeAnchorTheta, read once per frame: with up the gravity state's
 /// up in the odometry frame and a_r the anchorTheta rows of keyframe r (attitude in the odometry frame),

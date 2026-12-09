@@ -796,11 +796,8 @@ lio_slam_core::ClusterPlaneUncertainty clusterPlane(const PlaneFitEigen & fit,
     fit.center, static_cast<std::size_t>(fit.count), {fit.lambda0, fit.lambda1, fit.lambda2}, axes, noise);
 }
 
-// The keyframe a row is attached to, as the borrowed companion numbers its keyframes: the one that wrote the
-// nearest of the map points its plane is fitted to that a keyframe holds; kNoAnchorSlot when every one of them
-// is of the prior map. Every point of the fit moves the plane, so one that is neither of the prior map nor held
-// by a keyframe sets unanchored, whichever keyframe the row is attached to. Neighbours of one write share a
-// verdict and are looked up once.
+}  // namespace
+
 std::uint16_t rowKeyframe(const MeasurementScratch & scratch,
                           std::uint32_t point,
                           const fe::FixedMapSkfCompanion * companion,
@@ -834,6 +831,48 @@ std::uint16_t rowKeyframe(const MeasurementScratch & scratch,
   return slot;
 }
 
+namespace
+{
+// rowKeyframe's verdict for a point, read once per search. It depends on the point's neighbours, the identity
+// status and the borrowed companion; the neighbours are found anew only by a search, and the companion is not
+// replaced, while epoch stands (a search, a new scan and a new loan each start another). Without identities the
+// verdict is rowKeyframe's "unanchored" and no stamp is kept, so the next evaluation with identities reads afresh.
+void readRowKeyframe(const MeasurementScratch & scratch,
+                     std::uint32_t point,
+                     const fe::FixedMapSkfCompanion * companion,
+                     std::uint64_t epoch,
+                     RowAttachment & attachment)
+{
+  const bool identified = scratch.identity_status == MapIdentityStatus::kOk;
+  if (identified && attachment.keyframe_under == epoch)
+    return;
+  attachment.unanchored = false;
+  attachment.slot = rowKeyframe(scratch, point, companion, attachment.unanchored);
+  attachment.keyframe_under = identified ? epoch : 0;  // epochs start at 1: 0 is never the current one
+}
+
+// With a companion borrowed, a selected point whose fit has a point of this session's map that no keyframe holds
+// cannot enter the clustered solver. It is dropped before the rows are held and compacted, so the effective rows,
+// the observability metrics and the committed witness never count it. Each point reads and writes only its own
+// entries and the verdict is an integer, so the threads share nothing and the result is the serial one; only a
+// search, where every selected point is read anew, is worth a team.
+void dropUnanchoredRows(MeasurementScratch & scratch, MeasurementClusters & clusters, int point_count, bool searching)
+{
+#ifdef MP_EN
+#pragma omp parallel for schedule(static) if (searching)
+#else
+  (void)searching;
+#endif
+  for (int i = 0; i < point_count; ++i) {
+    if (!scratch.point_selected_surf[i])
+      continue;
+    RowAttachment & attachment = clusters.attachments[static_cast<std::size_t>(i)];
+    readRowKeyframe(scratch, static_cast<std::uint32_t>(i), clusters.companion, clusters.attachment_epoch, attachment);
+    if (attachment.unanchored)
+      scratch.point_selected_surf[i] = 0;
+  }
+}
+
 // The filter's rows as the clustered solver takes them. A row's variance is its ray's: the stated range and
 // angle noise at the row's range and incidence, the extrinsic's translation sigma and the roughness of its
 // cluster's plane. The ray starts at the lidar; the incidence is against the row's own plane.
@@ -859,8 +898,7 @@ void fillClusterRows(const MeasurementScratch & scratch,
     if (attachment.read_under == clusters.attachment_epoch)
       continue;
     attachment.key = lio_slam_core::voxelClusterKeyFromPoint(scratch.plane_cache[point].eigen()->center);
-    attachment.unanchored = false;
-    attachment.slot = rowKeyframe(scratch, point, companion, attachment.unanchored);
+    readRowKeyframe(scratch, point, companion, clusters.attachment_epoch, attachment);
   }
   // The clusters, numbered as their first rows come; each one's plane is the fit of its first row. A voxel is
   // looked up by its key once in a search and by its number from then on.
@@ -1502,19 +1540,8 @@ void fast_lio::FrontendMeasurement::evaluate(state_ikfom & state,
               inputs.scan_deskew.duration,
               clusters_.keyframes.deskew != nullptr);
   applyGate(scratch_, telemetry_, params_, inputs, gate_on);
-  // P0-02 / NEW-P1-03: drop unanchored non-prior self-map correspondences BEFORE holdCommittedRows / compactRows
-  // when a companion is borrowed, so effct_feat_num, observability metrics, and CommittedWitness never count rows
-  // that cannot legally enter the clustered solver.
-  if (!params_.extrinsic_est_en && clusters_.companion != nullptr) {
-    for (int i = 0; i < inputs.point_count; ++i) {
-      if (!scratch_.point_selected_surf[i])
-        continue;
-      bool unanchored = false;
-      (void)rowKeyframe(scratch_, static_cast<std::uint32_t>(i), clusters_.companion, unanchored);
-      if (unanchored)
-        scratch_.point_selected_surf[i] = 0;
-    }
-  }
+  if (!params_.extrinsic_est_en && clusters_.companion != nullptr)
+    dropUnanchoredRows(scratch_, clusters_, inputs.point_count, searching);
   holdCommittedRows(scratch_);
   compactRows(scratch_, telemetry_, inputs, outputs);
 

@@ -27,6 +27,49 @@
 #include "plane_fit.hpp"
 #include "scan_coherent_pose_noise.hpp"
 
+namespace
+{
+// A companion that carries the 13 calibration columns the filter considers: the lidar extrinsic, the head's time
+// offset and the wheel extrinsic.
+lio_slam_core::fe_export_v2::CompanionConfig considerCompanionConfig()
+{
+  namespace fe = lio_slam_core::fe_export_v2;
+  fe::CompanionConfig cfg;
+  cfg.mapInsertionMode = fe::MapInsertionPoseMode::kMainFilterPose;
+  cfg.keyframeConfig = fe::B2CappedConfig::schemeBeta();
+  cfg.clockDomain = "steady";
+  cfg.clockEpoch = 1;
+  cfg.thetaCols = esekfom::esekf<state_ikfom, 12, input_ikfom>::kConsiderThetaCols;
+  cfg.bodyFrameAttitudeError = true;
+  cfg.liveSourcesWitnessed = true;
+  fe::ThetaColumnGroup extGrp;
+  extGrp.kind = fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic;
+  extGrp.headIndex = 1;
+  extGrp.colOffset = 0;
+  extGrp.colDim = 6;
+  extGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(extGrp.kind);
+  extGrp.relationship = fe::SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(extGrp);
+  fe::ThetaColumnGroup tauGrp;
+  tauGrp.kind = fe::ThetaGroupKind::kHeadTimeOffset;
+  tauGrp.headIndex = 1;
+  tauGrp.colOffset = 6;
+  tauGrp.colDim = 1;
+  tauGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(tauGrp.kind);
+  tauGrp.relationship = fe::SourceRelationship::kKnown;
+  cfg.thetaLayout.push_back(tauGrp);
+  fe::ThetaColumnGroup wheelGrp;
+  wheelGrp.kind = fe::ThetaGroupKind::kWheelRigidExtrinsic;
+  wheelGrp.headIndex = 0;
+  wheelGrp.colOffset = 7;
+  wheelGrp.colDim = 6;
+  wheelGrp.calibrationRef = fe::makeUnitWheelCalibrationRef();
+  wheelGrp.relationship = fe::SourceRelationship::kProvenIndependent;
+  cfg.thetaLayout.push_back(wheelGrp);
+  return cfg;
+}
+}  // namespace
+
 #if defined(__GLIBC__)
 // Eigen 3.3 may call malloc directly. Count the test thread's actual heap
 // acquisitions, including C++ allocation, only inside the warmed operations.
@@ -105,38 +148,7 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated)
   double eps[23];
   std::fill(std::begin(eps), std::end(eps), 1e-3);
 
-  fe::CompanionConfig cfg;
-  cfg.mapInsertionMode = fe::MapInsertionPoseMode::kMainFilterPose;
-  cfg.keyframeConfig = fe::B2CappedConfig::schemeBeta();
-  cfg.clockDomain = "steady";
-  cfg.clockEpoch = 1;
-  cfg.thetaCols = Filter::kConsiderThetaCols;
-  cfg.bodyFrameAttitudeError = true;
-  cfg.liveSourcesWitnessed = true;
-  fe::ThetaColumnGroup extGrp;
-  extGrp.kind = fe::ThetaGroupKind::kPrimaryLidarImuExtrinsic;
-  extGrp.headIndex = 1;
-  extGrp.colOffset = 0;
-  extGrp.colDim = 6;
-  extGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(extGrp.kind);
-  extGrp.relationship = fe::SourceRelationship::kKnown;
-  cfg.thetaLayout.push_back(extGrp);
-  fe::ThetaColumnGroup tauGrp;
-  tauGrp.kind = fe::ThetaGroupKind::kHeadTimeOffset;
-  tauGrp.headIndex = 1;
-  tauGrp.colOffset = 6;
-  tauGrp.colDim = 1;
-  tauGrp.calibrationRef = fe::makeUnconfiguredLidarCalibrationRef(tauGrp.kind);
-  tauGrp.relationship = fe::SourceRelationship::kKnown;
-  cfg.thetaLayout.push_back(tauGrp);
-  fe::ThetaColumnGroup wheelGrp;
-  wheelGrp.kind = fe::ThetaGroupKind::kWheelRigidExtrinsic;
-  wheelGrp.headIndex = 0;
-  wheelGrp.colOffset = 7;
-  wheelGrp.colDim = 6;
-  wheelGrp.calibrationRef = fe::makeUnitWheelCalibrationRef();
-  wheelGrp.relationship = fe::SourceRelationship::kProvenIndependent;
-  cfg.thetaLayout.push_back(wheelGrp);
+  const fe::CompanionConfig cfg = considerCompanionConfig();
   fe::FixedMapSkfCompanion companion;
 
   Cov p0 = 0.05 * Cov::Identity();
@@ -807,6 +819,308 @@ TEST(FrontendMeasurementDeskew, FootfallShearEntersIndependentNoiseWithoutPollut
   EXPECT_LT(deskew.deskew_gamma, 1.0);
   EXPECT_LT((companion.storage().pLl() - fast_lio::exportLiveBlock(kf->get_P())).cwiseAbs().maxCoeff(), 1e-14);
 #endif
+}
+
+namespace
+{
+namespace fe = lio_slam_core::fe_export_v2;
+
+PointType scanPoint(float x, float y, float z)
+{
+  PointType point{};
+  point.x = x;
+  point.y = y;
+  point.z = z;
+  return point;
+}
+
+// A flat patch 1 m below the sensor over x in [from, to] m and |y| <= 0.3 m, on a 0.1 m grid.
+PointVector flatPatch(int from_dm, int to_dm)
+{
+  PointVector patch;
+  for (int i = from_dm; i <= to_dm; ++i) {
+    for (int j = -3; j <= 3; ++j)
+      patch.push_back(scanPoint(0.1F * static_cast<float>(i), 0.1F * static_cast<float>(j), -1.0F));
+  }
+  return patch;
+}
+
+// The rows of one evaluation: whether it was valid, and the scan points of its rows in row order.
+struct EvaluatedRows
+{
+  bool valid = false;
+  std::vector<std::uint32_t> rows;
+};
+
+bool hasRow(const EvaluatedRows & evaluated, std::uint32_t point)
+{
+  return std::find(evaluated.rows.begin(), evaluated.rows.end(), point) != evaluated.rows.end();
+}
+
+// Each point's keyframe is read once per neighbour search (RowAttachment::keyframe_under), and an evaluation with a
+// companion borrowed drops the selected points that no keyframe of it holds. Whatever is kept between evaluations, an
+// evaluation's rows must be the ones rowKeyframe gives on the neighbours as they stand. A measurement that borrows
+// runs beside a twin that borrows nothing, on the same map, scan and states: the twin's rows are the selection before
+// the drop, and rowKeyframe called directly on the neighbours says which of them the borrowing one keeps and which
+// keyframes they hit.
+//
+// The map holds two flat patches 1 m below the sensor, each written by its own scan: A (scan 1) over x in [0, 2.6] m
+// and B (scan 2) over x in [3.6, 4.4] m. Twelve scan points lie 5 mm above A; moved 1.6 m ahead, the near six stay
+// over A and the far six are carried over B. Two more lie 0.3 m above A and B, too far from the planes to be selected
+// until the sensor is lowered by as much. holdsA has a keyframe for A's write alone, holdsAB one for each write.
+struct KeyframeReads
+{
+  static constexpr std::uint32_t kFar = 6;  // the first of the far six
+  static constexpr std::uint32_t kRaisedOverA = 12;
+  static constexpr std::uint32_t kRaisedOverB = 13;
+  using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
+
+  explicit KeyframeReads(bool identified)
+  {
+    map.set_downsample_param(0.05F);
+    status = fast_lio::enableMapPointIdentity(map, identified);
+    PointVector a = flatPatch(0, 26);
+    PointVector b = flatPatch(36, 44);
+    fast_lio::buildScanMap(map, a, 1);
+    fast_lio::addScanSeed(map, b, 2);
+    generation = *fast_lio::mapGeneration(map);
+    for (const float x : {0.25F, 0.45F, 2.05F, 2.25F}) {
+      for (const float y : {-0.15F, 0.05F, 0.25F})
+        body.push_back(scanPoint(x, y, -0.995F));
+    }
+    body.push_back(scanPoint(1.05F, 0.15F, -0.7F));
+    body.push_back(scanPoint(4.05F, -0.15F, -0.7F));
+    world.resize(body.size());
+    still.grav = S2(V3D(0.0, 0.0, -fast_lio::G_m_s2));
+    ahead = still;
+    ahead.pos.x() = 1.6;
+    lowered = still;
+    lowered.pos.z() = -0.3;
+    initialize(holdsA);
+    slotA = hold(holdsA, 1, Eigen::Vector3d::Zero());
+    initialize(holdsAB);
+    slotsAB = {hold(holdsAB, 1, Eigen::Vector3d::Zero()), hold(holdsAB, 2, Eigen::Vector3d(4.0, 0.0, 0.0))};
+  }
+
+  // Both companions took their keyframes, each write its own.
+  bool ready() const { return initialized && slotsAB[0] != slotsAB[1]; }
+
+  void lend(const fe::FixedMapSkfCompanion * companion)
+  {
+    lent = companion;
+    borrowing.lendKeyframes(companion, fe::LiveStateMatrix::Identity(fe::kLiveUpdateDim, fe::kLiveUpdateDim));
+  }
+
+  void beginScan()
+  {
+    for (fast_lio::FrontendMeasurement * measurement : {&borrowing, &twin}) {
+      measurement->beginScan();
+      EXPECT_TRUE(measurement->prepareScan(body.size(), count));
+      measurement->resizeNormals(body.size());
+      measurement->resizeNeighbours(body.size());
+    }
+  }
+
+  // Both measurements evaluate at `at`, searching or on the last search's neighbours. The borrowing one keeps the
+  // twin's rows rowKeyframe leaves anchored, and its update hits their keyframes. Returns {borrowing, twin}.
+  std::pair<EvaluatedRows, EvaluatedRows> step(const state_ikfom & at, bool search)
+  {
+    const EvaluatedRows borrowed = evaluate(borrowing, at, search);
+    const EvaluatedRows selected = evaluate(twin, at, search);
+    direct.identity_status = borrowing.identityStatus();
+    direct.Nearest_Identities = borrowing.nearestIdentities();
+    EvaluatedRows kept;
+    std::vector<std::uint16_t> slots;
+    for (const std::uint32_t point : selected.rows) {
+      bool unanchored = false;
+      const std::uint16_t slot = fast_lio::rowKeyframe(direct, point, lent, unanchored);
+      if (unanchored)
+        continue;
+      kept.rows.push_back(point);
+      if (slot != lio_slam_core::kNoAnchorSlot)
+        slots.push_back(slot);
+    }
+    std::sort(slots.begin(), slots.end());
+    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    EXPECT_EQ(borrowed.rows, kept.rows);
+    EXPECT_EQ(borrowed.valid, !kept.rows.empty());
+    if (borrowed.valid) {
+      const auto * equations = borrowing.poseEquations();
+      if (equations != nullptr)
+        EXPECT_EQ(equations->hit_slots, slots);
+      else
+        ADD_FAILURE() << "a valid evaluation left no pose equations";
+    }
+    return {borrowed, selected};
+  }
+
+  fast_lio::FrontendParams params{};
+  fast_lio::FrontendMeasurement borrowing{params};
+  fast_lio::FrontendMeasurement twin{params};
+  fast_lio::MeasurementScratch direct;
+  ::MapBackend map;
+  fast_lio::MapIdentityStatus status = fast_lio::MapIdentityStatus::kDisabled;
+  std::uint32_t generation = 0;
+  PointCloudXYZI body, world;
+  int count = 0;
+  state_ikfom still, ahead, lowered;
+  fe::FixedMapSkfCompanion holdsA, holdsAB;
+  std::uint16_t slotA = 0;
+  std::array<std::uint16_t, 2> slotsAB{};
+  const fe::FixedMapSkfCompanion * lent = nullptr;
+
+private:
+  void initialize(fe::FixedMapSkfCompanion & companion)
+  {
+    fe::EndpointSummary endpoint{};
+    endpoint.stamp = fe::ClockStamp{"steady", 1, 100000000LL};
+    endpoint.pOdomBase = Eigen::Vector3d::Zero();
+    endpoint.qOdomBase = Eigen::Quaterniond::Identity();
+    endpoint.construction = fe::EndpointConstruction::kCommittedFeScan;
+    const bool done = companion.initialize(considerCompanionConfig(),
+                                           0.05 * fe::LiveStateMatrix::Identity(fe::kLiveUpdateDim, fe::kLiveUpdateDim),
+                                           fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, Filter::kConsiderThetaCols),
+                                           endpoint,
+                                           poseJacobian,
+                                           Eigen::MatrixXd::Zero(fe::kPoseTangentDim, Filter::kConsiderThetaCols));
+    initialized = initialized && done;
+  }
+
+  // A keyframe for the seed write of `scan`, written at `position`: its slot.
+  std::uint16_t hold(fe::FixedMapSkfCompanion & companion, std::uint64_t scan, const Eigen::Vector3d & position)
+  {
+    fe::MapWriteWitness commit;
+    commit.writeKey = {scan, generation, static_cast<std::uint8_t>(fast_lio::MapPointOrigin::kScanSeed)};
+    commit.scanTimeSec = 0.1 * static_cast<double>(scan);
+    commit.positionOdom = position;
+    commit.rotationOdom = Eigen::Quaterniond::Identity();
+    commit.fWriteClone = poseJacobian;
+    commit.lWriteTheta = Eigen::MatrixXd::Zero(fe::kPoseTangentDim, Filter::kConsiderThetaCols);
+    const fe::MapWriteResult result = companion.onMapWriteCommitted(commit);
+    initialized = initialized && result.decision.action == fe::AnchorAction::kCreateNewAnchor;
+    return result.decision.anchorSlot;
+  }
+
+  EvaluatedRows evaluate(fast_lio::FrontendMeasurement & measurement, const state_ikfom & at, bool search)
+  {
+    state_ikfom state = at;
+    int effective = 0;
+    int iterations = 0;
+    int dumpIteration = 0;
+    double meanResidual = 0.0;
+    esekfom::dyn_share_datastruct<double> data;
+    data.valid = true;
+    data.converge = search;
+    measurement.evaluate(state,
+                         data,
+                         {prior, map, body, world, count, 0.0, 0.0, false, deskew},
+                         {effective, iterations, meanResidual, false, dumpIteration, dump, dump});
+    EvaluatedRows out;
+    out.valid = data.valid;
+    const PointCloudXYZI & rows = measurement.effectCloud();
+    EXPECT_EQ(rows.size(), static_cast<std::size_t>(std::max(effective, 0)));
+    for (const PointType & row : rows.points) {
+      std::uint32_t point = 0;
+      while (point < body.size() && !(body[point].x == row.x && body[point].y == row.y && body[point].z == row.z))
+        ++point;
+      out.rows.push_back(point);
+    }
+    return out;
+  }
+
+  const fe::Row6xLiveMatrix poseJacobian = fast_lio::exportPoseJacobian(Eigen::Quaterniond::Identity());
+  const fast_lio::PriorCovariance prior = 1e-3 * fast_lio::PriorCovariance::Identity();
+  const fast_lio::ScanDeskewSummary deskew{};
+  std::ofstream dump;
+  bool initialized = true;
+};
+}  // namespace
+
+// (i) A row read at a search stands on the evaluations without one, and a search that carries its point over a write
+// the companion does not hold drops it.
+TEST(FrontendMeasurementKeyframeReads, ARowIsKeptUntilASearchMovesItsNeighboursOffTheHeldWrite)
+{
+  KeyframeReads reads(true);
+  ASSERT_EQ(reads.status, fast_lio::MapIdentityStatus::kOk);
+  ASSERT_TRUE(reads.ready());
+  reads.lend(&reads.holdsA);
+  reads.beginScan();
+  const auto searched = reads.step(reads.still, true);
+  state_ikfom nudged = reads.still;
+  nudged.pos.z() = 0.002;
+  const auto iterated = reads.step(nudged, false);
+  const auto moved = reads.step(reads.ahead, true);
+  EXPECT_EQ(searched.first.rows.size(), 12U);
+  EXPECT_TRUE(hasRow(searched.first, KeyframeReads::kFar));
+  EXPECT_EQ(iterated.first.rows, searched.first.rows);
+  EXPECT_TRUE(hasRow(moved.second, KeyframeReads::kFar));
+  EXPECT_FALSE(hasRow(moved.first, KeyframeReads::kFar));
+  EXPECT_EQ(moved.first.rows.size(), 6U);
+}
+
+// (ii) A point the search did not select, selected on a later evaluation without one, is read then, on the search's
+// neighbours, and a search at that pose finds the same.
+TEST(FrontendMeasurementKeyframeReads, APointFirstSelectedWithoutASearchGetsTheSearchsVerdict)
+{
+  KeyframeReads reads(true);
+  ASSERT_EQ(reads.status, fast_lio::MapIdentityStatus::kOk);
+  ASSERT_TRUE(reads.ready());
+  reads.lend(&reads.holdsA);
+  reads.beginScan();
+  const auto searched = reads.step(reads.still, true);
+  EXPECT_FALSE(hasRow(searched.second, KeyframeReads::kRaisedOverA));
+  EXPECT_FALSE(hasRow(searched.second, KeyframeReads::kRaisedOverB));
+  const auto lowered = reads.step(reads.lowered, false);
+  EXPECT_EQ(lowered.second.rows,
+            (std::vector<std::uint32_t>{KeyframeReads::kRaisedOverA, KeyframeReads::kRaisedOverB}));
+  EXPECT_EQ(lowered.first.rows, std::vector<std::uint32_t>{KeyframeReads::kRaisedOverA});
+  ASSERT_NE(reads.borrowing.poseEquations(), nullptr);
+  EXPECT_EQ(reads.borrowing.poseEquations()->hit_slots, std::vector<std::uint16_t>{reads.slotA});
+  const auto fresh = reads.step(reads.lowered, true);
+  EXPECT_EQ(fresh.first.rows, lowered.first.rows);
+}
+
+// (iii) A new loan and a new scan each read the keyframes of the companion lent, whether or not the evaluation
+// searches.
+TEST(FrontendMeasurementKeyframeReads, TheVerdictFollowsANewLoanAndANewScan)
+{
+  KeyframeReads reads(true);
+  ASSERT_EQ(reads.status, fast_lio::MapIdentityStatus::kOk);
+  ASSERT_TRUE(reads.ready());
+  reads.lend(&reads.holdsA);
+  reads.beginScan();
+  const auto withA = reads.step(reads.ahead, true);
+  EXPECT_EQ(withA.first.rows.size(), 6U);
+  reads.lend(&reads.holdsAB);
+  const auto withAB = reads.step(reads.ahead, false);
+  EXPECT_EQ(withAB.first.rows, withAB.second.rows);
+  EXPECT_EQ(withAB.first.rows.size(), 12U);
+  ASSERT_NE(reads.borrowing.poseEquations(), nullptr);
+  std::vector<std::uint16_t> both(reads.slotsAB.begin(), reads.slotsAB.end());
+  std::sort(both.begin(), both.end());
+  EXPECT_EQ(reads.borrowing.poseEquations()->hit_slots, both);
+  reads.lend(&reads.holdsA);
+  reads.beginScan();
+  const auto nextScan = reads.step(reads.ahead, true);
+  EXPECT_EQ(nextScan.first.rows, withA.first.rows);
+}
+
+// (iv) Without map point identities no row has a keyframe: a borrowing measurement keeps none, on every evaluation,
+// and one that borrows nothing keeps its rows as unanchored.
+TEST(FrontendMeasurementKeyframeReads, WithoutIdentitiesEveryRowIsUnanchoredOnEveryEvaluation)
+{
+  KeyframeReads reads(false);
+  ASSERT_EQ(reads.status, fast_lio::MapIdentityStatus::kDisabled);
+  ASSERT_TRUE(reads.ready());
+  reads.lend(&reads.holdsA);
+  reads.beginScan();
+  for (const bool search : {true, false, true}) {
+    SCOPED_TRACE(search);
+    const auto evaluated = reads.step(reads.still, search);
+    EXPECT_EQ(evaluated.second.rows.size(), 12U);
+    EXPECT_TRUE(evaluated.first.rows.empty());
+    EXPECT_TRUE(reads.twin.unanchoredRows());
+  }
 }
 
 namespace fastlio::lidar_joint

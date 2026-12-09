@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <utility>
@@ -970,6 +971,124 @@ TEST(CollectiveAnchorTest, ZeroSensitivityFastPathHasZeroUlpDriftAndOpticalLever
   const auto restored = solver.deskewScore(rows, 0.2, 1.5, 0.0);
   // Single row weight w = h / 1.0 = e_2; Gram integral over [0, 0.2] is dt * gyro_psd * |opticalLever|^2 * e_2 e_2^T.
   EXPECT_NEAR(restored.noise(2, 2), 0.2 * 1.5 * 0.16, 1e-15);
+}
+
+// The same shape and the same bits in every entry.
+template<typename Derived>
+bool sameBits(const Eigen::PlainObjectBase<Derived> & a, const Eigen::PlainObjectBase<Derived> & b)
+{
+  return a.rows() == b.rows() && a.cols() == b.cols() &&
+         (a.size() == 0 ||
+          std::memcmp(a.data(), b.data(), sizeof(typename Derived::Scalar) * static_cast<std::size_t>(a.size())) == 0);
+}
+
+// The deskew score with the rows' indices sorted in place, starting from the cluster order a solve leaves them in.
+template<int Dim>
+lio_slam_core::DeskewScore<Dim> indexSortedDeskewScore(const std::vector<lio_slam_core::ClusterLidarRow<Dim>> & rows,
+                                                       const std::vector<Eigen::Matrix<double, Dim, 1>> & weights,
+                                                       double duration,
+                                                       double gyro_psd,
+                                                       double accel_psd,
+                                                       double tail_start)
+{
+  using Response = Eigen::Matrix<double, Dim, 3>;
+  std::vector<std::size_t> order(rows.size());
+  std::iota(order.begin(), order.end(), std::size_t{0});
+  std::stable_sort(
+    order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return rows[a].cluster < rows[b].cluster; });
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    return rows[a].time != rows[b].time ? rows[a].time < rows[b].time : a < b;
+  });
+  lio_slam_core::DeskewScore<Dim> out;
+  Response gyro = Response::Zero(), normals = Response::Zero(), acceleration = Response::Zero();
+  double elapsed = 0.0;
+  const auto integrate = [&](double time) {
+    const double dt = time - elapsed;
+    if (dt > 0.0) {
+      const Response midpoint = acceleration + 0.5 * dt * normals;
+      typename lio_slam_core::DeskewScore<Dim>::Square gram = (dt * gyro_psd) * gyro * gyro.transpose();
+      gram.noalias() += (dt * accel_psd) * midpoint * midpoint.transpose();
+      gram.noalias() += (dt * dt * dt * accel_psd / 12.0) * normals * normals.transpose();
+      out.noise += gram;
+      if (elapsed >= tail_start)
+        out.tail_noise += gram;
+      acceleration.noalias() += dt * normals;
+      elapsed = time;
+    }
+  };
+  for (const std::size_t i : order) {
+    const auto time = std::clamp(rows[i].time, 0.0, duration);
+    if (elapsed < tail_start && tail_start < time)
+      integrate(tail_start);
+    integrate(time);
+    const Eigen::Vector3d gyroLever =
+      rows[i].opticalLever.has_value() ? *rows[i].opticalLever : Eigen::Vector3d(rows[i].h.template segment<3>(3));
+    gyro.noalias() += weights[i] * gyroLever.transpose();
+    normals.noalias() += weights[i] * rows[i].h.template head<3>().transpose();
+  }
+  if (elapsed < tail_start && tail_start < duration)
+    integrate(tail_start);
+  integrate(duration);
+  out.velocity = -acceleration;
+  return out;
+}
+
+template<int Dim>
+void expectTimeKeysReproduceTheIndexSort(std::mt19937_64 & rng)
+{
+  constexpr std::size_t kRows = 300;  // above the solver's threading threshold of 256
+  constexpr double kDuration = 0.1, kGyroPsd = 1.7e-5, kAccelPsd = 3.1e-3, kGridS = 0.01;
+  std::vector<std::size_t> clusters(kRows);
+  std::iota(clusters.begin(), clusters.end(), std::size_t{0});
+  std::shuffle(clusters.begin(), clusters.end(), rng);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  std::uniform_int_distribution<int> gridStep(0, 10);
+  std::vector<lio_slam_core::ClusterLidarRow<Dim>> rows(kRows);
+  std::vector<Eigen::Matrix<double, Dim, 1>> weights(kRows);
+  for (std::size_t r = 0; r < kRows; ++r) {
+    auto & row = rows[r];
+    row.h = randomMatrix(rng, Dim, 1, 1.0);
+    row.diagonalVariance = 0.5 + 3.5 * unit(rng);
+    row.cluster = clusters[r];
+    if (r % 3 == 0)
+      row.opticalLever = Eigen::Vector3d(randomMatrix(rng, 3, 1, 1.0));
+    const double draw = unit(rng);
+    row.time = draw < 0.3   ? kGridS * gridStep(rng)                   // times shared by several rows
+               : draw < 0.4 ? (r % 2 == 0 ? 0.0 : -0.0)                // both signed zeros
+               : draw < 0.5 ? (r % 2 == 0 ? -0.02 : kDuration + 0.03)  // outside the scan
+               : draw < 0.6 ? kDuration
+                            : kDuration * unit(rng);
+    // A row alone in its cluster, on a plane without uncertainty: column r of H^T R^-1 is h_r / R_rr.
+    weights[r] = row.h / row.diagonalVariance;
+  }
+  const std::vector<lio_slam_core::ClusterPlaneUncertainty> planes(kRows);
+  lio_slam_core::ClusterWoodburySolver<Dim> solver(kRows, kRows);
+  // The second pass sorts fewer keys than the first left behind.
+  for (const std::size_t count : {kRows, kRows / 2}) {
+    const std::vector<lio_slam_core::ClusterLidarRow<Dim>> used(rows.begin(), rows.begin() + count);
+    solver.solve(used, planes);
+    for (const double tail :
+         {0.0437, kGridS * 5, 0.0, -1.0, kDuration + 1.0, std::numeric_limits<double>::infinity()}) {
+      SCOPED_TRACE(::testing::Message() << "dim " << Dim << " rows " << count << " tail " << tail);
+      const auto got = solver.deskewScore(used, kDuration, kGyroPsd, kAccelPsd, tail);
+      const auto want = indexSortedDeskewScore<Dim>(used, weights, kDuration, kGyroPsd, kAccelPsd, tail);
+      ASSERT_FALSE(want.noise.isZero(0.0));
+      EXPECT_TRUE(sameBits(got.noise, want.noise));
+      EXPECT_TRUE(sameBits(got.tail_noise, want.tail_noise));
+      EXPECT_TRUE(sameBits(got.velocity, want.velocity));
+    }
+  }
+}
+
+// The deskew score integrates its rows in time order and rows of equal time in row order. For finite times that is
+// one order, whatever the sort finds it with, so the score is the same to the bit: with equal times, both signed
+// zeros, times outside the scan, and a tail that starts inside the scan, on a row, at its start, before it, after it
+// or never.
+TEST(DeskewScoreOrderTest, SortedTimeKeysGiveTheIndexSortsScoreToTheBit)
+{
+  std::mt19937_64 rng(kSeed + 29U);
+  expectTimeKeysReproduceTheIndexSort<6>(rng);
+  expectTimeKeysReproduceTheIndexSort<12>(rng);
 }
 
 TEST(CollectiveAnchorTest, RestartCarriesKnownLedgerAndLatchesUnknownHistory)

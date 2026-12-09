@@ -91,6 +91,7 @@ ClusterWoodburySolver<Dim>::ClusterWoodburySolver(std::size_t maxRows, std::size
     : order_(maxRows),
       starts_(maxClusters + 1),
       cursor_(maxClusters),
+      timeKeys_(maxRows),
       weights_(maxRows),
       threads_(static_cast<std::size_t>(std::max(1, threads))),
       slotIndex_(kSlotValues, kNoHit)
@@ -150,9 +151,11 @@ DeskewScore<Dim> ClusterWoodburySolver<Dim>::deskewScore(
   const std::vector<Row> & rows, double duration, double gyro_psd, double accel_psd, double tail_start)
 {
   using Response = Eigen::Matrix<double, Dim, 3>;
-  const auto end = order_.begin() + rows.size();
-  std::sort(order_.begin(), end, [&](std::size_t a, std::size_t b) {
-    return rows[a].time != rows[b].time ? rows[a].time < rows[b].time : a < b;
+  const auto end = timeKeys_.begin() + rows.size();
+  for (std::size_t r = 0; r < rows.size(); ++r)
+    timeKeys_[r] = {rows[r].time, static_cast<std::uint32_t>(r)};
+  std::sort(timeKeys_.begin(), end, [](const TimeKey & a, const TimeKey & b) {
+    return a.time != b.time ? a.time < b.time : a.row < b.row;
   });
   DeskewScore<Dim> out;
   Response gyro = Response::Zero(), normals = Response::Zero(), acceleration = Response::Zero();
@@ -171,8 +174,8 @@ DeskewScore<Dim> ClusterWoodburySolver<Dim>::deskewScore(
       elapsed = time;
     }
   };
-  for (auto it = order_.begin(); it != end; ++it) {
-    const auto i = *it;
+  for (auto it = timeKeys_.begin(); it != end; ++it) {
+    const auto i = it->row;
     const auto time = std::clamp(rows[i].time, 0.0, duration);
     if (elapsed < tail_start && tail_start < time)
       integrate(tail_start);

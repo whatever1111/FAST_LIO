@@ -53,6 +53,13 @@ class ClusterWoodburySolver
     Eigen::Matrix3d l = Eigen::Matrix3d::Identity();
     Cross y = Cross::Zero();
   };
+  // The deskew score's sort key. For finite times (time, row) is a strict total order, so the rows sort into one
+  // order whatever the sort; the time is held next to its row so the comparisons read no row.
+  struct TimeKey
+  {
+    double time;
+    std::uint32_t row;
+  };
   static constexpr std::size_t kCacheLineBytes = 64;
   struct alignas(kCacheLineBytes) ThreadData
   {
@@ -161,6 +168,7 @@ private:
                        bool oneAnchor) const;
 
   std::vector<std::size_t> order_, starts_, cursor_;
+  std::vector<TimeKey> timeKeys_;
   mutable std::vector<Vector> weights_;  // one disjoint write per input row in the cluster reduction
   std::vector<ThreadData> threads_;
   std::vector<std::uint16_t> slotIndex_;

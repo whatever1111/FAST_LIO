@@ -1091,6 +1091,127 @@ TEST(DeskewScoreOrderTest, SortedTimeKeysGiveTheIndexSortsScoreToTheBit)
   expectTimeKeysReproduceTheIndexSort<12>(rng);
 }
 
+template<int ActiveDim, int LiveDim>
+void expectOneReductionServesEverySolve(std::mt19937_64 & rng, int hits, const Eigen::Matrix3d * keep)
+{
+  using Live = Eigen::Matrix<double, LiveDim, LiveDim>;
+  using Update = lio_slam_core::CollectiveSkfUpdate<ActiveDim, LiveDim>;
+  constexpr int kTheta = 13;
+  constexpr double kInformationRoot = 30.0;
+  constexpr double kPickedDeskewWeight = 0.37;
+  const int cols = kPoseTangentDim * hits;
+  lio_slam_core::SaturatedLidarNormalEquations<ActiveDim> eq;
+  eq.G = randomPsd(rng, ActiveDim, kInformationRoot);
+  eq.b = randomMatrix(rng, ActiveDim, 1, kInformationRoot);
+  lio_slam_core::HitKeyframePrior prior;
+  const Eigen::MatrixXd spread = randomPsd(rng, cols, kInitialVariance);
+  prior.anchor = 0.5 * (spread + spread.transpose());
+  prior.liveAnchor = randomMatrix(rng, LiveDim, cols, kInitialVariance);
+  for (int r = 0; r < hits; ++r) {
+    prior.gamma.push_back(Matrix6d::Identity() + randomMatrix(rng, kPoseTangentDim, kPoseTangentDim, kAnchorSpacingM));
+    eq.hit_slots.push_back(static_cast<std::uint16_t>(r));
+    eq.slot_G.push_back(randomMatrix(rng, ActiveDim, kPoseTangentDim, kInformationRoot));
+  }
+  prior.liveTheta = randomMatrix(rng, LiveDim, kTheta, kSensitivityScale);
+  prior.poseTheta = randomMatrix(rng, kPoseTangentDim, kTheta, kSensitivityScale);
+  prior.anchorTheta = randomMatrix(rng, cols, kTheta, kSensitivityScale);
+  prior.gaugeLiveTheta = Eigen::MatrixXd::Zero(LiveDim, kTheta);
+  prior.gaugePoseTheta = randomMatrix(rng, kPoseTangentDim, kTheta, kSensitivityScale);
+  prior.gaugeAnchorTheta = randomMatrix(rng, cols, kTheta, kSensitivityScale);
+  const Eigen::MatrixXd ledger = randomPsd(rng, kTheta, kSensitivityScale);
+  lio_slam_core::LidarDeskewUpdate scan;
+  scan.velocity = randomMatrix(rng, 12, 3, 1.0);
+  scan.independent = randomPsd(rng, 12, 0.1);
+  scan.shared = randomPsd(rng, 12, 0.1);
+  scan.tail_shared = randomPsd(rng, 12, 0.1);
+  prior.deskew = &scan;
+  const Live transport = Live::Identity() + randomMatrix(rng, LiveDim, LiveDim, kTransitionScale);
+  const Live picking = kInitialVariance * Live::Identity() + randomPsd(rng, LiveDim, kInitialCorrelationScale);
+  const Live widened = picking + randomPsd(rng, LiveDim, kInitialCorrelationScale);
+  const auto swapSensitivities = [&prior] {
+    prior.liveTheta.swap(prior.gaugeLiveTheta);
+    prior.poseTheta.swap(prior.gaugePoseTheta);
+    prior.anchorTheta.swap(prior.gaugeAnchorTheta);
+  };
+  // The three solves of a filter iteration: the deskew weight picked under weight 0 with the measurement's ledger
+  // zeroed, the gauge rows' with the tilt-only sensitivities and the filter's ledger, the Schmidt rows' with the whole.
+  const auto solveStep = [&](int step, auto && solve) {
+    scan.deskew_gamma = step == 0 ? 0.0 : kPickedDeskewWeight;
+    prior.thetaCov = step == 0 ? Eigen::MatrixXd(Eigen::MatrixXd::Zero(kTheta, kTheta)) : ledger;
+    if (step == 1)
+      swapSensitivities();
+    solve(step == 0 ? picking : widened);
+    if (step == 1)
+      swapSensitivities();
+  };
+  Update blank;
+  blank.gain.setZero();
+  blank.kActive.setZero();
+  blank.resetGain.setZero();
+  blank.liveEta.setZero();
+  blank.etaEta.setZero();
+  blank.kh.setZero();
+  blank.aTop18.setZero();
+  blank.qKTop18.setZero();
+  blank.thetaCross.setZero();
+  blank.thetaInnovation.setZero();
+
+  Update whole = blank;
+  std::vector<Update> solves;
+  for (int step = 0; step < 3; ++step) {
+    solveStep(step,
+              [&](const Live & pLl) { lio_slam_core::solveCollectiveGain(pLl, prior, eq, transport, keep, whole); });
+    solves.push_back(whole);
+  }
+  Update split = blank;
+  const auto statistic = lio_slam_core::reduceCollectiveAnchor(prior, eq, transport, split);
+  const auto direct = lio_slam_core::whitenLidarStatistic(eq);
+  EXPECT_TRUE(sameBits(statistic.modes, direct.modes));
+  EXPECT_TRUE(sameBits(statistic.whiten, direct.whiten));
+  EXPECT_TRUE(sameBits(statistic.z, direct.z));
+  for (int step = 0; step < 3; ++step) {
+    SCOPED_TRACE(step);
+    solveStep(step, [&](const Live & pLl) {
+      lio_slam_core::solveReducedCollectiveGain(pLl, prior, statistic, transport, keep, split);
+    });
+    const Update & want = solves[static_cast<std::size_t>(step)];
+    ASSERT_TRUE(want.gain.allFinite());
+    EXPECT_TRUE(sameBits(split.gain, want.gain));
+    EXPECT_TRUE(sameBits(split.kh, want.kh));
+    EXPECT_TRUE(sameBits(split.kActive, want.kActive));
+    EXPECT_TRUE(sameBits(split.deltaTheta, want.deltaTheta));
+    EXPECT_TRUE(sameBits(split.thetaCross, want.thetaCross));
+    EXPECT_TRUE(sameBits(split.thetaInnovation, want.thetaInnovation));
+    EXPECT_TRUE(sameBits(split.rowNoise, want.rowNoise));
+    EXPECT_TRUE(sameBits(split.velocityRows, want.velocityRows));
+    EXPECT_TRUE(sameBits(split.sharedNoise, want.sharedNoise));
+    EXPECT_TRUE(sameBits(split.tailNoise, want.tailNoise));
+    EXPECT_TRUE(sameBits(split.liveEta, want.liveEta));
+    EXPECT_TRUE(sameBits(split.etaEta, want.etaEta));
+    EXPECT_EQ(split.anchor.cols, want.anchor.cols);
+    EXPECT_TRUE(sameBits(split.anchor.transform, want.anchor.transform));
+  }
+}
+
+// A filter iteration solves the gain up to three times for one frame (solve_clustered_gain_impl): what changes between
+// the solves, the deskew weight, the considered ledger and which sensitivities are swapped in, is nothing the anchor
+// reduction reads. Reducing once and solving on that reduction gives each solve, and the whitened statistic the gauge
+// rows and the contraction bound read, to the bit: with no keyframe hit, one and several, and both live dimensions.
+TEST(CollectiveAnchorTest, OneReductionServesEverySolveOfAnIterationToTheBit)
+{
+  std::mt19937_64 rng(kSeed + 31U);
+  const Eigen::Matrix3d keep = Eigen::Matrix3d::Identity() - 0.4 * Eigen::Matrix3d::Ones() / 3.0;
+  for (const int hits : {0, 1, 4}) {
+    for (const Eigen::Matrix3d * rotation : std::array<const Eigen::Matrix3d *, 2>{nullptr, &keep}) {
+      SCOPED_TRACE(::testing::Message() << "hits " << hits << " rotation kept " << (rotation != nullptr));
+      expectOneReductionServesEverySolve<6, 18>(rng, hits, rotation);
+      expectOneReductionServesEverySolve<12, 18>(rng, hits, rotation);
+      expectOneReductionServesEverySolve<6, 23>(rng, hits, rotation);
+      expectOneReductionServesEverySolve<12, 23>(rng, hits, rotation);
+    }
+  }
+}
+
 TEST(CollectiveAnchorTest, RestartCarriesKnownLedgerAndLatchesUnknownHistory)
 {
   fast_lio::CompanionAsyncWorker worker;

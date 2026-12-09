@@ -1903,12 +1903,15 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   cov gain_prior = P_;
   if (shouldDecoupleLiveInClusteredStep(prior))
     gain_prior += P_;
+  // The solves below change the deskew weight, the lent ledger and the sensitivities, none of which the anchor
+  // reduction reads: one reduction serves them all.
+  const auto statistic = lio_slam_core::reduceCollectiveAnchor(prior, eq, transport, update);
   if (prior.deskew && prior.deskew->has_shared) {
     auto & scan = *prior.deskew;
     const cov G_iter = sandwich(transport, scan.process);
     if (scan.auto_deskew_gamma) {
       scan.deskew_gamma = 0.0;
-      lio_slam_core::solveCollectiveGain(gain_prior, prior, eq, transport, keep, update);
+      lio_slam_core::solveReducedCollectiveGain(gain_prior, prior, statistic, transport, keep, update);
       cov A0 = cov::Identity();
       A0.template leftCols<ActiveDim>() -= update.kActive;
       if constexpr (n >= 15)
@@ -1937,11 +1940,11 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   if (separated) {
     prior.thetaCov = theta_cov_;
     swapGaugeNuisance(prior);
-    lio_slam_core::solveCollectiveGain(gain_prior, prior, eq, transport, keep, update);
+    lio_slam_core::solveReducedCollectiveGain(gain_prior, prior, statistic, transport, keep, update);
     swapGaugeNuisance(prior);
     k_gauge = update.gain;
   }
-  lio_slam_core::solveCollectiveGain(gain_prior, prior, eq, transport, keep, update);
+  lio_slam_core::solveReducedCollectiveGain(gain_prior, prior, statistic, transport, keep, update);
   if (separated)
     prior.thetaCov.setZero();
   // Pillar 5.A.3: Guaranteed stack-only Gelfand-2^8 upper bound rho(H_L K) <= ||(H_L K)^256||_inf^(1/256).
@@ -1955,7 +1958,6 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   if (update.anchor.cols > 0 || has_active_theta || separated) {
     using ActiveSquare = Eigen::Matrix<scalar_type, ActiveDim, ActiveDim>;
     ActiveSquare m_proj = eq.G;
-    const auto statistic = lio_slam_core::whitenLidarStatistic(eq);
     if (separated)
       mixGaugeRows(statistic, k_gauge, update);
     m_proj.noalias() = statistic.modes * update.gain.template topRows<ActiveDim>();

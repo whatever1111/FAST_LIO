@@ -135,10 +135,20 @@ TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnes
 // synchronized with esekf to < 1e-14.
 namespace
 {
+// The clustered LiDAR update's wall time, one update at a time in microseconds: after the allocation check and
+// `warmup` more frames, `repetitions` runs of `updates` frames, hitting 16 and 4 keyframes in turn as the check does.
+struct UpdateTimes
+{
+  int warmup = 0;
+  int updates = 0;
+  int repetitions = 0;
+  std::vector<std::vector<double>> sixteenHits, fourHits;  // one sample per repetition
+};
+
 // With the gauge-separated ledger gain the frame carries the LiDAR ledger's direct sensitivity and passes the ledger
 // zeroed with its tilt-only sensitivities beside it, filled as the measurement fills them: the keyframes' once per
 // frame, the frame's at each evaluation. Each iteration solves twice and the filter lends its own ledger to both.
-void runFull13DSteadyStateLoop(bool gaugeSeparated)
+void runFull13DSteadyStateLoop(bool gaugeSeparated, UpdateTimes * times = nullptr)
 {
   namespace fe = lio_slam_core::fe_export_v2;
   using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
@@ -261,6 +271,7 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated)
   fe::LiveThetaMatrix liveB(fe::kLiveUpdateDim, 13);
   fe::LiveXiMatrix liveXi(fe::kLiveUpdateDim, fe::kGaitBiasDim);
   fe::LiveThetaMatrix zeroCTheta = fe::LiveThetaMatrix::Zero(fe::kLiveUpdateDim, 13);
+  std::vector<double> * updateMicros = nullptr;
 
   auto runFrame = [&](int frameIdx, int hits) {
     kf->restartLinearSteps();
@@ -314,7 +325,11 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated)
       fast_lio::fillGaugeAnchorTheta(
         prior.gamma, prior.anchorTheta, -kf->get_x().grav.get_vect().normalized(), prior.gaugeAnchorTheta);
     double solveTime = 0.0;
+    const auto updateStart = std::chrono::steady_clock::now();
     kf->update_iterated_dyn_share_modified(1e-3, solveTime);
+    if (updateMicros != nullptr)
+      updateMicros->push_back(
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - updateStart).count());
 
     // 4. Post-LiDAR update_simple_consider + wheel update_split
     kf->update_simple_consider(hSimple, rSimple, rDiag, gainRows);
@@ -386,6 +401,23 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated)
   EXPECT_LT((companion.storage().jL() - fast_lio::exportLiveTheta(*kf->calibrationHistory())).cwiseAbs().maxCoeff(),
             1e-14);
   EXPECT_LT((companion.storage().mL() - fast_lio::exportLiveXi(kf->gaitBiasCross())).cwiseAbs().maxCoeff(), 1e-14);
+
+  if (times == nullptr)
+    return;
+  int frame = baseFrame + 20;
+  for (int i = 0; i < times->warmup; ++i, ++frame)
+    runFrame(frame, (i % 2 == 0) ? 16 : 4);
+  for (int rep = 0; rep < times->repetitions; ++rep) {
+    auto & sixteen = times->sixteenHits.emplace_back();
+    auto & four = times->fourHits.emplace_back();
+    sixteen.reserve(static_cast<std::size_t>(times->updates));
+    four.reserve(static_cast<std::size_t>(times->updates));
+    for (int i = 0; i < times->updates; ++i, ++frame) {
+      updateMicros = (i % 2 == 0) ? &sixteen : &four;
+      runFrame(frame, (i % 2 == 0) ? 16 : 4);
+    }
+  }
+  updateMicros = nullptr;
 }
 }  // namespace
 
@@ -397,6 +429,42 @@ TEST(FrontendMeasurementAnchorScratch, Full13DSteadyStateLoopAllocatesZeroBytesA
 TEST(FrontendMeasurementAnchorScratch, GaugeSeparatedSteadyStateLoopAllocatesZeroBytesAndMatchesCompanion)
 {
   runFull13DSteadyStateLoop(true);
+}
+
+// The clustered LiDAR update of the two loops above, timed one update at a time: their difference is what the gauge
+// separation costs. For each loop and number of keyframes hit, prints the median over the repetitions of each
+// repetition's median and 99th percentile, with their range over the repetitions, in microseconds per update.
+TEST(FrontendMeasurementAnchorScratch, DISABLED_BenchmarkStage2AGaugeSeparationHotpath)
+{
+  constexpr int kWarmup = 200, kUpdates = 2000, kRepetitions = 30;
+  const auto percentile = [](std::vector<double> sample, double p) {
+    std::sort(sample.begin(), sample.end());
+    const auto rank = static_cast<std::size_t>(std::ceil(p * static_cast<double>(sample.size())));
+    return sample[std::max<std::size_t>(rank, 1) - 1];
+  };
+  for (const bool gaugeSeparated : {false, true}) {
+    UpdateTimes times;
+    times.warmup = kWarmup;
+    times.updates = kUpdates;
+    times.repetitions = kRepetitions;
+    runFull13DSteadyStateLoop(gaugeSeparated, &times);
+    for (const auto & [hits, runs] : {std::pair{16, &times.sixteenHits}, std::pair{4, &times.fourHits}}) {
+      ASSERT_EQ(runs->size(), static_cast<std::size_t>(kRepetitions));
+      std::vector<double> medians, p99s;
+      for (const auto & run : *runs) {
+        ASSERT_EQ(run.size(), static_cast<std::size_t>(kUpdates / 2));
+        medians.push_back(percentile(run, 0.5));
+        p99s.push_back(percentile(run, 0.99));
+      }
+      const auto [medianLow, medianHigh] = std::minmax_element(medians.begin(), medians.end());
+      const auto [p99Low, p99High] = std::minmax_element(p99s.begin(), p99s.end());
+      std::cout << std::fixed << std::setprecision(2) << "[BENCH] "
+                << (gaugeSeparated ? "GaugeSeparatedSteadyStateLoop" : "Full13DSteadyStateLoop") << " hits=" << hits
+                << " samples/rep=" << runs->front().size() << " reps=" << runs->size()
+                << " median_us=" << percentile(medians, 0.5) << " [" << *medianLow << ", " << *medianHigh << "]"
+                << " p99_us=" << percentile(p99s, 0.5) << " [" << *p99Low << ", " << *p99High << "]\n";
+    }
+  }
 }
 #endif
 

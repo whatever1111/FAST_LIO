@@ -670,6 +670,13 @@ sanitizer=${FASTLIO_TEST_SANITIZER}")
   if(TARGET test_lidar_custody_receiver)
     target_include_directories(test_lidar_custody_receiver PRIVATE include)
   endif()
+  # The custody endpoint's callbacks when SIGINT shuts the context down under them.
+  ament_add_gtest(test_lidar_custody_input test/test_lidar_custody_input.cpp RUNNER "${FASTLIO_TEST_RUNNER}" TIMEOUT 60)
+  if(TARGET test_lidar_custody_input)
+    target_include_directories(test_lidar_custody_input PRIVATE include src)
+    target_link_libraries(test_lidar_custody_input fast_lio_interfaces::lidar_custody_ros)
+    ament_target_dependencies(test_lidar_custody_input rclcpp sensor_msgs fast_lio_interfaces)
+  endif()
   # The complete-sequence ledger and source-contract depth: pure C++ headers of fast_lio_interfaces.
   ament_add_gtest(test_sequence_ledger test/test_sequence_ledger.cpp)
   if(TARGET test_sequence_ledger)

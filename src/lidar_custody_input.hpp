@@ -8,6 +8,7 @@
 #include <fast_lio_interfaces/msg/lidar_window_ack.hpp>
 #include <fast_lio_interfaces/srv/bind_lidar_custody.hpp>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -92,19 +93,37 @@ private:
     return ack;
   }
 
-  bool matched()
+  // Whether the graph shows exactly this pair, or nullopt once the context is shut down, as SIGINT can
+  // do while a callback runs: rcl then refuses the graph counts and reports matched counts as 0, and
+  // neither means the peer left.
+  std::optional<bool> matched()
   {
-    const auto writers = node_.count_publishers(input_->get_topic_name());
-    const auto readers = node_.count_subscribers(ack_->get_topic_name());
+    const auto context = node_.get_node_base_interface()->get_context();
+    std::size_t writers = 0;
+    std::size_t readers = 0;
+    bool paired = false;
+    try {
+      writers = node_.count_publishers(input_->get_topic_name());
+      readers = node_.count_subscribers(ack_->get_topic_name());
+      paired =
+        writers == 1 && readers == 1 && input_->get_publisher_count() == 1 && ack_->get_subscription_count() == 1;
+    } catch (const std::exception &) {
+      if (context->is_valid())
+        throw;
+      return std::nullopt;
+    }
+    if (!context->is_valid())  // Shut down after a count was read: its 0 is no verdict.
+      return std::nullopt;
     if (writers > 1 || readers > 1)
       state_.fail("ambiguous_fast_pair");
-    return writers == 1 && readers == 1 && input_->get_publisher_count() == 1 && ack_->get_subscription_count() == 1;
+    return paired;
   }
 
   void bind(const Bind::Request & request, Bind::Response & response)
   {
     response.challenge = request.challenge;
-    if (!failed() && matched()) {
+    // Undecided answers not ready, as an unmatched pair does; neither fails this side.
+    if (!failed() && matched().value_or(false)) {
       const bool first = state_.sender() == LidarInstance{};
       response.ready = state_.bind(request.sender, request.receiver);
       if (response.ready && first) {
@@ -128,8 +147,13 @@ private:
                                    window->sequence,
                                    window->window_id,
                                    std::uint64_t(window->cloud.width) * window->cloud.height};
-    if (!failed() && !matched())
-      state_.fail("fast_pair_disconnected");
+    if (!failed()) {
+      const auto paired = matched();
+      if (!paired)
+        return;  // Shutting down: no ingress, and no ACK into the closing context.
+      if (!*paired)
+        state_.fail("fast_pair_disconnected");
+    }
     if (state_.validate(header)) {
       try {
         auto cloud = std::make_unique<Cloud>(std::move(window->cloud));

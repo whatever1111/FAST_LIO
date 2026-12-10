@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -70,34 +71,72 @@ lio_slam_core::fe_export_v2::CompanionConfig considerCompanionConfig()
 }
 }  // namespace
 
-#if defined(__GLIBC__)
-// Eigen 3.3 may call malloc directly. Count the test thread's actual heap
-// acquisitions, including C++ allocation, only inside the warmed operations.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define FASTLIO_TEST_HAS_SANITIZER_ALLOC_HOOK 1
+#endif
+#endif
+#if !defined(FASTLIO_TEST_HAS_SANITIZER_ALLOC_HOOK) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+#define FASTLIO_TEST_HAS_SANITIZER_ALLOC_HOOK 1
+#endif
+
+#if defined(FASTLIO_TEST_HAS_SANITIZER_ALLOC_HOOK) || defined(__GLIBC__)
+// Eigen 3.3 may call malloc directly. Count actual heap acquisitions, including C++ allocation,
+// only inside the warmed operations. Under ASan/TSan, use the sanitizer runtime's malloc hook
+// instead of overriding glibc's allocator symbols (which would bypass libasan initialization).
 namespace
 {
-thread_local std::size_t * anchor_allocations = nullptr;
+std::atomic<bool> gAnchorAllocOpen{false};
+std::atomic<std::size_t> gAnchorAllocCount{0};
+
+void noteAnchorAlloc() noexcept
+{
+  if (gAnchorAllocOpen.load(std::memory_order_relaxed))
+    gAnchorAllocCount.fetch_add(1, std::memory_order_relaxed);
 }
+
+struct ScopedAnchorAllocCounter
+{
+  ScopedAnchorAllocCounter() noexcept
+  {
+    gAnchorAllocCount.store(0, std::memory_order_relaxed);
+    gAnchorAllocOpen.store(true, std::memory_order_release);
+  }
+  ~ScopedAnchorAllocCounter() noexcept { gAnchorAllocOpen.store(false, std::memory_order_release); }
+  std::size_t close() noexcept
+  {
+    gAnchorAllocOpen.store(false, std::memory_order_release);
+    return gAnchorAllocCount.load(std::memory_order_acquire);
+  }
+};
+}  // namespace
+
+#if defined(FASTLIO_TEST_HAS_SANITIZER_ALLOC_HOOK)
+extern "C" void __sanitizer_malloc_hook(const volatile void *, std::size_t)
+{
+  noteAnchorAlloc();
+}
+#else
 extern "C" void * __libc_malloc(std::size_t) noexcept;
 extern "C" void * __libc_calloc(std::size_t, std::size_t) noexcept;
 extern "C" void * __libc_realloc(void *, std::size_t) noexcept;
 extern "C" void * malloc(std::size_t n) noexcept
 {
-  if (anchor_allocations)
-    ++*anchor_allocations;
+  noteAnchorAlloc();
   return __libc_malloc(n);
 }
 extern "C" void * calloc(std::size_t n, std::size_t size) noexcept
 {
-  if (anchor_allocations)
-    ++*anchor_allocations;
+  noteAnchorAlloc();
   return __libc_calloc(n, size);
 }
 extern "C" void * realloc(void * p, std::size_t n) noexcept
 {
-  if (anchor_allocations && n)
-    ++*anchor_allocations;
+  if (n)
+    noteAnchorAlloc();
   return __libc_realloc(p, n);
 }
+#endif
 
 TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnessBuffers)
 {
@@ -119,12 +158,14 @@ TEST(FrontendMeasurementAnchorScratch, FourAndTwelveHitsReuseLiveAndFrozenWitnes
   };
   ASSERT_TRUE(pack(12));
   ASSERT_TRUE(pack(4));
-  std::size_t allocations = 0;
   bool shapes = true;
-  anchor_allocations = &allocations;
-  for (int i = 0; i < 20; ++i)
-    shapes &= pack(i % 2 ? 4 : 12);
-  anchor_allocations = nullptr;
+  std::size_t allocations = 0;
+  {
+    ScopedAnchorAllocCounter counter;
+    for (int i = 0; i < 20; ++i)
+      shapes &= pack(i % 2 ? 4 : 12);
+    allocations = counter.close();
+  }
   EXPECT_TRUE(shapes);
   EXPECT_EQ(allocations, 0U);
 }
@@ -389,12 +430,14 @@ void runFull13DSteadyStateLoop(bool gaugeSeparated, UpdateTimes * times = nullpt
   ASSERT_EQ(prior.thetaCov.isZero(0.0), gaugeSeparated);
 
   std::size_t allocations = 0;
-  anchor_allocations = &allocations;
   const int baseFrame = static_cast<int>(fe::kCheckpointRingCapacity) + 1;
-  for (int i = 0; i < 20; ++i) {
-    runFrame(baseFrame + i, (i % 2 == 0) ? 16 : 4);
+  {
+    ScopedAnchorAllocCounter counter;
+    for (int i = 0; i < 20; ++i) {
+      runFrame(baseFrame + i, (i % 2 == 0) ? 16 : 4);
+    }
+    allocations = counter.close();
   }
-  anchor_allocations = nullptr;
 
   EXPECT_EQ(allocations, 0U);
   EXPECT_LT((companion.storage().pLl() - fast_lio::exportLiveBlock(kf->get_P())).cwiseAbs().maxCoeff(), 1e-14);
@@ -673,7 +716,7 @@ TEST(FrontendMeasurementDeskew, FootfallShearEntersIndependentNoiseWithoutPollut
   EXPECT_LT((shear095.independent.topLeftCorner(6, 6) - expectedIndep).cwiseAbs().maxCoeff(),
             1e-12 * expectedIndep.cwiseAbs().maxCoeff());
 
-#if defined(__GLIBC__)
+#if defined(FASTLIO_TEST_HAS_SANITIZER_ALLOC_HOOK) || defined(__GLIBC__)
   // 3. Verify steady-state zero heap allocations (`0U`) with `auto_deskew_gamma = true` + 13D Companion sync.
   namespace fe = lio_slam_core::fe_export_v2;
   using Filter = esekfom::esekf<state_ikfom, 12, input_ikfom>;
@@ -875,12 +918,14 @@ TEST(FrontendMeasurementDeskew, FootfallShearEntersIndependentNoiseWithoutPollut
   stepOnce(static_cast<int>(fe::kCheckpointRingCapacity), 4);
 
   std::size_t allocations = 0;
-  anchor_allocations = &allocations;
   const int baseFrame = static_cast<int>(fe::kCheckpointRingCapacity) + 1;
-  for (int i = 0; i < 20; ++i) {
-    stepOnce(baseFrame + i, (i % 2 == 0) ? 8 : 4);
+  {
+    ScopedAnchorAllocCounter counter;
+    for (int i = 0; i < 20; ++i) {
+      stepOnce(baseFrame + i, (i % 2 == 0) ? 8 : 4);
+    }
+    allocations = counter.close();
   }
-  anchor_allocations = nullptr;
 
   EXPECT_EQ(allocations, 0U);
   EXPECT_GT(deskew.deskew_gamma, 0.0);

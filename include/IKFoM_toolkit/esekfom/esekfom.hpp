@@ -67,8 +67,8 @@ using namespace Eigen;
 template<typename S, typename M, int measurement_noise_dof = M::DOF>
 struct share_datastruct
 {
-  bool valid;
-  bool converge;
+  bool valid = false;
+  bool converge = false;
   M z;
   Eigen::Matrix<typename S::scalar, M::DOF, measurement_noise_dof> h_v;
   Eigen::Matrix<typename S::scalar, M::DOF, S::DOF> h_x;
@@ -82,8 +82,8 @@ struct share_datastruct
 template<typename T>
 struct dyn_share_datastruct
 {
-  bool valid;
-  bool converge;
+  bool valid = false;
+  bool converge = false;
   Eigen::Matrix<T, Eigen::Dynamic, 1> z;
   Eigen::Matrix<T, Eigen::Dynamic, 1> h;
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_v;
@@ -105,8 +105,8 @@ struct dyn_share_datastruct
 template<typename T>
 struct dyn_runtime_share_datastruct
 {
-  bool valid;
-  bool converge;
+  bool valid = false;
+  bool converge = false;
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_v;
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> h_x;
   Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic> R;

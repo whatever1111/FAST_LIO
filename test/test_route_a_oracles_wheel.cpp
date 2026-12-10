@@ -1738,6 +1738,19 @@ struct LidarScene
   PoseTheta keyframeTheta = PoseTheta::Zero();
 };
 
+// Keyframes a frame hits in place of LidarScene's one: gamma carries each one's pose error to the frame's, slotG is
+// the information of the rows each one wrote (together the frame's G), liveAnchor (23 x 6k) and anchor (6k x 6k) are
+// their pose errors' covariance with the live state and among themselves, anchorTheta (6k x 13) their ledger
+// sensitivity.
+struct HitKeyframes
+{
+  std::vector<Eigen::Matrix<double, 6, 6>> gamma;
+  std::vector<Eigen::Matrix<double, 6, 6>> slotG;
+  Eigen::MatrixXd liveAnchor;
+  Eigen::MatrixXd anchor;
+  Eigen::MatrixXd anchorTheta;
+};
+
 // The filter at `rotation` under gravity along -z, carrying the ledger, P and the live sensitivity J.
 void prepareFilter(Filter & filter,
                    const Eigen::Matrix3d & rotation,
@@ -1796,12 +1809,40 @@ void loadLidarFrame(TimedLidar & model,
   model.prior.deskew = &model.scan;
 }
 
+// The frame of a scene without its own keyframe, registered against `hits`.
+void loadLidarFrame(TimedLidar & model, const LidarScene & scene, const HitKeyframes & hits, LedgerGain gain)
+{
+  loadLidarFrame(model, scene, scene.J, gain);
+  const auto cols = static_cast<Eigen::Index>(6 * hits.gamma.size());
+  model.prior.prepareAnchorBlocks(23, cols);
+  model.prior.liveAnchor.leftCols(cols) = hits.liveAnchor;
+  model.prior.anchor.topLeftCorner(cols, cols) = hits.anchor;
+  model.prior.anchorTheta = hits.anchorTheta;
+  for (std::size_t r = 0; r < hits.gamma.size(); ++r) {
+    model.equations.hit_slots.push_back(static_cast<std::uint16_t>(r));
+    model.equations.slot_G.push_back(hits.slotG[r]);
+    model.prior.gamma.push_back(hits.gamma[r]);
+  }
+  if (gain == LedgerGain::kGaugeSeparated) {
+    loadGaugeNuisance(model.filter.get_x(), model.prior);
+  }
+}
+
 // One solve at the prepared state, so the three gains share the linearization point and the up direction u.
 std::unique_ptr<TimedLidar> runLidarScene(const LidarScene & scene, LedgerGain gain)
 {
   auto model = std::make_unique<TimedLidar>(0);
   prepareFilter(model->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
   loadLidarFrame(*model, scene, scene.J, gain);
+  model->close();
+  return model;
+}
+
+std::unique_ptr<TimedLidar> runLidarScene(const LidarScene & scene, const HitKeyframes & hits, LedgerGain gain)
+{
+  auto model = std::make_unique<TimedLidar>(0);
+  prepareFilter(model->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
+  loadLidarFrame(*model, scene, hits, gain);
   model->close();
   return model;
 }
@@ -1842,8 +1883,10 @@ Gain6 gaugeSeparatedGain(const Gain6 & gauge,
 }
 
 // The gauge rows' gain K_N and the Schmidt gain K* of a gauge-separated frame, solved as the filter solves them: with
-// the filter's ledger lent, first on the tilt-only sensitivities, then on the whole ones.
-void solveGaugeAndSchmidtRows(const TimedLidar & model, const Cov & P, Gain6 & gaugeRows, Gain6 & schmidtRows)
+// the filter's ledger lent, first on the tilt-only sensitivities with the pose rows relative to the hit keyframes
+// (Theorem 4), then on the whole ones. mapRelative false gives the gauge rows the Schmidt numerator Cov(e_pose, nu).
+void solveGaugeAndSchmidtRows(
+  const TimedLidar & model, const Cov & P, Gain6 & gaugeRows, Gain6 & schmidtRows, bool mapRelative = true)
 {
   lio_slam_core::HitKeyframePrior prior = model.prior;
   prior.thetaCov = model.filter.thetaCovariance();
@@ -1853,25 +1896,32 @@ void solveGaugeAndSchmidtRows(const TimedLidar & model, const Cov & P, Gain6 & g
   prior.poseTheta = prior.gaugePoseTheta;
   prior.anchorTheta = prior.gaugeAnchorTheta;
   lio_slam_core::CollectiveSkfUpdate<6, 23> tiltOnly;
-  lio_slam_core::solveCollectiveGain<6, 23>(P, prior, model.equations, Cov::Identity(), nullptr, tiltOnly);
+  const auto statistic =
+    lio_slam_core::reduceCollectiveAnchor<6, 23>(prior, model.equations, Cov::Identity(), tiltOnly);
+  lio_slam_core::solveReducedCollectiveGain<6, 23>(
+    P, prior, statistic, Cov::Identity(), nullptr, tiltOnly, mapRelative);
   gaugeRows = tiltOnly.gain;
   schmidtRows = schmidt.gain;
 }
 
-// The gauge rows' correction c_p (S_p + D_N Sigma D_N^T)^-1 z in unwhitened form: the rows' own covariance G^-1, the
+// The gauge rows' correction c (S_p + D_N Sigma D_N^T)^-1 z in unwhitened form: the rows' own covariance G^-1, the
 // frame's prior pose covariance, the keyframe's carried to the frame, and the ledger's tilt across u that the frame
-// and the keyframe disagree on, d_N = S (J's pose rows + D - gamma a). The keyframe is uncorrelated with the state.
+// and the keyframe disagree on, d_N = S (J's pose rows + D - gamma a). The keyframe is uncorrelated with the state, so
+// the pose rows' numerator c, Cov(e_pose - gamma e_k, nu) (Theorem 4), carries its covariance too.
 Delta gaugeRowsCorrection(const LidarScene & scene, const Filter::ThetaCovariance & sigma, const Eigen::Vector3d & u)
 {
   PoseTheta disagreement = scene.J.topRows<6>() + scene.poseTheta;
   Eigen::Matrix<double, 6, 6> innovation = scene.P.topLeftCorner<6, 6>() + scene.G.inverse();
+  Eigen::Matrix<double, 23, 6> numerator = scene.P.leftCols<6>();
   if (scene.keyframe) {
     disagreement -= scene.gamma * scene.keyframeTheta;
-    innovation += scene.gamma * scene.keyframeCov * scene.gamma.transpose();
+    const Eigen::Matrix<double, 6, 6> carried = scene.gamma * scene.keyframeCov * scene.gamma.transpose();
+    innovation += carried;
+    numerator.topRows<6>() += carried;
   }
   const PoseTheta tilt = poseTiltProjection(u) * disagreement;
   innovation += tilt * sigma * tilt.transpose();
-  return scene.P.leftCols<6>() * innovation.ldlt().solve(scene.G.ldlt().solve(scene.b));
+  return numerator * innovation.ldlt().solve(scene.G.ldlt().solve(scene.b));
 }
 
 // Lemma A after a frame without keyframes and a zero residual, so the reset is the identity: with the update's own
@@ -2008,6 +2058,82 @@ LidarScene leverScene(bool groundOnOneLine, double & tiltDifference)
   return scene;
 }
 
+constexpr double kPivotDistance = 90.0;
+constexpr double kFarWallReach = 30.0;
+
+// Two keyframe generations: an old keyframe 4 m behind the robot and a new one the robot has just cloned. Between them
+// the recent path turned as a whole by 2 mrad about a pivot kPivotDistance to the left, which at the robot is the
+// pose direction m = (u x (p - c), u) = (kPivotDistance, 0, 0, 0, 0, 1): the robot and the new keyframe carry it, the
+// old keyframe does not, and the old generation's own error is 1 mm and 0.1 mrad. The frame registers the ground and
+// a wall across the track 10 m ahead against the new keyframe's map and a far wall along the track, 6 m to the left
+// from 20 to kFarWallReach m ahead, against both: its sections alternate between the two. Frame and keyframes read
+// the ledger alike, so the Schmidt gain is the passive one and the gauge rows take Theorem 4's numerator alone. The
+// frame reads the robot `offset` across the track.
+LidarScene twoGenerationScene(double offset, HitKeyframes & hits)
+{
+  constexpr double kRowSigma = 0.05;
+  constexpr double kTurnSigma = 2e-3;
+  constexpr std::size_t kOld = 0;
+  constexpr std::size_t kNew = 1;
+  LidarScene scene;
+  Eigen::Matrix<double, 6, 1> turn;
+  turn << kPivotDistance, 0.0, 0.0, 0.0, 0.0, 1.0;
+  Eigen::Matrix<double, 6, 6> generation = Eigen::Matrix<double, 6, 6>::Zero();
+  generation.diagonal() << 1e-6, 1e-6, 1e-6, 1e-8, 1e-8, 1e-8;
+  const Eigen::Matrix<double, 6, 6> fresh = generation + kTurnSigma * kTurnSigma * turn * turn.transpose();
+  scene.P.topLeftCorner<6, 6>() = fresh;
+  scene.P.diagonal().segment<6>(6).setConstant(1e-5);
+  scene.P.diagonal().segment<3>(12).setConstant(1e-4);
+  scene.P.diagonal().tail<8>().setConstant(1e-6);
+
+  Eigen::Matrix<double, 6, 6> behind = Eigen::Matrix<double, 6, 6>::Identity();
+  behind.block<3, 3>(0, 3) = -makeSkew3(Eigen::Vector3d(4.0, 0.0, 0.0));
+  const Eigen::Matrix<double, 6, 6> behindInverse = behind.inverse();
+  hits.gamma = {behind, Eigen::Matrix<double, 6, 6>::Identity()};
+  hits.liveAnchor = Eigen::MatrixXd::Zero(23, 12);
+  hits.liveAnchor.block<6, 6>(0, 0) = generation * behindInverse.transpose();
+  hits.liveAnchor.block<6, 6>(0, 6) = fresh;
+  hits.anchor = Eigen::MatrixXd::Zero(12, 12);
+  hits.anchor.block<6, 6>(0, 0) = behindInverse * generation * behindInverse.transpose();
+  hits.anchor.block<6, 6>(0, 6) = behindInverse * generation;
+  hits.anchor.block<6, 6>(6, 0) = hits.anchor.block<6, 6>(0, 6).transpose();
+  hits.anchor.block<6, 6>(6, 6) = fresh;
+
+  hits.slotG.assign(2, Eigen::Matrix<double, 6, 6>::Zero());
+  const auto addRow = [&hits](std::size_t owner, const Eigen::Vector3d & point, const Eigen::Vector3d & normal) {
+    Eigen::Matrix<double, 6, 1> h;
+    h << normal, point.cross(normal);
+    hits.slotG[owner] += h * h.transpose() / (kRowSigma * kRowSigma);
+  };
+  for (int i = 0; i < 6; ++i) {
+    for (const double z : {0.5, 1.5}) {
+      addRow(i % 2 == 0 ? kOld : kNew, Eigen::Vector3d(20.0 + 2.0 * i, 6.0, z), -Eigen::Vector3d::UnitY());
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      addRow(kNew, Eigen::Vector3d(-6.0 + 4.0 * i, -4.0 + 8.0 / 3.0 * j, -0.5), Eigen::Vector3d::UnitZ());
+    }
+  }
+  for (int j = 0; j < 6; ++j) {
+    for (const double z : {0.0, 1.0}) {
+      addRow(kNew, Eigen::Vector3d(10.0, -8.0 + 3.2 * j, z), -Eigen::Vector3d::UnitX());
+    }
+  }
+  scene.G = hits.slotG[kOld] + hits.slotG[kNew];
+  Eigen::Matrix<double, 6, 1> across = Eigen::Matrix<double, 6, 1>::Zero();
+  across(1) = offset;
+  scene.b = scene.G * across;
+
+  const Eigen::Vector3d still = Eigen::Vector3d::Zero();
+  scene.poseTheta.leftCols<7>() =
+    fast_lio::calibrationAsPoseError(Eigen::Matrix3d::Identity(), kLidarRotationImu, kLidarPositionImu, still, still);
+  hits.anchorTheta = Eigen::MatrixXd::Zero(12, 13);
+  hits.anchorTheta.topRows<6>() = behindInverse * scene.poseTheta;
+  hits.anchorTheta.bottomRows<6>() = scene.poseTheta;
+  return scene;
+}
+
 // The stationary closure's two rows at `rotation`: the specific force's direction, a = R^T g_up, read in a basis
 // across it, through the attitude, the accelerometer bias and the gravity's own tangent.
 Eigen::Matrix<double, 2, 23> gravityClosureRows(const Eigen::Matrix3d & rotation)
@@ -2070,10 +2196,11 @@ TEST(GaugeSeparatedLedgerGain, ManifoldFixedPointKeepsThePassiveGain)
 }
 
 // Theorem 5.2: where the frame and the keyframe tilt the map alike, D_N = 0, the gauge rows' gain is the passive
-// one however far apart the ledger puts their positions and headings. The extrinsic rows and the turn about gravity
-// take it, position takes what it takes of a shift or a turn about gravity, without the discount the Schmidt rows
-// would give it, and every other row is the Schmidt one. Theorem 5.3: a frame registered as tilted across its up,
-// which the passive rows take partly for a displacement, moves position not at all.
+// one however far apart the ledger puts their positions and headings, its pose rows taken relative to the keyframe
+// (Theorem 4). The extrinsic rows and the turn about gravity take it, position takes what it takes of a shift or a
+// turn about gravity, without the discount the Schmidt rows would give it, and every other row is the Schmidt one.
+// Theorem 5.3: a frame registered as tilted across its up, which the passive rows take partly for a displacement,
+// moves position not at all.
 TEST(GaugeSeparatedLedgerGain, SameTiltPlacementKeepsThePassiveGaugeRows)
 {
   std::mt19937 rng(20261211U);
@@ -2127,12 +2254,20 @@ TEST(GaugeSeparatedLedgerGain, SameTiltPlacementKeepsThePassiveGaugeRows)
   const gauge::Gain6 & kg = separated->filter.clusteredPoseUpdate().gain;
   const double passiveScale = kp.cwiseAbs().maxCoeff();
   const double schmidtScale = ks.cwiseAbs().maxCoeff();
+  // The keyframe is uncorrelated with the state, so the pose rows relative to it carry its covariance as well.
+  lio_slam_core::CollectiveSkfUpdate<6, 23> relative;
+  const auto passiveStatistic =
+    lio_slam_core::reduceCollectiveAnchor<6, 23>(passive->prior, passive->equations, Cov::Identity(), relative);
+  lio_slam_core::solveReducedCollectiveGain<6, 23>(
+    scene.P, passive->prior, passiveStatistic, Cov::Identity(), nullptr, relative, true);
+  const gauge::Gain6 & kr = relative.gain;
+  ASSERT_GT((kr.topRows<6>() - kp.topRows<6>()).cwiseAbs().maxCoeff(), 1e-8 * passiveScale);
   const Eigen::Matrix<double, 6, 6> modes = lio_slam_core::whitenLidarStatistic(separated->equations).modes;
-  const Eigen::Matrix<double, 3, 4> passiveTakes = kp.topRows<3>() * modes * gauge::shiftAndTurn(u);
+  const Eigen::Matrix<double, 3, 4> passiveTakes = kr.topRows<3>() * modes * gauge::shiftAndTurn(u);
   EXPECT_LT((kg.topRows<3>() * modes * gauge::shiftAndTurn(u) - passiveTakes).cwiseAbs().maxCoeff(),
             1e-12 * passiveTakes.cwiseAbs().maxCoeff());
   EXPECT_LT((kg.middleRows<6>(6) - kp.middleRows<6>(6)).cwiseAbs().maxCoeff(), 1e-12 * passiveScale);
-  EXPECT_LT((u.transpose() * (kg.middleRows<3>(3) - kp.middleRows<3>(3))).cwiseAbs().maxCoeff(), 1e-12 * passiveScale);
+  EXPECT_LT((u.transpose() * (kg.middleRows<3>(3) - kr.middleRows<3>(3))).cwiseAbs().maxCoeff(), 1e-12 * passiveScale);
   const Eigen::Matrix3d across = Eigen::Matrix3d::Identity() - u * u.transpose();
   EXPECT_LT((across * (kg.middleRows<3>(3) - ks.middleRows<3>(3))).cwiseAbs().maxCoeff(), 1e-12 * schmidtScale);
   EXPECT_LT((kg.bottomRows<11>() - ks.bottomRows<11>()).cwiseAbs().maxCoeff(), 1e-12 * schmidtScale);
@@ -2578,4 +2713,220 @@ TEST(GaugeSeparatedLedgerGain, ContractionGuardCoversTheMixedGain)
   EXPECT_LE(gauge::gelfandBound256(modes * guarded.topRows<6>()), 0.95 * (1.0 + 1e-12));
   EXPECT_LE(gauge::spectralRadius(modes * guarded.topRows<6>()), 0.95);
   gauge::expectLedgerIdentity(*model, scene);
+}
+
+// Theorem 4 with two keyframe generations: the robot and the new keyframe carry a turn of the recent path about a
+// distant pivot that the old keyframe does not, and the far wall the frame reads belongs to both. The gauge rows
+// answer the pose relative to the keyframes, so H K_N has real eigenvalues in [0, 1): a cross-track offset moves the
+// robot across by less than itself and not along the track, turns it by less than would move the far wall by the
+// offset, and moves the registration by less than the offset. With the Schmidt numerator Cov(e_pose, nu) the gauge
+// rows read the offset through the old keyframe's share of the far wall and answer it along the whole turn: H K_N
+// has an eigenvalue above one, and the Schmidt rows, held back by the contraction guard, still move the robot along
+// the track by more than twice the offset.
+TEST(GaugeSeparatedLedgerGain, TwoKeyframeGenerationsLeaveTheGaugeRowsAContraction)
+{
+  using Square6 = Eigen::Matrix<double, 6, 6>;
+  constexpr double kOffset = 0.05;
+  gauge::HitKeyframes hits;
+  const gauge::LidarScene scene = gauge::twoGenerationScene(kOffset, hits);
+  auto separated = std::make_unique<TimedLidar>(0);
+  gauge::prepareFilter(
+    separated->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
+  gauge::loadLidarFrame(*separated, scene, hits, gauge::LedgerGain::kGaugeSeparated);
+  gauge::Gain6 kn, ks, schmidtNumerator, unused;
+  gauge::solveGaugeAndSchmidtRows(*separated, scene.P, kn, ks);
+  gauge::solveGaugeAndSchmidtRows(*separated, scene.P, schmidtNumerator, unused, false);
+  separated->close();
+  ASSERT_LT(gauge::guardedBound(*separated), 0.95);
+
+  const auto statistic = lio_slam_core::whitenLidarStatistic(separated->equations);
+  const auto spectrum = Eigen::EigenSolver<Square6>(statistic.modes * kn.topRows<6>(), false).eigenvalues();
+  EXPECT_LT(spectrum.imag().cwiseAbs().maxCoeff(), 1e-12);
+  EXPECT_GT(spectrum.real().minCoeff(), -1e-12);
+  EXPECT_LT(spectrum.real().maxCoeff(), 1.0);
+  const gauge::Gain6 & kg = separated->filter.clusteredPoseUpdate().gain;
+  const gauge::Gain6 mixed = gauge::gaugeSeparatedGain(kn, ks, Eigen::Vector3d::UnitZ(), statistic.modes);
+  EXPECT_LT((kg - mixed).cwiseAbs().maxCoeff(), 1e-12 * mixed.cwiseAbs().maxCoeff());
+
+  const Delta & dg = separated->filter.clusteredPoseUpdate().kh;
+  ASSERT_GT(dg(1), 0.5 * kOffset);
+  EXPECT_LT(dg(1), kOffset);
+  EXPECT_LT(std::abs(dg(0)), 0.01 * kOffset);
+  EXPECT_LT(std::abs(dg(5)) * gauge::kFarWallReach, kOffset);
+  EXPECT_LT((statistic.modes * dg.head<6>()).norm(), statistic.z.norm());
+
+  const auto schmidtSpectrum =
+    Eigen::EigenSolver<Square6>(statistic.modes * schmidtNumerator.topRows<6>(), false).eigenvalues();
+  EXPECT_GT(schmidtSpectrum.real().maxCoeff(), 1.2);
+  const auto schmidt = gauge::runLidarScene(scene, hits, gauge::LedgerGain::kSchmidt);
+  const Delta & ds = schmidt->filter.clusteredPoseUpdate().kh;
+  EXPECT_GT(std::abs(ds(0)), 2.0 * kOffset);
+  EXPECT_GT(std::abs(ds(5)) * gauge::kFarWallReach, kOffset);
+  EXPECT_GT((statistic.modes * ds.head<6>()).norm(), statistic.z.norm());
+}
+
+// Theorem 4(e): a keyframe the robot cloned and has since left by its own process noise, e_pose = gamma e_k + w with
+// w independent of e_k, is uncorrelated with the robot's error relative to it, so Xi = 0: the gauge rows relative to
+// it are the rows the Schmidt numerator gives, and the filter's gain is the mixed gain built from them. The same
+// keyframe written by a state the live one is not correlated with has Xi != 0.
+TEST(GaugeSeparatedLedgerGain, FreshKeyframeKeepsTheGaugeRows)
+{
+  std::mt19937 rng(20261216U);
+  gauge::LidarScene scene;
+  scene.rotation = expSO3(Eigen::Vector3d(0.2, -0.35, 0.8));
+  Eigen::Matrix<double, 6, 1> keyframeSigma;
+  keyframeSigma << 0.02, 0.02, 0.02, 3e-3, 3e-3, 3e-3;
+  const Eigen::Matrix<double, 6, 6> keyframeCov = gauge::correlatedCovariance<6>(rng, keyframeSigma);
+  Eigen::Matrix<double, 6, 6> gamma = Eigen::Matrix<double, 6, 6>::Identity();
+  gamma.block<3, 3>(0, 3) = -makeSkew3(Eigen::Vector3d(1.5, -0.8, 0.2));
+  gamma.block<3, 3>(3, 3) = expSO3(Eigen::Vector3d(0.0, 0.0, 0.3)).transpose();
+  scene.P = gauge::correlatedCovariance<23>(rng, gauge::priorSigmas());
+  scene.P.topLeftCorner<6, 6>() += gamma * keyframeCov * gamma.transpose();
+  Eigen::Matrix<double, 7, 1> ledgerSigma;
+  ledgerSigma << 0.01, 0.01, 0.01, gauge::kExtrinsicAngleSigma, gauge::kExtrinsicAngleSigma,
+    gauge::kExtrinsicAngleSigma, 0.001;
+  scene.ledger = gauge::correlatedCovariance<7>(rng, ledgerSigma);
+  scene.J.leftCols<7>() = 0.3 * gauge::gaussian<23, 7>(rng);
+  scene.J.topRows<6>() /= 3.0;
+  scene.poseTheta.leftCols<7>() = 0.5 * gauge::gaussian<6, 7>(rng);
+  const Eigen::HouseholderQR<Eigen::Matrix<double, 6, 6>> qr(gauge::gaussian<6, 6>(rng));
+  const Eigen::Matrix<double, 6, 6> q = qr.householderQ();
+  Eigen::Matrix<double, 6, 1> information;
+  information << 2e3, 5e3, 1e4, 3e4, 5e4, 1e5;
+  scene.G = q * information.asDiagonal() * q.transpose();
+  scene.G = 0.5 * (scene.G + scene.G.transpose()).eval();
+  scene.b = scene.G * (0.01 * gauge::gaussian<6, 1>(rng));
+  gauge::HitKeyframes hits;
+  hits.gamma = {gamma};
+  hits.slotG = {scene.G};
+  hits.liveAnchor = Eigen::MatrixXd::Zero(23, 6);
+  hits.liveAnchor.topRows<6>() = gamma * keyframeCov;
+  hits.anchor = keyframeCov;
+  hits.anchorTheta = Eigen::MatrixXd::Zero(6, 13);
+  hits.anchorTheta.leftCols<7>() = 0.5 * gauge::gaussian<6, 7>(rng);
+
+  const auto solveRows = [&scene](const gauge::HitKeyframes & keyframes,
+                                  gauge::Gain6 & relative,
+                                  gauge::Gain6 & schmidtNumerator,
+                                  gauge::Gain6 & schmidt) {
+    auto model = std::make_unique<TimedLidar>(0);
+    gauge::prepareFilter(
+      model->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
+    gauge::loadLidarFrame(*model, scene, keyframes, gauge::LedgerGain::kGaugeSeparated);
+    gauge::Gain6 unused;
+    gauge::solveGaugeAndSchmidtRows(*model, scene.P, relative, schmidt);
+    gauge::solveGaugeAndSchmidtRows(*model, scene.P, schmidtNumerator, unused, false);
+    model->close();
+    return model;
+  };
+  gauge::Gain6 relative, schmidtNumerator, ks;
+  const auto fresh = solveRows(hits, relative, schmidtNumerator, ks);
+  const double scale = schmidtNumerator.cwiseAbs().maxCoeff();
+  ASSERT_GT(scale, 1e-3);
+  EXPECT_LT((relative - schmidtNumerator).cwiseAbs().maxCoeff(), 1e-12 * scale);
+  const Eigen::Matrix<double, 6, 6> modes = lio_slam_core::whitenLidarStatistic(fresh->equations).modes;
+  const Eigen::Vector3d u = scene.rotation.transpose() * Eigen::Vector3d::UnitZ();
+  const gauge::Gain6 mixed = gauge::gaugeSeparatedGain(schmidtNumerator, ks, u, modes);
+  const gauge::Gain6 & kg = fresh->filter.clusteredPoseUpdate().gain;
+  // The contraction guard scales the whole gain when it fires.
+  Eigen::Index row = 0, col = 0;
+  mixed.cwiseAbs().maxCoeff(&row, &col);
+  const double shrink = kg(row, col) / mixed(row, col);
+  EXPECT_GT(shrink, 0.0);
+  EXPECT_LE(shrink, 1.0);
+  EXPECT_LT((kg - shrink * mixed).cwiseAbs().maxCoeff(), 1e-12 * mixed.cwiseAbs().maxCoeff());
+
+  gauge::HitKeyframes written = hits;
+  written.liveAnchor.setZero();
+  gauge::Gain6 writtenRelative, writtenSchmidtNumerator, writtenSchmidt;
+  solveRows(written, writtenRelative, writtenSchmidtNumerator, writtenSchmidt);
+  EXPECT_GT((writtenRelative - writtenSchmidtNumerator).cwiseAbs().maxCoeff(),
+            1e-3 * writtenSchmidtNumerator.cwiseAbs().maxCoeff());
+}
+
+// Lemma A with two keyframes and the gauge rows relative to them: whichever gain the update takes, the ledger it
+// keeps is exact. Random joint covariance of the live state and both keyframes, J, Sigma, the frame's information
+// split between the keyframes, gamma, D and the keyframes' sensitivities; the mixed gain is neither the passive nor
+// the Schmidt one, and its gauge rows are not the Schmidt numerator's. A zero residual keeps the reset the identity,
+// and the total covariance is the brute-force covariance of e+ = e_L - K nu, nu = H e + n + H_theta theta, over the
+// live state, both keyframes, the rows' unit noise and the ledger.
+TEST(GaugeSeparatedLedgerGain, LedgerIdentityHoldsUnderTheMixedGainWithTwoKeyframes)
+{
+  constexpr int kJoint = 23 + 12;
+  std::mt19937 rng(20261217U);
+  gauge::LidarScene scene;
+  scene.rotation = expSO3(Eigen::Vector3d(-0.3, 0.2, 1.4));
+  Eigen::Matrix<double, kJoint, 1> sigmas;
+  sigmas.head<23>() = gauge::priorSigmas();
+  sigmas.segment<6>(23) << 0.02, 0.02, 0.02, 3e-3, 3e-3, 3e-3;
+  sigmas.tail<6>() << 0.015, 0.015, 0.015, 2e-3, 2e-3, 2e-3;
+  const Eigen::Matrix<double, kJoint, kJoint> joint = gauge::correlatedCovariance<kJoint>(rng, sigmas);
+  scene.P = joint.topLeftCorner<23, 23>();
+  Eigen::Matrix<double, 7, 1> ledgerSigma;
+  ledgerSigma << 0.01, 0.01, 0.01, gauge::kExtrinsicAngleSigma, gauge::kExtrinsicAngleSigma,
+    gauge::kExtrinsicAngleSigma, 0.001;
+  scene.ledger = gauge::correlatedCovariance<7>(rng, ledgerSigma);
+  scene.J.leftCols<7>() = 0.3 * gauge::gaussian<23, 7>(rng);
+  scene.J.rightCols<6>() = 1e-3 * gauge::gaussian<23, 6>(rng);
+  scene.poseTheta.leftCols<7>() = 0.5 * gauge::gaussian<6, 7>(rng);
+  gauge::HitKeyframes hits;
+  Eigen::Matrix<double, 6, 1> information;
+  information << 1e3, 3e3, 5e3, 1e4, 3e4, 5e4;
+  for (int r = 0; r < 2; ++r) {
+    const Eigen::HouseholderQR<Eigen::Matrix<double, 6, 6>> qr(gauge::gaussian<6, 6>(rng));
+    const Eigen::Matrix<double, 6, 6> q = qr.householderQ();
+    const Eigen::Matrix<double, 6, 6> g = q * information.asDiagonal() * q.transpose();
+    hits.slotG.push_back(0.5 * (g + g.transpose()));
+  }
+  scene.G = hits.slotG[0] + hits.slotG[1];
+  Eigen::Matrix<double, 6, 6> gamma = Eigen::Matrix<double, 6, 6>::Identity();
+  gamma.block<3, 3>(0, 3) = -makeSkew3(Eigen::Vector3d(3.0, -1.0, 0.2));
+  gamma.block<3, 3>(3, 3) = expSO3(Eigen::Vector3d(0.0, 0.0, 0.4)).transpose();
+  hits.gamma.push_back(gamma);
+  gamma.block<3, 3>(0, 3) = -makeSkew3(Eigen::Vector3d(-1.5, 2.0, 0.0));
+  gamma.block<3, 3>(3, 3) = expSO3(Eigen::Vector3d(0.05, 0.0, -0.3)).transpose();
+  hits.gamma.push_back(gamma);
+  hits.liveAnchor = joint.topRightCorner<23, 12>();
+  hits.anchor = joint.bottomRightCorner<12, 12>();
+  hits.anchorTheta = Eigen::MatrixXd::Zero(12, 13);
+  hits.anchorTheta.leftCols<7>() = 0.5 * gauge::gaussian<12, 7>(rng);
+
+  auto separated = std::make_unique<TimedLidar>(0);
+  gauge::prepareFilter(
+    separated->filter, scene.rotation, scene.ledger, scene.P, Filter::CalibrationHistory::Zero(), false);
+  gauge::loadLidarFrame(*separated, scene, hits, gauge::LedgerGain::kGaugeSeparated);
+  gauge::Gain6 relative, schmidtNumerator, unused;
+  gauge::solveGaugeAndSchmidtRows(*separated, scene.P, relative, unused);
+  gauge::solveGaugeAndSchmidtRows(*separated, scene.P, schmidtNumerator, unused, false);
+  separated->close();
+  const auto passive = gauge::runLidarScene(scene, hits, gauge::LedgerGain::kPassive);
+  const auto schmidt = gauge::runLidarScene(scene, hits, gauge::LedgerGain::kSchmidt);
+  const gauge::Gain6 & k = separated->filter.clusteredPoseUpdate().gain;
+  const double gainScale = k.cwiseAbs().maxCoeff();
+  EXPECT_GT((k - passive->filter.clusteredPoseUpdate().gain).cwiseAbs().maxCoeff(), 1e-3 * gainScale);
+  EXPECT_GT((k - schmidt->filter.clusteredPoseUpdate().gain).cwiseAbs().maxCoeff(), 1e-3 * gainScale);
+  EXPECT_GT((relative - schmidtNumerator).topRows<6>().cwiseAbs().maxCoeff(),
+            1e-3 * relative.topRows<6>().cwiseAbs().maxCoeff());
+
+  const auto statistic = lio_slam_core::whitenLidarStatistic(separated->equations);
+  Eigen::Matrix<double, 6, kJoint> rows = Eigen::Matrix<double, 6, kJoint>::Zero();
+  rows.leftCols<6>() = statistic.modes;
+  Eigen::Matrix<double, 6, 13> ledgerRows = statistic.modes * (scene.J.topRows<6>() + scene.poseTheta);
+  for (std::size_t r = 0; r < hits.gamma.size(); ++r) {
+    const auto offset = static_cast<Eigen::Index>(6 * r);
+    const Eigen::Matrix<double, 6, 6> transform = statistic.whiten * hits.slotG[r] * hits.gamma[r];
+    rows.middleCols<6>(23 + offset) = -transform;
+    ledgerRows -= transform * hits.anchorTheta.middleRows<6>(offset);
+  }
+  Eigen::Matrix<double, 23, kJoint> carried = Eigen::Matrix<double, 23, kJoint>::Zero();
+  carried.leftCols<23>().setIdentity();
+  carried -= k * rows;
+  const Filter::CalibrationHistory ledgerPosterior = scene.J - k * ledgerRows;
+  const Cov stochastic = carried * joint * carried.transpose() + k * k.transpose();
+  const Cov expected = stochastic + ledgerPosterior * separated->filter.thetaCovariance() * ledgerPosterior.transpose();
+  EXPECT_LT((separated->filter.totalCovariance() - expected).cwiseAbs().maxCoeff(),
+            1e-10 * expected.cwiseAbs().maxCoeff());
+  EXPECT_LT((separated->filter.get_P() - stochastic).cwiseAbs().maxCoeff(), 1e-10 * stochastic.cwiseAbs().maxCoeff());
+  EXPECT_LT((*separated->filter.calibrationHistory() - ledgerPosterior).cwiseAbs().maxCoeff(),
+            1e-10 * ledgerPosterior.cwiseAbs().maxCoeff());
 }

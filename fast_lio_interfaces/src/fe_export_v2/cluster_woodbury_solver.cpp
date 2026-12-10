@@ -44,7 +44,8 @@ void solveWhitenedGain(const Eigen::MatrixBase<Derived> & pLl,
                        const WhitenedLidarStatistic<ActiveDim> & statistic,
                        const Eigen::Matrix3d * rotConsiderKeep,
                        CollectiveSkfUpdate<ActiveDim, LiveDim> & out,
-                       bool considersCalibration = false)
+                       bool considersCalibration = false,
+                       bool mapRelativePose = false)
 {
   using Active = Eigen::Matrix<double, ActiveDim, ActiveDim>;
   ClusterLiveActiveBlock<ActiveDim, LiveDim> cross =
@@ -59,6 +60,15 @@ void solveWhitenedGain(const Eigen::MatrixBase<Derived> & pLl,
   if constexpr (LiveDim >= kVelCol + 3)
     innovation.noalias() += out.velocityRows * cross.template middleRows<3>(kVelCol);
   innovation = (0.5 * (innovation + innovation.transpose())).eval();
+  // Map-relative pose rows: Cov(e_pose - e_c, nu) = Cov(e_pose, nu) - M^+ Cov(M e_c, nu). The registration places the
+  // pose only relative to the frozen keyframes, and the share of a joint correction that belongs to them is not the
+  // robot's. A mode the statistic drops is a zero row of whiten and a zero row and column of projected and etaEta, so
+  // the correction neither reads nor answers it.
+  if constexpr (ActiveDim == fe_export_v2::kPoseTangentDim) {
+    if (mapRelativePose)
+      cross.template topRows<ActiveDim>().noalias() -=
+        statistic.whiten.transpose() * (projected.transpose() - out.etaEta);
+  }
   if (considersCalibration) {
     cross += out.thetaCross;
     innovation += out.thetaInnovation;
@@ -669,8 +679,11 @@ void solveReducedCollectiveGain(const ClusterLiveCovArg<LiveDim> & pLl,
                                 const WhitenedLidarStatistic<ActiveDim> & statistic,
                                 const ClusterLiveSquare<LiveDim> & transport,
                                 const Eigen::Matrix3d * rotConsiderKeep,
-                                CollectiveSkfUpdate<ActiveDim, LiveDim> & out)
+                                CollectiveSkfUpdate<ActiveDim, LiveDim> & out,
+                                bool mapRelativePose)
 {
+  if (mapRelativePose && ActiveDim != fe_export_v2::kPoseTangentDim)
+    throw std::invalid_argument("map-relative pose rows need the pose statistic");
   out.rowNoise.setIdentity();
   out.velocityRows.setZero();
   out.sharedNoise.setZero();
@@ -690,7 +703,7 @@ void solveReducedCollectiveGain(const ClusterLiveCovArg<LiveDim> & pLl,
     out.rowNoise.noalias() += shared_scale * out.sharedNoise;
   }
   const bool considers = considerCalibration(statistic, prior, transport, out);
-  solveWhitenedGain(pLl, statistic, rotConsiderKeep, out, considers);
+  solveWhitenedGain(pLl, statistic, rotConsiderKeep, out, considers, mapRelativePose);
 }
 
 template<int ActiveDim, int LiveDim>
@@ -835,25 +848,29 @@ template void solveReducedCollectiveGain<6, 18>(const ClusterLiveCovArg<18> &,
                                                 const WhitenedLidarStatistic<6> &,
                                                 const ClusterLiveSquare<18> &,
                                                 const Eigen::Matrix3d *,
-                                                CollectiveSkfUpdate<6, 18> &);
+                                                CollectiveSkfUpdate<6, 18> &,
+                                                bool);
 template void solveReducedCollectiveGain<12, 18>(const ClusterLiveCovArg<18> &,
                                                  const HitKeyframePrior &,
                                                  const WhitenedLidarStatistic<12> &,
                                                  const ClusterLiveSquare<18> &,
                                                  const Eigen::Matrix3d *,
-                                                 CollectiveSkfUpdate<12, 18> &);
+                                                 CollectiveSkfUpdate<12, 18> &,
+                                                 bool);
 template void solveReducedCollectiveGain<6, 23>(const ClusterLiveCovArg<23> &,
                                                 const HitKeyframePrior &,
                                                 const WhitenedLidarStatistic<6> &,
                                                 const ClusterLiveSquare<23> &,
                                                 const Eigen::Matrix3d *,
-                                                CollectiveSkfUpdate<6, 23> &);
+                                                CollectiveSkfUpdate<6, 23> &,
+                                                bool);
 template void solveReducedCollectiveGain<12, 23>(const ClusterLiveCovArg<23> &,
                                                  const HitKeyframePrior &,
                                                  const WhitenedLidarStatistic<12> &,
                                                  const ClusterLiveSquare<23> &,
                                                  const Eigen::Matrix3d *,
-                                                 CollectiveSkfUpdate<12, 23> &);
+                                                 CollectiveSkfUpdate<12, 23> &,
+                                                 bool);
 
 template void solveCollectiveGain<6, 18>(const ClusterLiveCovArg<18> &,
                                          const HitKeyframePrior &,

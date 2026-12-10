@@ -200,6 +200,12 @@ bool considerCalibration(const WhitenedLidarStatistic<ActiveDim> & statistic,
 // between solveReducedCollectiveGain calls on the same reduction, those five inputs must not change, statistic must be
 // the one returned, and nothing else may write out.anchor, out.liveEta or out.etaEta: each solve then gives what
 // solveCollectiveGain would, to the bit.
+//
+// mapRelativePose asks for pose rows relative to the hit keyframes. The registration reads the pose only relative to
+// the frozen keyframes, nu = M (e_pose - e_c) + V e_vel + n with e_c their weighted error, so those rows take the
+// numerator Cov(e_pose - e_c, nu) = Cov(e_pose, nu) - M^+ Xi, Xi = projected^T - etaEta = Cov(M e_c, nu): the part of
+// a joint correction that would move the keyframes is not applied to the robot, which the frozen map cannot follow.
+// Every other row and the innovation stay as they are. Only the pose statistic (ActiveDim 6) takes it.
 template<int ActiveDim, int LiveDim>
 WhitenedLidarStatistic<ActiveDim> reduceCollectiveAnchor(const HitKeyframePrior & prior,
                                                          const SaturatedLidarNormalEquations<ActiveDim> & eq,
@@ -212,7 +218,8 @@ void solveReducedCollectiveGain(const ClusterLiveCovArg<LiveDim> & pLl,
                                 const WhitenedLidarStatistic<ActiveDim> & statistic,
                                 const ClusterLiveSquare<LiveDim> & transport,
                                 const Eigen::Matrix3d * rotConsiderKeep,
-                                CollectiveSkfUpdate<ActiveDim, LiveDim> & out);
+                                CollectiveSkfUpdate<ActiveDim, LiveDim> & out,
+                                bool mapRelativePose = false);
 
 // reduceCollectiveAnchor, then solveReducedCollectiveGain.
 template<int ActiveDim, int LiveDim>
@@ -304,25 +311,29 @@ extern template void solveReducedCollectiveGain<6, 18>(const ClusterLiveCovArg<1
                                                        const WhitenedLidarStatistic<6> &,
                                                        const ClusterLiveSquare<18> &,
                                                        const Eigen::Matrix3d *,
-                                                       CollectiveSkfUpdate<6, 18> &);
+                                                       CollectiveSkfUpdate<6, 18> &,
+                                                       bool);
 extern template void solveReducedCollectiveGain<12, 18>(const ClusterLiveCovArg<18> &,
                                                         const HitKeyframePrior &,
                                                         const WhitenedLidarStatistic<12> &,
                                                         const ClusterLiveSquare<18> &,
                                                         const Eigen::Matrix3d *,
-                                                        CollectiveSkfUpdate<12, 18> &);
+                                                        CollectiveSkfUpdate<12, 18> &,
+                                                        bool);
 extern template void solveReducedCollectiveGain<6, 23>(const ClusterLiveCovArg<23> &,
                                                        const HitKeyframePrior &,
                                                        const WhitenedLidarStatistic<6> &,
                                                        const ClusterLiveSquare<23> &,
                                                        const Eigen::Matrix3d *,
-                                                       CollectiveSkfUpdate<6, 23> &);
+                                                       CollectiveSkfUpdate<6, 23> &,
+                                                       bool);
 extern template void solveReducedCollectiveGain<12, 23>(const ClusterLiveCovArg<23> &,
                                                         const HitKeyframePrior &,
                                                         const WhitenedLidarStatistic<12> &,
                                                         const ClusterLiveSquare<23> &,
                                                         const Eigen::Matrix3d *,
-                                                        CollectiveSkfUpdate<12, 23> &);
+                                                        CollectiveSkfUpdate<12, 23> &,
+                                                        bool);
 
 extern template void solveCollectiveGain<6, 18>(const ClusterLiveCovArg<18> &,
                                                 const HitKeyframePrior &,

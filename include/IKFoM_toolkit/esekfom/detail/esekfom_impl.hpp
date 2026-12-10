@@ -1935,12 +1935,17 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
   // live cross term enters; every other row takes the Schmidt row of the filter's ledger. The Schmidt solve runs last,
   // so the update's deltaTheta is the whole ledger's. The ledger bookkeeping is exact for any gain, and the
   // measurement gets its ledger back zeroed.
+  // Theorem 4: the gauge rows take the map-relative numerator Cov(e_pose - e_c, nu). The registration reads position
+  // and the turn about gravity only relative to keyframes this filter never corrects, so of a joint correction the
+  // keyframes' share is not applied to the robot; H K_N is then (S_N - R - Theta_N) S_N^-1, a contraction for any hit
+  // set. The online-extrinsic statistic, whose modes mix the pose with the extrinsic, keeps its rows.
   const bool separated = gaugeSeparatedLedgerApplies(prior);
   Eigen::Matrix<scalar_type, n, ActiveDim> k_gauge;
   if (separated) {
     prior.thetaCov = theta_cov_;
     swapGaugeNuisance(prior);
-    lio_slam_core::solveReducedCollectiveGain(gain_prior, prior, statistic, transport, keep, update);
+    lio_slam_core::solveReducedCollectiveGain(
+      gain_prior, prior, statistic, transport, keep, update, ActiveDim == lio_slam_core::fe_export_v2::kPoseTangentDim);
     swapGaugeNuisance(prior);
     k_gauge = update.gain;
   }

@@ -1330,7 +1330,10 @@ bool FixedMapSkfCompanion::prepareRevisitGate(const MapWriteWitness & witness,
 {
   const std::optional<std::uint16_t> candSlot =
     kfMgr_.findNearestRevisitCandidate(scanCtx.positionOdom, scanCtx.currentExportEpoch, scanCtx.currentMapGeneration);
-  const SpatialAnchorRecord * candRec = candSlot.has_value() ? kfMgr_.anchorRecord(*candSlot) : nullptr;
+  if (!candSlot.has_value()) {
+    return false;
+  }
+  const SpatialAnchorRecord * candRec = kfMgr_.anchorRecord(*candSlot);
   if (candRec == nullptr) {
     return false;
   }

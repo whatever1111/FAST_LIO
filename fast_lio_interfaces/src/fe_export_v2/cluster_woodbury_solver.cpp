@@ -180,8 +180,9 @@ DeskewScore<Dim> ClusterWoodburySolver<Dim>::deskewScore(
     if (elapsed < tail_start && tail_start < time)
       integrate(tail_start);
     integrate(time);
+    const auto & opticalLever = rows[i].opticalLever;
     const Eigen::Vector3d gyroLever =
-      rows[i].opticalLever.has_value() ? *rows[i].opticalLever : Eigen::Vector3d(rows[i].h.template segment<3>(3));
+      opticalLever.has_value() ? *opticalLever : Eigen::Vector3d(rows[i].h.template segment<3>(3));
     gyro.noalias() += weights_[i] * gyroLever.transpose();
     normals.noalias() += weights_[i] * rows[i].h.template head<3>().transpose();
   }

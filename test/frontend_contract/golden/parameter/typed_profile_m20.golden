@@ -1,10 +1,10 @@
 # frontend contract golden: parameter/typed_profile_m20
-# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
+# fork_sha: fea26cff59f82cf081e125bbbd4601fb537e3854
 # arch: x86_64
 # ros_distro: humble
-# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case typed_profile_m20
-config test/frontend_contract/m20_laser_mapping.yaml sha256 d86b72c7e9c76857572dd70ffc4d88152c12f43ff53a4a1d4977167708178d59
+config test/frontend_contract/m20_laser_mapping.yaml sha256 f11f399fd351c5afab1fc9e3da844a96e03f9b1e32b9e76106cadc4a8e65a2b4
 overrides 15
 override publish.frontend_clock_domain type=string value="fixture"
 override publish.frontend_observation type=bool value=true
@@ -24,33 +24,34 @@ override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
 outcome constructed
 event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
 event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb
-event.v1 declare_back declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 declare_back declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "[RP-CONSIDER] lidar update considers roll/pitch while engulfed=1, 2.5s after a release, when the previous scan's roll/pitch information < 1500 or z_weak >= 1.10 (cap 0.0s)"
-event.v1 lost_recovery_loaded declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 read_policies declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 lost_recovery_loaded declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 read_policies declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "stationary anchor: confirm_scans=3 max_scan_gap_ns=300000000; recovery budget: total_ns=10000000000 stable_ns=1000000000 (platform policy on)"
-event.v1 anchor_gap_resolved declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 anchor_gap_resolved declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "[IMU-GAP] prior on: IMU intervals > 0.100s up to imu_coverage.max_gap_s 2.00s are bridged (gyro average, velocity held; 1-sigma accel 1.00 / 0.20 m/s^2 horizontal / vertical, rate roll/pitch 0.0 yaw 10.0 deg/s), scans without IMU samples carried; gaps > 0.30s are re-verified against the frozen map"
 log INFO laser_mapping "[IVOX] map backend = iVox (res=0.30 nearby=26 voxel_cap=50 max_voxels=5000000)"
-event.v1 map_backend declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 map_backend declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log INFO laser_mapping "p_pre->lidar_type 2"
-event.v1 read_inputs declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
-event.v1 filter_init declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 read_inputs declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
+event.v1 filter_init declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log INFO laser_mapping "stream lidar: KeepLast(8) = B 5 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound 2141.94 ms))"
 log INFO laser_mapping "stream imu: KeepLast(1003) = B 1000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound 2141.94 ms))"
 log INFO laser_mapping "Standard IMU mode: topic=/lio/imu/sequenced"
+log INFO laser_mapping "Wheel speed variances: the parameter sigmas, vx 0.075 m/s lateral 0.150 m/s (no wheel_cov_topic)"
 log INFO laser_mapping "stream wheel_twist: KeepLast(2003) = B 2000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound 2141.94 ms))"
-log INFO laser_mapping "Wheel twist subscribed: topic=/wheel_odom/twist/sequenced scale=1.000 (fusion off, parked hold on)"
-event.v1 subscriptions declared=193 names_sha256=437ea8139a6d9cc090eeeb310f94a1f73d04f6dcbaf9cb33f1be57b07572c713
-event.v1 cloud_publishers declared=193 names_sha256=437ea8139a6d9cc090eeeb310f94a1f73d04f6dcbaf9cb33f1be57b07572c713
-event.v1 odometry_publishers declared=197 names_sha256=8f2ea31ce5b1fed9d3279426b69fc65ec32c029db4bbddb02942f9ebe4bf9a73
-event.v1 scan_timer declared=197 names_sha256=8f2ea31ce5b1fed9d3279426b69fc65ec32c029db4bbddb02942f9ebe4bf9a73
-event.v1 map_timer declared=197 names_sha256=8f2ea31ce5b1fed9d3279426b69fc65ec32c029db4bbddb02942f9ebe4bf9a73
+log INFO laser_mapping "Wheel twist subscribed: topic=/wheel_odom/twist/sequenced scale=1.000 (fusion on, parked hold off)"
+event.v1 subscriptions declared=195 names_sha256=dd5edc734436f972a59e3795ed147fc5549be61f1fbf6474d0e9aaa8ef03b847
+event.v1 cloud_publishers declared=195 names_sha256=dd5edc734436f972a59e3795ed147fc5549be61f1fbf6474d0e9aaa8ef03b847
+event.v1 odometry_publishers declared=199 names_sha256=9d5bb2aa0bbdf0ba8f4e92eacf3beace64200be24a29b47ba5fd7f6217541357
+event.v1 scan_timer declared=199 names_sha256=9d5bb2aa0bbdf0ba8f4e92eacf3beace64200be24a29b47ba5fd7f6217541357
+event.v1 map_timer declared=199 names_sha256=9d5bb2aa0bbdf0ba8f4e92eacf3beace64200be24a29b47ba5fd7f6217541357
 log INFO laser_mapping "[ASYNC_MAP] off-thread ikd-tree Add enabled (FLIO_ASYNC_MAP!=0)."
-event.v1 config_id declared=197 names_sha256=8f2ea31ce5b1fed9d3279426b69fc65ec32c029db4bbddb02942f9ebe4bf9a73
+event.v1 config_id declared=199 names_sha256=9d5bb2aa0bbdf0ba8f4e92eacf3beace64200be24a29b47ba5fd7f6217541357
 log INFO laser_mapping "Node init finished."
-event.v1 constructed declared=197 names_sha256=8f2ea31ce5b1fed9d3279426b69fc65ec32c029db4bbddb02942f9ebe4bf9a73
-parameters 197
+event.v1 constructed declared=199 names_sha256=9d5bb2aa0bbdf0ba8f4e92eacf3beace64200be24a29b47ba5fd7f6217541357
+parameters 199
 param common.imu_input_type type=string value="standard" read_only=0 descriptor_type=4
 param common.imu_topic type=string value="/lio/imu" read_only=0 descriptor_type=4
 param common.lid_topic type=string value="/lio/points" read_only=0 descriptor_type=4
@@ -69,11 +70,14 @@ param filter_size_map type=double value=0.29999999999999999 read_only=0 descript
 param filter_size_surf type=double value=0.14999999999999999 read_only=0 descriptor_type=3
 param gravity_align_en type=bool value=true read_only=0 descriptor_type=1
 param gravity_align_leg_lever_arm type=double_array value=[0.32379999999999998,0,0.27929999999999999] read_only=0 descriptor_type=8
+param gravity_align_leg_vel_sigma type=double value=0.044999999999999998 read_only=0 descriptor_type=3
 param gravity_align_lin_accel_comp type=bool value=true read_only=0 descriptor_type=1
 param gravity_align_mag_ref type=double value=9.8100000000000005 read_only=0 descriptor_type=3
+param gravity_align_noise_static type=double value=0 read_only=0 descriptor_type=3
 param gravity_align_vel_sigma_scale type=double value=1 read_only=0 descriptor_type=3
 param gravity_align_window_s type=double value=1 read_only=0 descriptor_type=3
 param guard_hole_en type=bool value=true read_only=0 descriptor_type=1
+param guard_vel_reset_sigma type=double value=0.5 read_only=0 descriptor_type=3
 param imu_coverage.max_extrapolation_s type=double value=0.10000000000000001 read_only=0 descriptor_type=3
 param imu_coverage.max_gap_s type=double value=2 read_only=0 descriptor_type=3
 param imu_gap_empty_scans type=bool value=true read_only=0 descriptor_type=1
@@ -86,12 +90,13 @@ param lidar_consider_rp_en type=bool value=true read_only=0 descriptor_type=1
 param lidar_consider_rp_min_info type=double value=1500 read_only=0 descriptor_type=3
 param lidar_consider_rp_post_release_s type=double value=2.5 read_only=0 descriptor_type=3
 param lost_recovery_en type=bool value=true read_only=1 descriptor_type=1
-param mapping.acc_cov type=double value=0.0039939570888238808 read_only=0 descriptor_type=3
-param mapping.b_acc_cov type=double value=6.4356659353532566e-05 read_only=0 descriptor_type=3
-param mapping.b_gyr_cov type=double value=3.5640318696367613e-05 read_only=0 descriptor_type=3
+param mapping.acc_cov type=double value=2.3e-05 read_only=0 descriptor_type=3
+param mapping.b_acc_cov type=double value=3e-09 read_only=0 descriptor_type=3
+param mapping.b_gyr_cov type=double value=2.0000000000000001e-10 read_only=0 descriptor_type=3
 param mapping.det_range type=double value=60 read_only=0 descriptor_type=3
 param mapping.extrinsic_T type=double_array value=[-0.25380000000000003,0,-0.17929999999999999] read_only=0 descriptor_type=8
-param mapping.gyr_cov type=double value=0.0015636343949698187 read_only=0 descriptor_type=3
+param mapping.gyr_cov type=double value=2.8500000000000002e-07 read_only=0 descriptor_type=3
+param mapping.init_ba_cov type=double value=4.0000000000000003e-05 read_only=0 descriptor_type=3
 param max_iteration type=integer value=3 read_only=0 descriptor_type=2
 param nn_refresh_gate_en type=bool value=true read_only=0 descriptor_type=1
 param nn_refresh_min_shift type=double value=0.050000000000000003 read_only=0 descriptor_type=3
@@ -113,16 +118,18 @@ param runaway_on_trip type=string value="reset_map" read_only=0 descriptor_type=
 param stream_contract.lidar.burst type=integer value=5 read_only=1 descriptor_type=2
 param stream_contract.lidar.lateness_ms type=double value=0 read_only=1 descriptor_type=3
 param stream_contract.lidar.rate_max_hz type=double value=1 read_only=1 descriptor_type=3
-param wheel_cov_topic type=string value="/wheel_odom/twist_cov" read_only=0 descriptor_type=4
-param wheel_extrinsic_R type=double_array value=[1,0,0,0,1,0,0,0,1] read_only=0 descriptor_type=8
+param wheel_extrinsic_R type=double_array value=[0.99992632999999997,0,-0.01213847,0,1,0,0.01213847,0,0.99992632999999997] read_only=0 descriptor_type=8
 param wheel_lever_arm type=double_array value=[0.32379999999999998,0,0.27929999999999999] read_only=0 descriptor_type=8
 param wheel_lever_sigma type=double value=0.040000000000000001 read_only=0 descriptor_type=3
+param wheel_mount_sigma type=double value=0.0050000000000000001 read_only=0 descriptor_type=3
+param wheel_odom_en type=bool value=true read_only=0 descriptor_type=1
 param wheel_topic type=string value="/wheel_odom/twist" read_only=0 descriptor_type=4
 param wheel_vel_noise_vx type=double value=0.074999999999999997 read_only=0 descriptor_type=3
-param wheel_vel_noise_vz type=double value=0.20000000000000001 read_only=0 descriptor_type=3
+param wheel_vel_noise_vy type=double value=0.14999999999999999 read_only=0 descriptor_type=3
+param wheel_vel_noise_vz type=double value=0.12 read_only=0 descriptor_type=3
 param zupt_anchor_max_scan_gap_s type=double value=0.29999999999999999 read_only=0 descriptor_type=3
-param zupt_parked_hold_en type=bool value=true read_only=0 descriptor_type=1
-effective.v1.count 259
+param zupt_vel_reset_sigma type=double value=0.050000000000000003 read_only=0 descriptor_type=3
+effective.v1.count 261
 effective.v1 common.imu_input_type string[8] "standard"
 effective.v1 common.imu_topic string[8] "/lio/imu"
 effective.v1 common.lid_topic string[11] "/lio/points"
@@ -131,14 +138,14 @@ effective.v1 corr_gate_mad_scale float64 0x3ff0000000000000
 effective.v1 corr_gate_rot_sigma_floor_deg float64 0x3fd3333333333333
 effective.v1 corr_innov_gate_k float64 0x4004000000000000
 effective.v1 cube_side_length float64 0x4072c00000000000
-effective.v1 derived:config_id:reference_config_id bytes[32] 19281dd1061dfcc643a029e95822c3a717784edd61ae124b53847cc5fd633e36
+effective.v1 derived:config_id:reference_config_id bytes[32] 16e6cf13f3e0ce99f44baebb44ec1bf79818448b66d4c9b3bfea5677db7606e8
 effective.v1 derived:config_id:reference_contract_id bytes[32] 7f76d47e6a3b97253e1d11c9fe21871a0fe9f723b749c0bd0ad894d84054de06
 effective.v1 derived:extrinsic_and_noise:Lidar_T_wrt_IMU float64[3x1] [0xbfd03e425aee6320,0x0000000000000000,0xbfc6f34d6a161e4f]
 effective.v1 derived:extrinsic_and_noise:p_imu->Lidar_T_wrt_IMU float64[3x1] [0xbfd03e425aee6320,0x0000000000000000,0xbfc6f34d6a161e4f]
-effective.v1 derived:extrinsic_and_noise:p_imu->cov_acc_scale float64[3x1] [0x3f705bf7b14000fb,0x3f705bf7b14000fb,0x3f705bf7b14000fb]
-effective.v1 derived:extrinsic_and_noise:p_imu->cov_bias_acc float64[3x1] [0x3f10dee6fd22d845,0x3f10dee6fd22d845,0x3f10dee6fd22d845]
-effective.v1 derived:extrinsic_and_noise:p_imu->cov_bias_gyr float64[3x1] [0x3f02af90069829d8,0x3f02af90069829d8,0x3f02af90069829d8]
-effective.v1 derived:extrinsic_and_noise:p_imu->cov_gyr_scale float64[3x1] [0x3f599e5ba5b70711,0x3f599e5ba5b70711,0x3f599e5ba5b70711]
+effective.v1 derived:extrinsic_and_noise:p_imu->cov_acc_scale float64[3x1] [0x3ef81e03f705857b,0x3ef81e03f705857b,0x3ef81e03f705857b]
+effective.v1 derived:extrinsic_and_noise:p_imu->cov_bias_acc float64[3x1] [0x3e29c511dc3a41df,0x3e29c511dc3a41df,0x3e29c511dc3a41df]
+effective.v1 derived:extrinsic_and_noise:p_imu->cov_bias_gyr float64[3x1] [0x3deb7cdfd9d7bdbb,0x3deb7cdfd9d7bdbb,0x3deb7cdfd9d7bdbb]
+effective.v1 derived:extrinsic_and_noise:p_imu->cov_gyr_scale float64[3x1] [0x3e93204341733ce4,0x3e93204341733ce4,0x3e93204341733ce4]
 effective.v1 derived:filter_setters:downSizeFilterMap.leaf_size float32[3x1] [0x3e99999a,0x3e99999a,0x3e99999a]
 effective.v1 derived:filter_setters:downSizeFilterSurf.leaf float64 0x3fc3333340000000
 effective.v1 derived:frontend_activation:frontend_clock_domain string[7] "fixture"
@@ -155,6 +162,7 @@ effective.v1 derived:recovery_budget:recovery_params.total_ns int64 10000000000
 effective.v1 derived:stream_contract:imu.depth uint64 1003
 effective.v1 derived:stream_contract:lidar.depth uint64 8
 effective.v1 derived:stream_contract:wheel_twist.depth uint64 2003
+effective.v1 derived:wheel_extrinsic:R_robot_to_imu float64[3x3] [0x3fefff6580b84c37,0x0000000000000000,0xbf88dc0ddd6347f9,0x0000000000000000,0x3ff0000000000000,0x0000000000000000,0x3f88dc0ddd6347f9,0x0000000000000000,0x3fefff6580b84c37]
 effective.v1 divergence_guard_max_speed float64 0x4008000000000000
 effective.v1 fe_calibration_ledger.present bool 1
 effective.v1 fe_calibration_ledger.ref_tag string[64] "e965c12151b24a37bdbb7802db1bb9f67d003cd1d9e5f8a36b0d1ce8f6b9a3e7"
@@ -165,11 +173,14 @@ effective.v1 filter_size_map float64 0x3fd3333333333333
 effective.v1 filter_size_surf float64 0x3fc3333333333333
 effective.v1 gravity_align_en bool 1
 effective.v1 gravity_align_leg_lever_arm float64[3] [0x3fd4b923a29c779a,0x0000000000000000,0x3fd1e00d1b71758e]
+effective.v1 gravity_align_leg_vel_sigma float64 0x3fa70a3d70a3d70a
 effective.v1 gravity_align_lin_accel_comp bool 1
 effective.v1 gravity_align_mag_ref float64 0x40239eb851eb851f
+effective.v1 gravity_align_noise_static float64 0x0000000000000000
 effective.v1 gravity_align_vel_sigma_scale float64 0x3ff0000000000000
 effective.v1 gravity_align_window_s float64 0x3ff0000000000000
 effective.v1 guard_hole_en bool 1
+effective.v1 guard_vel_reset_sigma float64 0x3fe0000000000000
 effective.v1 imu_coverage.max_extrapolation_s float64 0x3fb999999999999a
 effective.v1 imu_coverage.max_gap_s float64 0x4000000000000000
 effective.v1 imu_gap_empty_scans bool 1
@@ -182,12 +193,13 @@ effective.v1 lidar_consider_rp_en bool 1
 effective.v1 lidar_consider_rp_min_info float64 0x4097700000000000
 effective.v1 lidar_consider_rp_post_release_s float64 0x4004000000000000
 effective.v1 lost_recovery_en bool 1
-effective.v1 mapping.acc_cov float64 0x3f705bf7b14000fb
-effective.v1 mapping.b_acc_cov float64 0x3f10dee6fd22d845
-effective.v1 mapping.b_gyr_cov float64 0x3f02af90069829d8
+effective.v1 mapping.acc_cov float64 0x3ef81e03f705857b
+effective.v1 mapping.b_acc_cov float64 0x3e29c511dc3a41df
+effective.v1 mapping.b_gyr_cov float64 0x3deb7cdfd9d7bdbb
 effective.v1 mapping.det_range float32 0x42700000
 effective.v1 mapping.extrinsic_T float64[3] [0xbfd03e425aee6320,0x0000000000000000,0xbfc6f34d6a161e4f]
-effective.v1 mapping.gyr_cov float64 0x3f599e5ba5b70711
+effective.v1 mapping.gyr_cov float64 0x3e93204341733ce4
+effective.v1 mapping.init_ba_cov float64 0x3f04f8b588e368f1
 effective.v1 max_iteration int32 3
 effective.v1 nn_refresh_gate_en bool 1
 effective.v1 nn_refresh_min_shift float64 0x3fa999999999999a
@@ -209,12 +221,14 @@ effective.v1 runaway_on_trip string[9] "reset_map"
 effective.v1 stream_contract.lidar.burst int64 5
 effective.v1 stream_contract.lidar.lateness_ms float64 0x0000000000000000
 effective.v1 stream_contract.lidar.rate_max_hz float64 0x3ff0000000000000
-effective.v1 wheel_cov_topic string[21] "/wheel_odom/twist_cov"
-effective.v1 wheel_extrinsic_R float64[9] [0x3ff0000000000000,0x0000000000000000,0x0000000000000000,0x0000000000000000,0x3ff0000000000000,0x0000000000000000,0x0000000000000000,0x0000000000000000,0x3ff0000000000000]
+effective.v1 wheel_extrinsic_R float64[9] [0x3fefff6580b84c37,0x0000000000000000,0xbf88dc0ddd6347f9,0x0000000000000000,0x3ff0000000000000,0x0000000000000000,0x3f88dc0ddd6347f9,0x0000000000000000,0x3fefff6580b84c37]
 effective.v1 wheel_lever_arm float64[3] [0x3fd4b923a29c779a,0x0000000000000000,0x3fd1e00d1b71758e]
 effective.v1 wheel_lever_sigma float64 0x3fa47ae147ae147b
+effective.v1 wheel_mount_sigma float64 0x3f747ae147ae147b
+effective.v1 wheel_odom_en bool 1
 effective.v1 wheel_topic string[17] "/wheel_odom/twist"
 effective.v1 wheel_vel_noise_vx float64 0x3fb3333333333333
-effective.v1 wheel_vel_noise_vz float64 0x3fc999999999999a
+effective.v1 wheel_vel_noise_vy float64 0x3fc3333333333333
+effective.v1 wheel_vel_noise_vz float64 0x3fbeb851eb851eb8
 effective.v1 zupt_anchor_max_scan_gap_s float64 0x3fd3333333333333
-effective.v1 zupt_parked_hold_en bool 1
+effective.v1 zupt_vel_reset_sigma float64 0x3fa999999999999a

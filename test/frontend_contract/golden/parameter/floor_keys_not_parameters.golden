@@ -1,8 +1,8 @@
 # frontend contract golden: parameter/floor_keys_not_parameters
-# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
+# fork_sha: fea26cff59f82cf081e125bbbd4601fb537e3854
 # arch: x86_64
 # ros_distro: humble
-# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case floor_keys_not_parameters
 config overrides-only
 overrides 20
@@ -29,29 +29,29 @@ override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
 outcome constructed
 event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
 event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb
-event.v1 declare_back declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 lost_recovery_loaded declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 read_policies declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 declare_back declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 lost_recovery_loaded declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 read_policies declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "stationary anchor: confirm_scans=3 max_scan_gap_ns=300000000; recovery budget: total_ns=0 stable_ns=1000000000 (platform policy off)"
-event.v1 anchor_gap_resolved declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 anchor_gap_resolved declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "[IVOX] map backend = iVox (res=0.50 nearby=26 voxel_cap=50 max_voxels=5000000)"
-event.v1 map_backend declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 map_backend declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log INFO laser_mapping "p_pre->lidar_type 1"
-event.v1 read_inputs declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 read_inputs declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log WARN laser_mapping "IMU tilt reference unavailable: scan window must be positive"
-event.v1 filter_init declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 filter_init declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log INFO laser_mapping "stream imu: KeepLast(1000) = B 1000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Standard IMU mode: topic=/livox/imu/sequenced"
 log INFO laser_mapping "stream wheel_twist: KeepLast(2000) = B 2000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Wheel twist subscribed: topic=/lio/twist/sequenced scale=1.000 (fusion off, parked hold off)"
-event.v1 subscriptions declared=189 names_sha256=bc964ed6057773a5ce77a4bc5d9b8870740a5679c1ce3ad1bb73b283cbbefa35
-event.v1 cloud_publishers declared=189 names_sha256=bc964ed6057773a5ce77a4bc5d9b8870740a5679c1ce3ad1bb73b283cbbefa35
-event.v1 odometry_publishers declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
-event.v1 scan_timer declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
-event.v1 map_timer declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
+event.v1 subscriptions declared=191 names_sha256=79b7f0bad5c1e3bce885209daf5742d1bb9e5558c2ec433130a53d183f56c9da
+event.v1 cloud_publishers declared=191 names_sha256=79b7f0bad5c1e3bce885209daf5742d1bb9e5558c2ec433130a53d183f56c9da
+event.v1 odometry_publishers declared=195 names_sha256=615ae371ec18aeb9d22ecc5b512a01adf3275b1616e02c0a7ae346f6d8ffee80
+event.v1 scan_timer declared=195 names_sha256=615ae371ec18aeb9d22ecc5b512a01adf3275b1616e02c0a7ae346f6d8ffee80
+event.v1 map_timer declared=195 names_sha256=615ae371ec18aeb9d22ecc5b512a01adf3275b1616e02c0a7ae346f6d8ffee80
 log INFO laser_mapping "[ASYNC_MAP] off-thread ikd-tree Add enabled (FLIO_ASYNC_MAP!=0)."
-event.v1 config_id declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
+event.v1 config_id declared=195 names_sha256=615ae371ec18aeb9d22ecc5b512a01adf3275b1616e02c0a7ae346f6d8ffee80
 log INFO laser_mapping "Node init finished."
-event.v1 constructed declared=193 names_sha256=de73ad5c7032e5a21fbbaf02e8ff0e15ecdb367cece0368d2ef70c0f53eb09d6
-parameters 193
-effective.v1.count 254
+event.v1 constructed declared=195 names_sha256=615ae371ec18aeb9d22ecc5b512a01adf3275b1616e02c0a7ae346f6d8ffee80
+parameters 195
+effective.v1.count 256

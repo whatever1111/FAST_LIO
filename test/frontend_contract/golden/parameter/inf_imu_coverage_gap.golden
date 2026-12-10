@@ -1,8 +1,8 @@
 # frontend contract golden: parameter/inf_imu_coverage_gap
-# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
+# fork_sha: fea26cff59f82cf081e125bbbd4601fb537e3854
 # arch: x86_64
 # ros_distro: humble
-# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case inf_imu_coverage_gap
 config overrides-only
 overrides 17
@@ -26,8 +26,8 @@ override stream_contract.wheel_twist_cov.rate_max_hz type=double value=1
 outcome threw std::invalid_argument: "imu_coverage limits must be finite and nonnegative"
 event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
 event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb
-event.v1 declare_back declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 lost_recovery_loaded declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 read_policies declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 declare_back declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 lost_recovery_loaded declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 read_policies declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "stationary anchor: confirm_scans=3 max_scan_gap_ns=300000000; recovery budget: total_ns=0 stable_ns=1000000000 (platform policy off)"
-event.v1 anchor_gap_resolved declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 anchor_gap_resolved declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd

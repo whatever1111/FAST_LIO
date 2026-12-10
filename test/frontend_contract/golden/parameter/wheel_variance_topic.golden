@@ -1,8 +1,8 @@
 # frontend contract golden: parameter/wheel_variance_topic
-# fork_sha: 63d4ed20485332b28de0d89b99fd7aa31802d464
+# fork_sha: fea26cff59f82cf081e125bbbd4601fb537e3854
 # arch: x86_64
 # ros_distro: humble
-# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -O3 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
 case wheel_variance_topic
 config overrides-only
 overrides 22
@@ -31,33 +31,33 @@ override wheel_vel_noise_vx type=double value=0.074999999999999997
 outcome constructed
 event.v1 declare_front declared=99 names_sha256=ee47cc267229ab4e10964b7eb8de4c1583d2e31a3a63c6bbfd5cf26ed98a1c35
 event.v1 typed_outputs declared=103 names_sha256=dae472a9842e2d365b89a46869cd70f313b1521a91e7efef7d807096181e4fdb
-event.v1 declare_back declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 lost_recovery_loaded declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
-event.v1 read_policies declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 declare_back declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 lost_recovery_loaded declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
+event.v1 read_policies declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "stationary anchor: confirm_scans=3 max_scan_gap_ns=300000000; recovery budget: total_ns=0 stable_ns=1000000000 (platform policy off)"
-event.v1 anchor_gap_resolved declared=180 names_sha256=763d06c8040a6cd01549250d1ec7148392e0ef2c917e7c0078230f6a06bd3658
+event.v1 anchor_gap_resolved declared=182 names_sha256=45432e0933ef7ce7237bcd3b0bbe61b592eb810eb471c1fd2440e6a52b98c8fd
 log INFO laser_mapping "[IVOX] map backend = iVox (res=0.50 nearby=26 voxel_cap=50 max_voxels=5000000)"
-event.v1 map_backend declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 map_backend declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log INFO laser_mapping "p_pre->lidar_type 1"
-event.v1 read_inputs declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 read_inputs declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log WARN laser_mapping "IMU tilt reference unavailable: scan window must be positive"
-event.v1 filter_init declared=183 names_sha256=83f1f79a54da7554aa5c12938d495a49cf9809979c7c8c4c860da75d988cd2e3
+event.v1 filter_init declared=185 names_sha256=37998cfda4a0d6945d431d7c404e11bf9a1145d785a4c781e586ea8e49e214fb
 log INFO laser_mapping "stream imu: KeepLast(1000) = B 1000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Standard IMU mode: topic=/livox/imu/sequenced"
 log INFO laser_mapping "stream wheel_twist_cov: KeepLast(250) = B 250 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Wheel speed variances subscribed: topic=/wheel_odom/twist_cov/sequenced depth=250, paired with /wheel_odom/twist by stamp; forward sigma floor 0.075 m/s"
 log INFO laser_mapping "stream wheel_twist: KeepLast(2000) = B 2000 + ceil(f_max 1 Hz x (L_src 0 ms + consumer service bound NOT_PROVEN, counted as 0))"
 log INFO laser_mapping "Wheel twist subscribed: topic=/wheel_odom/twist/sequenced scale=1.000 (fusion on, parked hold off)"
-event.v1 subscriptions declared=192 names_sha256=8121870dcf64d487f0fbf8471576f46420c4be7cb92c131947c8a6485d5ff3e3
-event.v1 cloud_publishers declared=192 names_sha256=8121870dcf64d487f0fbf8471576f46420c4be7cb92c131947c8a6485d5ff3e3
-event.v1 odometry_publishers declared=196 names_sha256=734af64d7cfd143f7ec8e6d1f721f47b66974f296ee4c66d9941fa5622325fae
-event.v1 scan_timer declared=196 names_sha256=734af64d7cfd143f7ec8e6d1f721f47b66974f296ee4c66d9941fa5622325fae
-event.v1 map_timer declared=196 names_sha256=734af64d7cfd143f7ec8e6d1f721f47b66974f296ee4c66d9941fa5622325fae
+event.v1 subscriptions declared=194 names_sha256=aeccf175f38b0790bcef6cc4ff39d7ed08dba93c7fad027f1e33aa9c6f9a4d89
+event.v1 cloud_publishers declared=194 names_sha256=aeccf175f38b0790bcef6cc4ff39d7ed08dba93c7fad027f1e33aa9c6f9a4d89
+event.v1 odometry_publishers declared=198 names_sha256=5bc5fba5695d0b31e7afec024349630f68d64b541d7b36bd59787360069bf356
+event.v1 scan_timer declared=198 names_sha256=5bc5fba5695d0b31e7afec024349630f68d64b541d7b36bd59787360069bf356
+event.v1 map_timer declared=198 names_sha256=5bc5fba5695d0b31e7afec024349630f68d64b541d7b36bd59787360069bf356
 log INFO laser_mapping "[ASYNC_MAP] off-thread ikd-tree Add enabled (FLIO_ASYNC_MAP!=0)."
-event.v1 config_id declared=196 names_sha256=734af64d7cfd143f7ec8e6d1f721f47b66974f296ee4c66d9941fa5622325fae
+event.v1 config_id declared=198 names_sha256=5bc5fba5695d0b31e7afec024349630f68d64b541d7b36bd59787360069bf356
 log INFO laser_mapping "Node init finished."
-event.v1 constructed declared=196 names_sha256=734af64d7cfd143f7ec8e6d1f721f47b66974f296ee4c66d9941fa5622325fae
-parameters 196
+event.v1 constructed declared=198 names_sha256=5bc5fba5695d0b31e7afec024349630f68d64b541d7b36bd59787360069bf356
+parameters 198
 param stream_contract.wheel_twist_cov.burst type=integer value=250 read_only=1 descriptor_type=2
 param stream_contract.wheel_twist_cov.lateness_ms type=double value=0 read_only=1 descriptor_type=3
 param stream_contract.wheel_twist_cov.rate_max_hz type=double value=1 read_only=1 descriptor_type=3
@@ -67,7 +67,7 @@ param wheel_lever_sigma type=double value=0.040000000000000001 read_only=0 descr
 param wheel_odom_en type=bool value=true read_only=0 descriptor_type=1
 param wheel_topic type=string value="/wheel_odom/twist" read_only=0 descriptor_type=4
 param wheel_vel_noise_vx type=double value=0.074999999999999997 read_only=0 descriptor_type=3
-effective.v1.count 258
+effective.v1.count 260
 effective.v1 derived:lever_arm:wheel_lever_arm float64[3x1] [0x3fd4b923a29c779a,0x0000000000000000,0x3fd1e00d1b71758e]
 effective.v1 derived:stream_contract:wheel_twist_cov.depth uint64 250
 effective.v1 stream_contract.wheel_twist_cov.burst int64 250

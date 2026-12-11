@@ -15,7 +15,18 @@ else()
   string(STRIP "${CMAKE_CXX_FLAGS} -std=c++14 -O3" CMAKE_CXX_FLAGS)
 endif()
 
-add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
+option(ENABLE_RELEASE_HARDENING
+  "Enable release symbol hiding, section GC, LTO, path remapping and diagnostic log stripping" OFF)
+option(ENABLE_RELEASE_LTO
+  "Enable link-time optimization when ENABLE_RELEASE_HARDENING is ON" ON)
+set(ENABLE_RELEASE_LTO_JOBS "2" CACHE STRING
+  "Parallel LTO worker count for GCC -flto=<N> when ENABLE_RELEASE_LTO is ON")
+
+if(ENABLE_RELEASE_HARDENING)
+  add_definitions(-DROOT_DIR=\"/tmp/fast_lio/\")
+else()
+  add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
+endif()
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fexceptions")
 set(CMAKE_CXX_STANDARD 17)
@@ -24,13 +35,28 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+set(_fastlio_use_gcc_lto OFF)
+if(ENABLE_RELEASE_HARDENING AND ENABLE_RELEASE_LTO AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(_fastlio_use_gcc_lto ON)
+  find_program(_fastlio_gcc_ar gcc-ar)
+  find_program(_fastlio_gcc_ranlib gcc-ranlib)
+  if(_fastlio_gcc_ar)
+    set(CMAKE_AR "${_fastlio_gcc_ar}")
+  endif()
+  if(_fastlio_gcc_ranlib)
+    set(CMAKE_RANLIB "${_fastlio_gcc_ranlib}")
+  endif()
+endif()
+
 option(ENABLE_LLD "Use LLVM lld linker when available (faster linking, lower peak RSS)" ON)
-if(ENABLE_LLD AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+if(ENABLE_LLD AND NOT _fastlio_use_gcc_lto AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   find_program(FASTLIO_LLD_EXECUTABLE ld.lld)
   if(FASTLIO_LLD_EXECUTABLE)
     message(STATUS "fast_lio: fast linker enabled: ${FASTLIO_LLD_EXECUTABLE} (-fuse-ld=lld)")
     add_link_options(-fuse-ld=lld -L/usr/local/lib)
   endif()
+elseif(_fastlio_use_gcc_lto)
+  message(STATUS "fast_lio: using GNU linker instead of lld for GCC LTO compatibility")
 endif()
 
 message(STATUS "Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
@@ -217,6 +243,43 @@ else()
 endif()
 ament_target_dependencies(fastlio_mapping_component ${dependencies})
 rclcpp_components_register_nodes(fastlio_mapping_component "LaserMappingNode")
+
+if(ENABLE_RELEASE_HARDENING AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set(_fastlio_harden_compile_opts
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+    -ffunction-sections
+    -fdata-sections
+    -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
+    -ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build
+    -g1
+  )
+  set(_fastlio_harden_link_opts
+    -Wl,--gc-sections
+    -Wl,--exclude-libs,ALL
+    -Wl,--build-id=sha1
+  )
+  if(ENABLE_RELEASE_LTO)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      list(APPEND _fastlio_harden_compile_opts -flto=thin)
+      list(APPEND _fastlio_harden_link_opts -flto=thin)
+    else()
+      list(APPEND _fastlio_harden_compile_opts -flto=${ENABLE_RELEASE_LTO_JOBS})
+      list(APPEND _fastlio_harden_link_opts -flto=${ENABLE_RELEASE_LTO_JOBS})
+    endif()
+  endif()
+  foreach(_t fastlio_esekf_ikfom fastlio_mapping_objs fastlio_mapping fastlio_mapping_component)
+    target_compile_options(${_t} PRIVATE ${_fastlio_harden_compile_opts})
+    target_compile_definitions(${_t} PRIVATE RCUTILS_LOG_MIN_SEVERITY=RCUTILS_LOG_MIN_SEVERITY_INFO)
+  endforeach()
+  foreach(_t fastlio_mapping fastlio_mapping_component)
+    target_link_options(${_t} PRIVATE ${_fastlio_harden_link_opts})
+  endforeach()
+  set(_fastlio_component_map "${CMAKE_CURRENT_SOURCE_DIR}/cmake/component_exports.map")
+  target_link_options(fastlio_mapping_component PRIVATE "-Wl,--version-script=${_fastlio_component_map}")
+  set_target_properties(fastlio_mapping_component PROPERTIES LINK_DEPENDS "${_fastlio_component_map}")
+  message(STATUS "fast_lio: release hardening enabled (LTO=${ENABLE_RELEASE_LTO}, jobs=${ENABLE_RELEASE_LTO_JOBS}, ROOT_DIR=/tmp/fast_lio/)")
+endif()
 
 # Bounded pure-math library. Runtime adapters can link it after separate acceptance.
 add_library(frontend_correlated_update STATIC src/frontend_correlated_update.cpp)

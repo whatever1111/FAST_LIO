@@ -525,6 +525,9 @@ shared_ptr<ImuProcess> p_imu(new ImuProcess());
 
 inline void dump_lio_state_to_log(FILE * fp)
 {
+  if (fp == nullptr) {
+    return;
+  }
   V3D rot_ang(Log(state_point.rot.toRotationMatrix()));
   fprintf(fp, "%lf ", Measures.lidar_beg_time - first_lidar_time);
   fprintf(fp, "%lf %lf %lf ", rot_ang(0), rot_ang(1), rot_ang(2));                             // Angle

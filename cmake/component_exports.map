@@ -1,0 +1,23 @@
+# Linker version script for fastlio_mapping_component (rclcpp_components DSO).
+#
+# Component registration executes from .init_array during dlopen() via
+# RCLCPP_COMPONENTS_REGISTER_NODE, registering a MetaObject factory into
+# libclass_loader.so. Only cross-DSO RTTI for class_loader, rclcpp_components,
+# rclcpp, and standard exceptions must remain globally visible so dynamic_cast
+# and exception unwinding work across the component_container boundary.
+# All internal FAST_LIO, ikd-Tree, iVox, and IKFoM symbols stay local.
+{
+  global:
+    _ZTIN12class_loader*;
+    _ZTSN12class_loader*;
+    _ZTIN17rclcpp_components*;
+    _ZTSN17rclcpp_components*;
+    _ZTIN6rclcpp*;
+    _ZTSN6rclcpp*;
+    _ZTISt*;
+    _ZTSSt*;
+    _ZTINSt*;
+    _ZTSNSt*;
+  local:
+    *;
+};

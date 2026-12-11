@@ -436,7 +436,7 @@ ESEKFOM_NOINLINE void esekf<state, process_noise_dof, input, measurement, measur
       K_temp += R_temp;
       K_ = P_ * h_x_.transpose() * K_temp.inverse();
 #else
-      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * R * h_v_.transpose()).inverse();
+      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
 #endif
     } else {
 #ifdef USE_sparse
@@ -450,7 +450,7 @@ ESEKFOM_NOINLINE void esekf<state, process_noise_dof, input, measurement, measur
       P_temp += K_temp;
       K_ = P_temp.inverse() * h_x_.transpose() * R_in;
 #else
-      Matrix<scalar_type, l, l> R_in = (h_v_ * R * h_v_.transpose()).inverse();
+      Matrix<scalar_type, l, l> R_in = (h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
       K_ = (h_x_.transpose() * R_in * h_x_ + P_.inverse()).inverse() * h_x_.transpose() * R_in;
 #endif
     }
@@ -629,7 +629,7 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::upda
       K_temp += R_temp;
       K_ = P_ * h_x_.transpose() * K_temp.inverse();
 #else
-      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * R * h_v_.transpose()).inverse();
+      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
 #endif
     } else {
 #ifdef USE_sparse
@@ -643,7 +643,7 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::upda
       P_temp += K_temp;
       K_ = P_temp.inverse() * h_x_.transpose() * R_in;
 #else
-      Matrix<scalar_type, l, l> R_in = (h_v_ * R * h_v_.transpose()).inverse();
+      Matrix<scalar_type, l, l> R_in = (h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
       K_ = (h_x_.transpose() * R_in * h_x_ + P_.inverse()).inverse() * h_x_.transpose() * R_in;
 #endif
     }
@@ -817,7 +817,7 @@ ESEKFOM_NOINLINE void esekf<state, process_noise_dof, input, measurement, measur
       K_temp += R_temp;
       K_ = P_ * h_x_.transpose() * K_temp.inverse();
 #else
-      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * R * h_v_.transpose()).inverse();
+      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
 #endif
     } else {
 #ifdef USE_sparse
@@ -833,7 +833,7 @@ ESEKFOM_NOINLINE void esekf<state, process_noise_dof, input, measurement, measur
       P_temp += K_temp;
       K_ = P_temp.inverse() * h_x_.transpose() * R_in;
 #else
-      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * R * h_v_.transpose()).inverse();
+      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
       K_ = (h_x_.transpose() * R_in * h_x_ + P_.inverse()).inverse() * h_x_.transpose() * R_in;
 #endif
     }
@@ -1011,7 +1011,7 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::upda
       K_temp += R_temp;
       K_ = P_ * h_x_.transpose() * K_temp.inverse();
 #else
-      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * R * h_v_.transpose()).inverse();
+      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
 #endif
     } else {
 #ifdef USE_sparse
@@ -1027,7 +1027,7 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::upda
       P_temp += K_temp;
       K_ = P_temp.inverse() * h_x_.transpose() * R_in;
 #else
-      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * R * h_v_.transpose()).inverse();
+      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
       K_ = (h_x_.transpose() * R_in * h_x_ + P_.inverse()).inverse() * h_x_.transpose() * R_in;
 #endif
     }
@@ -1200,7 +1200,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
       K_temp += R_temp;
       K_ = P_ * h_x_.transpose() * K_temp.inverse();
 #else
-      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * R * h_v_.transpose()).inverse();
+      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
 #endif
     } else {
 #ifdef USE_sparse
@@ -1216,7 +1216,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
       P_temp += K_temp;
       K_ = P_temp.inverse() * h_x_.transpose() * R_in;
 #else
-      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * R * h_v_.transpose()).inverse();
+      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
       K_ = (h_x_.transpose() * R_in * h_x_ + P_.inverse()).inverse() * h_x_.transpose() * R_in;
 #endif
     }
@@ -1392,7 +1392,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
       K_temp += R_temp;
       K_ = P_ * h_x_.transpose() * K_temp.inverse();
 #else
-      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * R * h_v_.transpose()).inverse();
+      K_ = P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose() + h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
 #endif
     } else {
 #ifdef USE_sparse
@@ -1408,7 +1408,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
       P_temp += K_temp;
       K_ = P_temp.inverse() * h_x_.transpose() * R_in;
 #else
-      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * R * h_v_.transpose()).inverse();
+      Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in = (h_v_ * Matrix<scalar_type, -1, -1>(R) * h_v_.transpose()).inverse();
       K_ = (h_x_.transpose() * R_in * h_x_ + P_.inverse()).inverse() * h_x_.transpose() * R_in;
 #endif
     }
@@ -3092,16 +3092,16 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::upda
     using StackRows = Eigen::Matrix<scalar_type, Eigen::Dynamic, n, 0, n, n>;
     using StackSquare = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic, 0, n, n>;
     using StackGain = Eigen::Matrix<scalar_type, n, Eigen::Dynamic, 0, n, n>;
-    StackRows hp(m_rows, n);
+    StackRows hp(m_rows, static_cast<int>(n));
     hp.noalias() = H * prior_total;
     StackSquare S(m_rows, m_rows);
     S.noalias() = hp * H.transpose();
     for (int i = 0; i < m_rows; i++)
       S(i, i) += R_diag(i);
     const StackSquare S_inv = S.inverse();
-    StackGain K_raw(n, m_rows);
+    StackGain K_raw(static_cast<int>(n), m_rows);
     K_raw.noalias() = hp.transpose() * S_inv;
-    StackGain K(n, m_rows);
+    StackGain K(static_cast<int>(n), m_rows);
     for (int col = 0; col < m_rows; ++col)
       K.col(col) = gain_rows.cwiseProduct(K_raw.col(col));
     dx.noalias() = K * r;
@@ -3115,11 +3115,11 @@ esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>::upda
       }
     }
     reset = apply_correction(dx);
-    StackGain reset_gain(n, m_rows);
+    StackGain reset_gain(static_cast<int>(n), m_rows);
     reset_gain.noalias() = reset * K;
     step_transition = reset;
     step_transition.noalias() -= reset_gain * H;
-    StackGain weighted_gain(n, m_rows);
+    StackGain weighted_gain(static_cast<int>(n), m_rows);
     for (int col = 0; col < m_rows; ++col)
       weighted_gain.col(col) = reset_gain.col(col) * R_diag(col);
     step_q.noalias() = weighted_gain * reset_gain.transpose();

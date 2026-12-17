@@ -147,8 +147,13 @@ def test_real_scans_idle_duplicate_rollback_restart():
     observer = rclpy.create_node("scan_contract_" + uuid.uuid4().hex, context=context)
     prefix = "/scan_contract_" + uuid.uuid4().hex
     samples, odometry = deque(maxlen=256), deque(maxlen=128)
-    subscription = observer.create_subscription(FrontendObservation, prefix + "/typed", samples.append, qos(64, False))
-    odom_subscription = observer.create_subscription(Odometry, prefix + "/odom", odometry.append, qos(32))
+    # rclpy inspects callback signatures. deque.append has no inspectable signature.
+    subscription = observer.create_subscription(
+        FrontendObservation, prefix + "/typed", lambda msg: samples.append(msg), qos(64, False)
+    )
+    odom_subscription = observer.create_subscription(
+        Odometry, prefix + "/odom", lambda msg: odometry.append(msg), qos(32)
+    )
     imu = ImuStream(observer, prefix + "/imu", qos(1000))
     lidar = observer.create_publisher(PointCloud2, prefix + "/points", qos(32))
     binary = Path(get_package_prefix("fast_lio")) / "lib/fast_lio/fastlio_mapping"

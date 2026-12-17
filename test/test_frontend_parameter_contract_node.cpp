@@ -35,6 +35,9 @@
 // executable, if run there in comparison mode, fails with that statement rather than pass.
 
 #include <rclcpp/rclcpp.hpp>
+#if __has_include(<rclcpp/version.h>)
+#include <rclcpp/version.h>
+#endif
 #include <rclcpp_components/node_factory.hpp>
 
 #include <algorithm>
@@ -1046,6 +1049,14 @@ SplitRecord referenceRecord(const std::string & case_name, bool generate, std::s
 void expectEffectiveCovers(const std::string & case_name, const SplitRecord & record)
 {
   for (const auto & entry : record.table) {
+#if defined(RCLCPP_VERSION_MAJOR) && RCLCPP_VERSION_MAJOR >= 28
+    // NodeTypeDescriptions declares its own read-only switch on Jazzy.
+    if (entry.first == "start_type_description_service") {
+      EXPECT_NE(entry.second.find(" type=bool value=true read_only=1 "), std::string::npos) << case_name;
+      EXPECT_EQ(record.effective.count(entry.first), 0u) << case_name;
+      continue;
+    }
+#endif
     if (entry.first == "use_sim_time" || entry.first.rfind("qos_overrides.", 0) == 0)
       continue;
     EXPECT_EQ(record.effective.count(entry.first), 1u)

@@ -9237,9 +9237,9 @@ ExportAgreementResult runExportAgreementChild()
     } catch (const std::exception & e) {
       failAgreement(child, std::string("exception: ") + e.what());
     }
-    (void)::write(fds[1], &child, sizeof child);
+    const ssize_t written = ::write(fds[1], &child, sizeof child);
     ::close(fds[1]);
-    ::_exit(0);
+    ::_exit(written == static_cast<ssize_t>(sizeof child) ? 0 : 1);
   }
   ::close(fds[1]);
   ExportAgreementResult received;

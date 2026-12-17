@@ -47,7 +47,11 @@
 
 #include <pcl_conversions/pcl_conversions.h>
 #include <rclcpp/rclcpp.hpp>
+#if __has_include(<tf2_ros/transform_broadcaster.hpp>)
+#include <tf2_ros/transform_broadcaster.hpp>
+#else
 #include <tf2_ros/transform_broadcaster.h>
+#endif
 
 #include <Eigen/Core>
 #include <pcl/filters/voxel_grid.h>
@@ -74,6 +78,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -5348,7 +5353,7 @@ private:
       append("\"%s\":[", name);
       for (std::size_t i = 0; i < values.size(); ++i)
         append("%s%llu", i ? "," : "", static_cast<unsigned long long>(values[i]));
-      append("],");
+      append("%s", "],");
     };
     integers("scan_time_status", a.scan_time_status);
     integers("settle_confirmations", a.confirmations);
@@ -5490,14 +5495,14 @@ private:
              static_cast<unsigned long long>(c.messages),
              static_cast<unsigned long long>(c.points));
     }
-    append("],\"process_outcomes\":[");
+    append("%s", "],\"process_outcomes\":[");
     for (std::size_t i = 0; i < a.process_outcomes.size(); ++i)
       append("%s{\"reason\":\"%s\",\"messages\":%llu,\"effective_points\":%llu}",
              i ? "," : "",
              fast_lio::imuProcessReasonName(static_cast<fast_lio::ImuProcessReason>(i)),
              static_cast<unsigned long long>(a.process_outcomes[i].messages),
              static_cast<unsigned long long>(a.process_outcomes[i].points));
-    append("],\"map_operations\":[");
+    append("%s", "],\"map_operations\":[");
     for (std::size_t i = 0; i < a.map.size(); ++i) {
       const auto & op = a.map[i];
       append(
@@ -5512,7 +5517,7 @@ private:
         static_cast<unsigned long long>(op.prior),
         static_cast<unsigned long long>(op.reused));
     }
-    append("],");
+    append("%s", "],");
     appendAdmissionDetails(append, s);
     count("queue_pending_effective", s.queue_pending);
     count("callback_unresolved_declared", s.callback_unresolved_declared);

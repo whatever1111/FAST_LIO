@@ -6,6 +6,9 @@
 // the worker and the companion see contract types only.
 
 #include <rclcpp/rclcpp.hpp>
+#if __has_include(<rclcpp/version.h>)
+#include <rclcpp/version.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -212,26 +215,31 @@ public:
       message.status_revision = now.revision;
       status->publish(message);
     });
+#if defined(RCLCPP_VERSION_MAJOR) && RCLCPP_VERSION_MAJOR >= 28
+    const rclcpp::ServicesQoS serviceQos;
+#else
+    const auto & serviceQos = rmw_qos_profile_services_default;
+#endif
     pin_ = node.create_service<PinSrv>(
       kFeExportPinService,
       [this](const std::shared_ptr<PinSrv::Request> request, std::shared_ptr<PinSrv::Response> response) {
         onPin(*request, *response);
       },
-      rmw_qos_profile_services_default,
+      serviceQos,
       group_);
     release_ = node.create_service<ReleaseSrv>(
       kFeExportReleaseService,
       [this](const std::shared_ptr<ReleaseSrv::Request> request, std::shared_ptr<ReleaseSrv::Response> response) {
         onRelease(*request, *response);
       },
-      rmw_qos_profile_services_default,
+      serviceQos,
       group_);
     query_ = node.create_service<QuerySrv>(
       kFeExportQueryService,
       [this](const std::shared_ptr<QuerySrv::Request> request, std::shared_ptr<QuerySrv::Response> response) {
         onQuery(*request, *response);
       },
-      rmw_qos_profile_services_default,
+      serviceQos,
       group_);
   }
 

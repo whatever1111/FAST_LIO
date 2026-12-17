@@ -233,6 +233,7 @@ struct SO3 : public Eigen::Quaternion<_scalar, Options> {
 	void boxplus(MTK::vectview<const scalar, DOF> vec, scalar scale=1) {
 		SO3 delta = exp(vec, scale);
 		*this = *this * delta;
+		base::normalize();
 	}
 	void boxminus(MTK::vectview<scalar, DOF> res, const SO3<scalar>& other) const {
 		res = SO3::log(other.conjugate() * *this);
@@ -242,6 +243,7 @@ struct SO3 : public Eigen::Quaternion<_scalar, Options> {
 	void oplus(MTK::vectview<const scalar, DOF> vec, scalar scale=1) {
 		SO3 delta = exp(vec, scale);
 		*this = *this * delta;
+		base::normalize();
 	}
 
 	void S2_hat(Eigen::Matrix<scalar, 3, 3> &res)

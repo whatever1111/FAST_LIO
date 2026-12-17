@@ -352,6 +352,7 @@ void esekf<state, process_noise_dof, input, measurement, measurement_noise_dof>:
 {
   x_.pos = pos_next;
   x_.rot = rot_next;
+  x_.rot.normalize();
   x_.vel = vel_next;
   exact_step_covariance(transition, step_noise, dt_sec);
 }

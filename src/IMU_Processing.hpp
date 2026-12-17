@@ -635,8 +635,9 @@ private:
       scan_deskew_.addStep(psd.gyr, step_in.rate, dt, step_in.specific_force);
       last_step_segment_ = fast_lio::DeskewSegment(step_in.rotation, step_in.rate, step_in.specific_force, gravity);
     }
-    kf_state.predict_exact_imu_step(
-      nominal.position, before.rot * SO3::exp(nominal.turn), nominal.velocity, step_.phi, step_.qd, dt);
+    SO3 next_rot = before.rot;
+    next_rot.boxplus(nominal.turn);
+    kf_state.predict_exact_imu_step(nominal.position, next_rot, nominal.velocity, step_.phi, step_.qd, dt);
     const state_ikfom & state = kf_state.get_x();
     const fast_lio::ExportStepEnd step_end{state.pos, state.rot, state.vel, V3D(in.gyro) - state.bg};
     fast_lio::stageExportSubstep(export_substeps_,

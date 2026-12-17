@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <limits>
 #include <new>
 #include <optional>
 #include <vector>
@@ -1454,4 +1455,38 @@ TEST(ImuHotPath, PredictionStepsAndTheWindowsClosuresAllocateNothing)
   EXPECT_EQ(levelled, 3);
   EXPECT_EQ(zeroed, 3);
   EXPECT_EQ(records.substeps.size(), static_cast<std::size_t>(kStepsPerScan));
+}
+
+TEST(PredictManifoldTransport, LongHorizonSO3ManifoldUpdatesPreserveUnitQuaternionNorm)
+{
+  constexpr int kSteps = 100000;
+  constexpr double kDt = 0.005;
+  constexpr double kUnitNormBound = 8.0 * std::numeric_limits<double>::epsilon();
+
+  MTK::SO3<double> q_boxplus;
+  MTK::SO3<double> q_oplus;
+  esekfom::esekf<state_ikfom, 12, input_ikfom> filter;
+  state_ikfom init_state = filter.get_x();
+  init_state.rot = MTK::SO3<double>(Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix());
+  filter.change_x(init_state);
+  const Eigen::Matrix<double, 23, 23> eye = Eigen::Matrix<double, 23, 23>::Identity();
+  const Eigen::Matrix<double, 23, 23> zero = Eigen::Matrix<double, 23, 23>::Zero();
+
+  for (int i = 0; i < kSteps; ++i) {
+    const double phase = 0.001 * static_cast<double>(i);
+    const Eigen::Vector3d turn(
+      0.005 * std::sin(phase) * kDt, 0.005 * std::cos(phase) * kDt, 0.005 * std::sin(2.0 * phase) * kDt);
+    q_boxplus.boxplus(MTK::vectview<const double, 3>(turn.data()));
+    q_oplus.oplus(MTK::vectview<const double, 3>(turn.data()));
+    const state_ikfom & before = filter.get_x();
+    filter.predict_exact_imu_step(before.pos, before.rot * MTK::SO3<double>::exp(turn), before.vel, eye, zero, kDt);
+  }
+
+  const MTK::SO3<double> q_filter = filter.get_x().rot;
+  for (const MTK::SO3<double> & q : {q_boxplus, q_oplus, q_filter}) {
+    EXPECT_LE(std::abs(q.norm() - 1.0), kUnitNormBound);
+    const Eigen::Matrix3d R = q.toRotationMatrix();
+    EXPECT_TRUE(R.isUnitary());
+    EXPECT_GT(R.determinant(), 0.0);
+  }
 }

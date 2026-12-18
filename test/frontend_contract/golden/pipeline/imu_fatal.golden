@@ -1,8 +1,8 @@
 # frontend contract golden: pipeline/imu_fatal
-# fork_sha: fea26cff59f82cf081e125bbbd4601fb537e3854
+# fork_sha: 423485dea68da0791f3c37cef99ff90c82675215
 # arch: x86_64
 # ros_distro: humble
-# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+# build: compiler=GNU 11.4.0, build_type=Debug, flags= -pthread -fexceptions -fopenmp -g1 -O1, sanitizer=
 slot 0 warm_up scan=0 start=1 end=1.05 imu=static cloud=dense guard=healthy
 scan_begin end=1.05
 imu_batch seq=1 disposition=committed reason=bootstrap samples=12 pending=1 first_id=1
@@ -107,7 +107,7 @@ h_exit.v1 end=0x3ff7333333333333 call=2 valid=1 effective=734 mean_residual=0x00
 filter_update.v1 end=0x3ff7333333333333 pos=[0x0000000000000000,0x0000000000000000,0x0000000000000000] rot_xyzw=[0x0000000000000000,0x0000000000000000,0x0000000000000000,0x3ff0000000000000] offset_R_L_I_xyzw=[0x0000000000000000,0x0000000000000000,0x0000000000000000,0x3ff0000000000000] offset_T_L_I=[0x0000000000000000,0x0000000000000000,0x0000000000000000] vel=[0x0000000000000000,0x0000000000000000,0x0000000000000000] bg=[0x0000000000000000,0x0000000000000000,0x0000000000000000] ba=[0x0000000000000000,0x0000000000000000,0x0000000000000000] grav=[0x8000000000000000,0x8000000000000000,0xc0239eb851eb851f] P=23x23 P_sha256=6a92f3b34c76cd8b071f01bd9b9c7e788bc7ff1dbd5a2c08f65842f31c9a8914 P_diag=[0x3fa47d43cea38555,0x3fa47e28ce9d20b1,0x3f8b36e3f9342525,0x3f40d817fd4dcc83,0x3f1f5611cdd88064,0x3f417104b80ec474,0x3ee4efa3a97c1548,0x3ee3ee65dd53a801,0x3ee4f8b588e368f1,0x3ee4f8b588e368f1,0x3ee4f8b588e368f1,0x3ee4f50dc6653b35,0x3ff0053956c1c680,0x3ff00905a9ff6304,0x3fd545b6c1ea939c,0x3f7433959264ceec,0x3f6c71683c181328,0x3f747b16c1f6af67,0x3f506311d6c7ae61,0x3f506311d6c7ae61,0x3f5062f2c3fc0713,0x3f1d9739df8bfcef,0x3f20b57a907b78fd]
 guard end=1.45 forced=healthy
 runaway_check end=1.45 trip=0
-pose_publish encoding=0 stamp_ns=1449999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=1450000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=5 outcome=published beg_ns=1400000000 end_ns=1450000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=static imu_n=20 gyr_max=0 acc_span=0 wheel_age=0.0099999999999999551 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=qualifying episode=1 ref_gen=0 used=0 streak=2 have_pose=1 p=[0,0,0] q=[1,0,0,0]
@@ -119,8 +119,8 @@ record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0 dq=0
-record.reference present=0 snapshot=0 revision=0 scan=5 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1452499999 effective_ns=1449999999 state_until_ns=1652499999 hr_until_ns=0
-odom stamp_ns=1449999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=5 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1452499999 effective_ns=1450000000 state_until_ns=1652499999 hr_until_ns=0
+odom stamp_ns=1450000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.00051404162750969017,-2.7181214962131519e-05,-1.1079330405875682e-23,-2.7714457403386863e-06,-6.3611861767285879e-05,0.00048907288357201764,-2.7181214962131519e-05,0.00011953815143117688,3.028696902364321e-23,1.6073226794285697e-05,2.9860785610781173e-06,0.0010939614490496974,-1.1079330405875682e-23,3.028696902364321e-23,0.00053227167528836642,4.1492846858840509e-24,1.4205365612960252e-24,3.4163499927460292e-22,-2.7714457403386863e-06,1.6073226794285697e-05,4.1492846858840509e-24,0.040018195127923185,4.5002183932847287e-07,0.0001485521307948567,-6.3611861767285879e-05,2.9860785610781173e-06,1.4205365612960252e-24,4.5002183932847287e-07,0.04002501985684271,-6.4493564871358287e-05,0.00048907288357201764,0.0010939614490496974,3.4163499927460292e-22,0.0001485521307948567,-6.4493564871358287e-05,0.013288289110749371]
 odom.twist linear=[0,0,0] angular=[0,0,0]

@@ -1,8 +1,8 @@
 # frontend contract golden: pipeline/entry_view_moving
-# fork_sha: ba710b66e069890ad3ea63e5ffb5fc683d92ffef
+# fork_sha: 423485dea68da0791f3c37cef99ff90c82675215
 # arch: x86_64
 # ros_distro: humble
-# build: compiler=GNU 11.4.0, build_type=Debug, flags=-std=c++14 -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions -fopenmp -g1 -O1, sanitizer=
+# build: compiler=GNU 11.4.0, build_type=Debug, flags= -pthread -fexceptions -fopenmp -g1 -O1, sanitizer=
 slot 0 warm_up scan=0 start=1 end=1.05 imu=static cloud=dense guard=healthy
 scan_begin end=1.05
 imu_batch seq=1 disposition=committed reason=bootstrap samples=12 pending=1 first_id=1
@@ -109,7 +109,7 @@ filter_update.v1 end=0x3ff7333333333333 pos=[0x0000000000000000,0x00000000000000
 guard end=1.45 forced=healthy
 anchor_step_fixture end=1.45 inject=0
 runaway_check end=1.45 trip=0
-pose_publish encoding=0 stamp_ns=1449999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=1450000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=5 outcome=published beg_ns=1400000000 end_ns=1450000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=static imu_n=20 gyr_max=0 acc_span=0 wheel_age=0.0099999999999999551 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=qualifying episode=1 ref_gen=0 used=0 streak=2 have_pose=1 p=[0,0,0] q=[1,0,0,0]
@@ -121,8 +121,8 @@ record.post have=1 p=[0,0,0] q=[1,0,0,0] v=[0,0,0]
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0 dq=0
-record.reference present=0 snapshot=0 revision=0 scan=5 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1452499999 effective_ns=1449999999 state_until_ns=1652499999 hr_until_ns=0
-odom stamp_ns=1449999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=5 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=1452499999 effective_ns=1450000000 state_until_ns=1652499999 hr_until_ns=0
+odom stamp_ns=1450000000 frame="lidar_odom" child="body"
 odom.pose p=[0,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.00051404162750969017,-2.7181214962131519e-05,-1.1079330405875682e-23,-2.7714457403386863e-06,-6.3611861767285879e-05,0.00048907288357201764,-2.7181214962131519e-05,0.00011953815143117688,3.028696902364321e-23,1.6073226794285697e-05,2.9860785610781173e-06,0.0010939614490496974,-1.1079330405875682e-23,3.028696902364321e-23,0.00053227167528836642,4.1492846858840509e-24,1.4205365612960252e-24,3.4163499927460292e-22,-2.7714457403386863e-06,1.6073226794285697e-05,4.1492846858840509e-24,0.040018195127923185,4.5002183932847287e-07,0.0001485521307948567,-6.3611861767285879e-05,2.9860785610781173e-06,1.4205365612960252e-24,4.5002183932847287e-07,0.04002501985684271,-6.4493564871358287e-05,0.00048907288357201764,0.0010939614490496974,3.4163499927460292e-22,0.0001485521307948567,-6.4493564871358287e-05,0.013288289110749371]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -340,7 +340,7 @@ filter_update.v1 end=0x4000666666666666 pos=[0x3fc95cc644f1ca80,0xbfa739af8d28d0
 guard end=2.0499999999999998 forced=healthy
 anchor_step_fixture end=2.0499999999999998 inject=1
 runaway_check end=2.0499999999999998 trip=0
-pose_publish encoding=0 stamp_ns=2049999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2050000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=11 outcome=published beg_ns=2000000000 end_ns=2050000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999998233 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -352,8 +352,8 @@ record.post have=1 p=[0.20000000000000001,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.015784284072382929 dq=0.02810396621800992
-record.reference present=0 snapshot=0 revision=0 scan=11 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2052500000 effective_ns=2049999999 state_until_ns=2252500000 hr_until_ns=0
-odom stamp_ns=2049999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=11 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2052500000 effective_ns=2050000000 state_until_ns=2252500000 hr_until_ns=0
+odom stamp_ns=2050000000 frame="lidar_odom" child="body"
 odom.pose p=[0.20000000000000001,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -388,7 +388,7 @@ filter_update.v1 end=0x4001333333333333 pos=[0x3fce5f608c508867,0xbfa72aca8781bc
 guard end=2.1499999999999999 forced=healthy
 anchor_step_fixture end=2.1499999999999999 inject=1
 runaway_check end=2.1499999999999999 trip=0
-pose_publish encoding=0 stamp_ns=2149999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2150000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=12 outcome=published beg_ns=2100000000 end_ns=2150000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.00999999999999991 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -400,8 +400,8 @@ record.post have=1 p=[0.23999999999999999,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.015961888916367423 dq=0.028150614522101471
-record.reference present=0 snapshot=0 revision=0 scan=12 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2152499999 effective_ns=2149999999 state_until_ns=2352499999 hr_until_ns=0
-odom stamp_ns=2149999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=12 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2152499999 effective_ns=2150000000 state_until_ns=2352499999 hr_until_ns=0
+odom stamp_ns=2150000000 frame="lidar_odom" child="body"
 odom.pose p=[0.23999999999999999,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -484,7 +484,7 @@ filter_update.v1 end=0x4002cccccccccccc pos=[0x3fd44c8da9610f41,0xbfa732767a3b05
 guard end=2.3499999999999996 forced=healthy
 anchor_step_fixture end=2.3499999999999996 inject=1
 runaway_check end=2.3499999999999996 trip=0
-pose_publish encoding=0 stamp_ns=2349999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2350000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=14 outcome=published beg_ns=2300000000 end_ns=2350000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999996446 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -496,8 +496,8 @@ record.post have=1 p=[0.32000000000000001,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.01614653831507756 dq=0.028056676001708105
-record.reference present=0 snapshot=0 revision=0 scan=14 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2352500000 effective_ns=2349999999 state_until_ns=2552500000 hr_until_ns=0
-odom stamp_ns=2349999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=14 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2352500000 effective_ns=2350000000 state_until_ns=2552500000 hr_until_ns=0
+odom stamp_ns=2350000000 frame="lidar_odom" child="body"
 odom.pose p=[0.32000000000000001,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -532,7 +532,7 @@ filter_update.v1 end=0x4003999999999999 pos=[0x3fd6e4965ae8a8d9,0xbfa73da09448a5
 guard end=2.4499999999999997 forced=healthy
 anchor_step_fixture end=2.4499999999999997 inject=1
 runaway_check end=2.4499999999999997 trip=0
-pose_publish encoding=0 stamp_ns=2449999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2450000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=15 outcome=published beg_ns=2400000000 end_ns=2450000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999997331 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -544,8 +544,8 @@ record.post have=1 p=[0.35999999999999999,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016138600305030146 dq=0.028002236124234647
-record.reference present=0 snapshot=0 revision=0 scan=15 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2452500000 effective_ns=2449999999 state_until_ns=2652500000 hr_until_ns=0
-odom stamp_ns=2449999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=15 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2452500000 effective_ns=2450000000 state_until_ns=2652500000 hr_until_ns=0
+odom stamp_ns=2450000000 frame="lidar_odom" child="body"
 odom.pose p=[0.35999999999999999,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -580,7 +580,7 @@ filter_update.v1 end=0x4004666666666666 pos=[0x3fd99f2ad6db854b,0xbfa778b3b8429c
 guard end=2.5499999999999998 forced=healthy
 anchor_step_fixture end=2.5499999999999998 inject=1
 runaway_check end=2.5499999999999998 trip=0
-pose_publish encoding=0 stamp_ns=2549999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2550000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=16 outcome=published beg_ns=2500000000 end_ns=2550000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999998233 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -592,8 +592,8 @@ record.post have=1 p=[0.40000000000000002,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016255591321223846 dq=0.028038079364288686
-record.reference present=0 snapshot=0 revision=0 scan=16 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2552500000 effective_ns=2549999999 state_until_ns=2752500000 hr_until_ns=0
-odom stamp_ns=2549999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=16 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2552500000 effective_ns=2550000000 state_until_ns=2752500000 hr_until_ns=0
+odom stamp_ns=2550000000 frame="lidar_odom" child="body"
 odom.pose p=[0.40000000000000002,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -628,7 +628,7 @@ filter_update.v1 end=0x4005333333333333 pos=[0x3fdc2e6457d1bd02,0xbfa78ba2d2f457
 guard end=2.6499999999999999 forced=healthy
 anchor_step_fixture end=2.6499999999999999 inject=1
 runaway_check end=2.6499999999999999 trip=0
-pose_publish encoding=0 stamp_ns=2649999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2650000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=17 outcome=published beg_ns=2600000000 end_ns=2650000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.00999999999999991 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -640,8 +640,8 @@ record.post have=1 p=[0.44,0,0] q=[1,0,0,0] v=[0.40000000000000002,-0.2999999999
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016644287741646061 dq=0.028380393380645123
-record.reference present=0 snapshot=0 revision=0 scan=17 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2652499999 effective_ns=2649999999 state_until_ns=2852499999 hr_until_ns=0
-odom stamp_ns=2649999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=17 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2652499999 effective_ns=2650000000 state_until_ns=2852499999 hr_until_ns=0
+odom stamp_ns=2650000000 frame="lidar_odom" child="body"
 odom.pose p=[0.44,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -724,7 +724,7 @@ filter_update.v1 end=0x4006cccccccccccc pos=[0x3fe09d895c91d2fa,0xbfa7788cf82c2d
 guard end=2.8499999999999996 forced=healthy
 anchor_step_fixture end=2.8499999999999996 inject=1
 runaway_check end=2.8499999999999996 trip=0
-pose_publish encoding=0 stamp_ns=2849999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2850000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=19 outcome=published beg_ns=2800000000 end_ns=2850000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999996446 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -736,8 +736,8 @@ record.post have=1 p=[0.52000000000000002,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016545892405395987 dq=0.028147035719023349
-record.reference present=0 snapshot=0 revision=0 scan=19 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2852500000 effective_ns=2849999999 state_until_ns=3052500000 hr_until_ns=0
-odom stamp_ns=2849999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=19 qualified=0 kind=1 lifecycle=2 startup=2 trust=2 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=129 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2852500000 effective_ns=2850000000 state_until_ns=3052500000 hr_until_ns=0
+odom stamp_ns=2850000000 frame="lidar_odom" child="body"
 odom.pose p=[0.52000000000000002,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -773,7 +773,7 @@ guard end=2.9499999999999997 forced=healthy
 anchor_step_fixture end=2.9499999999999997 inject=1
 runaway_check end=2.9499999999999997 trip=0
 trace "[FE-RECOVERY] v=6 event=qualified reason=stable event_seq=5 scan_seq=20 stamp_ns=2950000000 episode=1 start_ns=1550000000 deadline_ns=11550000000 elapsed_ns=1400000000 reset_count=0 path=scan"
-pose_publish encoding=0 stamp_ns=2949999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=2950000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=20 outcome=published beg_ns=2900000000 end_ns=2950000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999997331 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -785,8 +785,8 @@ record.post have=1 p=[0.56000000000000005,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016602955770474291 dq=0.027870292864816102
-record.reference present=0 snapshot=0 revision=0 scan=20 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2952500000 effective_ns=2949999999 state_until_ns=3152500000 hr_until_ns=0
-odom stamp_ns=2949999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=20 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=2952500000 effective_ns=2950000000 state_until_ns=3152500000 hr_until_ns=0
+odom stamp_ns=2950000000 frame="lidar_odom" child="body"
 odom.pose p=[0.56000000000000005,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -821,7 +821,7 @@ filter_update.v1 end=0x4008666666666666 pos=[0x3fe32a82fcdf8b06,0xbfa76a8483cbe6
 guard end=3.0499999999999998 forced=healthy
 anchor_step_fixture end=3.0499999999999998 inject=1
 runaway_check end=3.0499999999999998 trip=0
-pose_publish encoding=0 stamp_ns=3049999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=3050000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=21 outcome=published beg_ns=3000000000 end_ns=3050000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999998233 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -833,8 +833,8 @@ record.post have=1 p=[0.59999999999999998,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016604185645575104 dq=0.027835257033646473
-record.reference present=0 snapshot=0 revision=0 scan=21 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3052500000 effective_ns=3049999999 state_until_ns=3252500000 hr_until_ns=0
-odom stamp_ns=3049999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=21 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3052500000 effective_ns=3050000000 state_until_ns=3252500000 hr_until_ns=0
+odom stamp_ns=3050000000 frame="lidar_odom" child="body"
 odom.pose p=[0.59999999999999998,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -869,7 +869,7 @@ filter_update.v1 end=0x4009333333333333 pos=[0x3fe47370d5d913c0,0xbfa771cd9dd8d2
 guard end=3.1499999999999999 forced=healthy
 anchor_step_fixture end=3.1499999999999999 inject=1
 runaway_check end=3.1499999999999999 trip=0
-pose_publish encoding=0 stamp_ns=3149999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=3150000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=22 outcome=published beg_ns=3100000000 end_ns=3150000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.00999999999999991 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -881,8 +881,8 @@ record.post have=1 p=[0.64000000000000001,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016602968488651684 dq=0.027797349182922777
-record.reference present=0 snapshot=0 revision=0 scan=22 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3152499999 effective_ns=3149999999 state_until_ns=3352499999 hr_until_ns=0
-odom stamp_ns=3149999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=22 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3152499999 effective_ns=3150000000 state_until_ns=3352499999 hr_until_ns=0
+odom stamp_ns=3150000000 frame="lidar_odom" child="body"
 odom.pose p=[0.64000000000000001,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]
@@ -965,7 +965,7 @@ filter_update.v1 end=0x400acccccccccccc pos=[0x3fe7068f770f7ef6,0xbfa780fccec614
 guard end=3.3499999999999996 forced=healthy
 anchor_step_fixture end=3.3499999999999996 inject=1
 runaway_check end=3.3499999999999996 trip=0
-pose_publish encoding=0 stamp_ns=3349999999 observation_id=0000000000000000000000000000000000000000000000000000000000000000
+pose_publish encoding=0 stamp_ns=3350000000 observation_id=0000000000000000000000000000000000000000000000000000000000000000
 record seq=24 outcome=published beg_ns=3300000000 end_ns=3350000000 gap_ns=50000000 published=1 flags=0 events=0x0
 record.step anchor_step=1 body=moving imu_n=20 gyr_max=0.29999999999999999 acc_span=0 wheel_age=0.0099999999999996446 wheel_speed=0 guard_degraded=0 degraded=0 gate_pre=healthy gate_post=healthy action=none parked=0 parked_applied=0 zupt_active=0 eff_degraded=0 static_hold=0
 record.anchor id=1 valid=0 created_ns=1350000000 state=empty episode=1 ref_gen=0 used=0 streak=0 have_pose=0 p=[0,0,0] q=[1,0,0,0]
@@ -977,8 +977,8 @@ record.post have=1 p=[0.71999999999999997,0,0] q=[1,0,0,0] v=[0.4000000000000000
 record.target have=0 p=[0,0,0] q=[1,0,0,0]
 record.cov have=0 finite=0 sym=nan:0x7ff8000000000000 min_eig=nan:0x7ff8000000000000
 record.update map_updated=1 have_update=1 dp=0.016587397636488962 dq=0.027763255700245727
-record.reference present=0 snapshot=0 revision=0 scan=24 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3352500000 effective_ns=3349999999 state_until_ns=3552500000 hr_until_ns=0
-odom stamp_ns=3349999999 frame="lidar_odom" child="body"
+record.reference present=0 snapshot=0 revision=0 scan=24 qualified=0 kind=1 lifecycle=2 startup=2 trust=1 local=1 hr_kind=0 legacy_flags=0 present_mask=143 true_mask=131 cause=0 taint=0 hard=0 has_pose=1 evaluated_ns=3352500000 effective_ns=3350000000 state_until_ns=3552500000 hr_until_ns=0
+odom stamp_ns=3350000000 frame="lidar_odom" child="body"
 odom.pose p=[0.71999999999999997,0,0] q_xyzw=[0,0,0,1]
 odom.pose_cov [0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.001,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01,0,0,0,0,0,0,0.01]
 odom.twist linear=[0,0,0] angular=[0,0,0]

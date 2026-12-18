@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "frontend_measurement.hpp"
+#include "scan_time_policy.hpp"
 
 namespace fast_lio
 {
@@ -22,6 +23,12 @@ constexpr std::uint64_t kOfflineProducerBootId = 1;
 
 // The domain a companion stamps in when the profile names none and it serves the scan update alone.
 constexpr std::string_view kUnexportedClockDomain = "local";
+
+void requireScanStamp(const PublishedFilterState & filter)
+{
+  if (filter.stampNs < 0 || filter.stampNs >= kScanEndExclusive)
+    throw std::logic_error("export feed requires a valid committed scan stamp");
+}
 
 // Nonzero, and different for every process that is not a stepped replay.
 std::uint64_t onlineProducerBootId()
@@ -230,7 +237,7 @@ void FrontendExportCompanionHost::fillState(CompanionFeed & feed,
   const int thetaCols = worker_->config().thetaCols;
   feed.endpoint.stamp.clockDomain = clockDomain_;
   feed.endpoint.stamp.clockEpoch = worker_->config().clockEpoch;
-  feed.endpoint.stamp.ns = exportStampNs(stampSec);
+  feed.endpoint.stamp.ns = filter.stampNs;
   if (thetaCols == kConsiderThetaCols) {
     feed.calibrationUnknown = filter.calibrationHistory == nullptr;
     if (filter.calibrationHistory != nullptr)
@@ -339,6 +346,7 @@ void FrontendExportCompanionHost::feedProducer(const FrontendMeasurement & measu
   const PublishedFilterState & filter = scan.filter;
   if (!worker_ || filter.imuSteps == nullptr || filter.covariance == nullptr)
     return;
+  requireScanStamp(filter);
   const bool witnessed = worker_->config().liveSourcesWitnessed;
   auto feed = worker_->acquireFeed(CompanionFeedKind::kScan);
   std::swap(feed->imu, *filter.imuSteps);
@@ -459,6 +467,7 @@ bool FrontendExportCompanionHost::onSeedCommitted(std::uint64_t scanSeq,
     kfMgr_.onWritePoseBatchStaged(key, static_cast<std::uint16_t>(slot), fe::Matrix6d::Zero());
   if (!worker_ || !worker_->config().liveSourcesWitnessed || filter == nullptr || filter->covariance == nullptr)
     return false;
+  requireScanStamp(*filter);
   auto feed = worker_->acquireFeed(CompanionFeedKind::kSeed);
   fillState(*feed, stampSec, posOdom, *filter);
   feed->lost = filter->lost;

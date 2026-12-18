@@ -47,6 +47,8 @@
 
 #include <pcl_conversions/pcl_conversions.h>
 #include <rclcpp/rclcpp.hpp>
+
+#include <builtin_interfaces/msg/time.hpp>
 #if __has_include(<tf2_ros/transform_broadcaster.hpp>)
 #include <tf2_ros/transform_broadcaster.hpp>
 #else
@@ -140,6 +142,7 @@
 #include "reference_health_contract.hpp"
 #include "rp_consider.hpp"
 #include "runaway_watchdog.hpp"
+#include "scan_time_policy.hpp"
 #include "seed_frame_covariance.hpp"
 #include "static_evidence.hpp"
 #include "stationary_anchor_policy.hpp"
@@ -155,6 +158,15 @@
 
 namespace
 {
+builtin_interfaces::msg::Time scanHeader(std::int64_t ns)
+{
+  const auto parts = fast_lio::splitScanStampNs(ns);
+  builtin_interfaces::msg::Time stamp;
+  stamp.sec = parts.sec;
+  stamp.nanosec = parts.nanosec;
+  return stamp;
+}
+
 // Complete-sequence outputs to PGO, fusion and NDT. Their source lateness (FE output arrival
 // minus stamp) is not measured, so these capacities are not derived yet: they wait for L_FE.
 constexpr std::size_t kMappingOutputDepth = 20;
@@ -1389,7 +1401,8 @@ FinalFrontendSnapshot captureFinalFrontend(bool completed, bool scanEvent, doubl
   facts.contextKnown = frontend_has_instance && !odom_frame_id.empty() && !body_frame_id.empty() &&
                        !frontend_clock_domain.empty() && !facts.blocked;
   if (completed) {
-    facts.stampKnown = fast_lio::frontendSecondsStamp(lidar_end_time, final.poseStamp);
+    final.poseStamp = Measures.lidar_end_ns;
+    facts.stampKnown = true;
     facts.pose = {
       {state_point.pos[0], state_point.pos[1], state_point.pos[2], geoQuat.x, geoQuat.y, geoQuat.z, geoQuat.w}};
   }
@@ -1408,16 +1421,15 @@ FinalFrontendSnapshot captureFinalFrontend(bool completed, bool scanEvent, doubl
     value.hasEvaluatedInput = true;
     value.evaluatedInputNs = imuProgressNs;
   }
-  std::int64_t endNs = 0;
-  const bool endKnown = scanEvent && anchor_scan_record.end_ns >= 0 && fast_lio::frontendSecondsStamp(eventTime, endNs);
+  value.hasScanEnd = scanEvent && anchor_scan_record.end_ns >= 0;
+  std::int64_t endNs = final.poseStamp;
+  const bool endKnown = value.hasScanEnd && (completed || fast_lio::frontendSecondsStamp(eventTime, endNs));
   value.hasEffective = fast_lio::referenceEffective(
     completed, endKnown, endNs, value.hasEvaluatedInput, value.evaluatedInputNs, value.effectiveNs);
   value.hasStateValidUntil = value.hasEvaluatedInput;
   value.stateValidUntilNs = value.hasStateValidUntil ? fast_lio::referenceUntil(value.evaluatedInputNs) : 0;
   value.hasScanSequence = scanEvent && anchor_scan_record.scan_seq != 0;
   value.scanSequence = value.hasScanSequence ? anchor_scan_record.scan_seq : 0;
-  value.hasScanEnd = scanEvent && anchor_scan_record.end_ns >= 0;
-  // Pose association uses the exact legacy stamp conversion, not traceNs's rounded ns.
   value.scanEndNs = completed ? final.poseStamp : value.hasScanEnd ? anchor_scan_record.end_ns : 0;
   value.hasScanBegin = scanEvent && anchor_scan_record.beg_ns >= 0;
   value.scanBeginNs =
@@ -2478,8 +2490,11 @@ bool sync_packages(MeasureGroup & meas, fast_lio::TimeAdmissionAccounting * obse
     if (!lidar_receive_time_buffer.empty()) {
       current_lidar_receive_time = lidar_receive_time_buffer.front();
     }
-    const auto timing = fast_lio::scanTime(
+    auto timing = fast_lio::scanTime(
       meas.lidar_beg_time, meas.lidar->points, [](const auto & point) { return point.curvature; }, max_scan_duration_s);
+    std::int64_t endNs = 0;
+    if (timing.valid() && !fast_lio::scanEndStampNs(timing.end, endNs))
+      timing.status = fast_lio::ScanTimeStatus::kExcessiveSpan;
     if (observer)
       observer->add(observer->scan_time_status[static_cast<std::size_t>(timing.status)]);
     if (!timing.valid()) {
@@ -2529,6 +2544,7 @@ bool sync_packages(MeasureGroup & meas, fast_lio::TimeAdmissionAccounting * obse
     }
 
     meas.lidar_end_time = lidar_end_time;
+    meas.lidar_end_ns = endNs;
 
     lidar_pushed = true;
   }
@@ -3258,7 +3274,8 @@ void stopPcdWriter()  // drain queue + join; idempotent, call once at shutdown
   if (pcd_writer_thread.joinable())
     pcd_writer_thread.join();
 }
-void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
+void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull,
+                         const builtin_interfaces::msg::Time & stamp)
 {
   if (scan_pub_en) {
     PointCloudXYZI::Ptr laserCloudFullRes(dense_pub_en ? feats_undistort : feats_down_body);
@@ -3271,8 +3288,7 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
 
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
     pcl::toROSMsg(*laserCloudWorld, laserCloudmsg);
-    // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
-    laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
+    laserCloudmsg.header.stamp = stamp;
     laserCloudmsg.header.frame_id = odom_frame_id;
     pubLaserCloudFull->publish(laserCloudmsg);
     publish_count -= PUBFRAME_PERIOD;
@@ -3299,7 +3315,8 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
   }
 }
 
-void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
+void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body,
+                        const builtin_interfaces::msg::Time & stamp)
 {
   int size = feats_undistort->points.size();
   PointCloudXYZI::Ptr laserCloudIMUBody(new PointCloudXYZI(size, 1));
@@ -3310,7 +3327,7 @@ void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shared
 
   sensor_msgs::msg::PointCloud2 laserCloudmsg;
   pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
-  laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
+  laserCloudmsg.header.stamp = stamp;
   laserCloudmsg.header.frame_id = body_frame_id;
   pubLaserCloudFull_body->publish(laserCloudmsg);
   publish_count -= PUBFRAME_PERIOD;
@@ -3318,7 +3335,8 @@ void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shared
 
 // effect: the measurement model's effective points, body frame.
 void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect,
-                          const PointCloudXYZI & effect)
+                          const PointCloudXYZI & effect,
+                          const builtin_interfaces::msg::Time & stamp)
 {
   PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(effct_feat_num, 1));
   for (int i = 0; i < effct_feat_num; i++) {
@@ -3326,7 +3344,7 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
   }
   sensor_msgs::msg::PointCloud2 laserCloudFullRes3;
   pcl::toROSMsg(*laserCloudWorld, laserCloudFullRes3);
-  laserCloudFullRes3.header.stamp = get_ros_time(lidar_end_time);
+  laserCloudFullRes3.header.stamp = stamp;
   laserCloudFullRes3.header.frame_id = odom_frame_id;
   pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
@@ -3363,16 +3381,9 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
 
   sensor_msgs::msg::PointCloud2 laserCloudmsg;
   pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
-  // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
-  laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
+  laserCloudmsg.header.stamp = scanHeader(Measures.lidar_end_ns);
   laserCloudmsg.header.frame_id = odom_frame_id;
   pubLaserCloudMap->publish(laserCloudmsg);
-
-  // sensor_msgs::msg::PointCloud2 laserCloudMap;
-  // pcl::toROSMsg(*featsFromMap, laserCloudMap);
-  // laserCloudMap.header.stamp = get_ros_time(lidar_end_time);
-  // laserCloudMap.header.frame_id = "lidar_odom";
-  // pubLaserCloudMap->publish(laserCloudMap);
 }
 
 void save_to_pcd()
@@ -3411,7 +3422,7 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
 {
   odomAftMapped.header.frame_id = odom_frame_id;
   odomAftMapped.child_frame_id = body_frame_id;
-  odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
+  odomAftMapped.header.stamp = scanHeader(final.poseStamp);
   const auto & pose = final.frontend.pose;
   odomAftMapped.pose.pose.position.x = pose[0];
   odomAftMapped.pose.pose.position.y = pose[1];
@@ -3484,7 +3495,7 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
   geometry_msgs::msg::TransformStamped trans;
   trans.header.frame_id = odom_frame_id;
   trans.child_frame_id = body_frame_id;
-  trans.header.stamp = get_ros_time(lidar_end_time);
+  trans.header.stamp = odomAftMapped.header.stamp;
   trans.transform.translation.x = odomAftMapped.pose.pose.position.x;
   trans.transform.translation.y = odomAftMapped.pose.pose.position.y;
   trans.transform.translation.z = odomAftMapped.pose.pose.position.z;
@@ -3541,7 +3552,7 @@ void buildAndPublishFrontendObservation(bool completed,
   message.has_effective_observation_stamp = !facts.blocked && (completed ? facts.stampKnown : message.has_input_stamp);
   message.effective_observation_stamp_ns =
     message.has_effective_observation_stamp ? (completed ? message.observation_stamp_ns : message.input_stamp_ns) : 0;
-  if (scanEvent && !facts.blocked) {
+  if (scanEvent && !completed && !facts.blocked) {
     message.has_effective_observation_stamp =
       fast_lio::frontendSecondsStamp(eventTime, message.effective_observation_stamp_ns);
   }
@@ -3636,10 +3647,11 @@ void publishFrontendObservation(bool completed, bool scanEvent, double eventTime
   }
 }
 
-void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
+void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath,
+                  const builtin_interfaces::msg::Time & stamp)
 {
   set_posestamp(msg_body_pose);
-  msg_body_pose.header.stamp = get_ros_time(lidar_end_time);  // ros::Time().fromSec(lidar_end_time);
+  msg_body_pose.header.stamp = stamp;
   msg_body_pose.header.frame_id = odom_frame_id;
 
   /*** if path is too large, the rvis will crash ***/
@@ -4191,7 +4203,7 @@ private:
         return validImuForConsumption(sample.message);
       });
     return next < imu_buffer.size() ? rclcpp::Time(imu_buffer[next]->header.stamp).nanoseconds()
-                                    : fast_lio::exportStampNs(lidar_end_time);
+                                    : Measures.lidar_end_ns;
   }
 
   // The body-velocity update after the lidar update, at rest and under way alike: the paired samples of the scan's
@@ -5844,6 +5856,7 @@ private:
   fast_lio::PublishedFilterState exportFilterState() const
   {
     fast_lio::PublishedFilterState filter;
+    filter.stampNs = Measures.lidar_end_ns;
     filter.covariance = &kf.get_P();
     filter.calibrationHistory = kf.calibrationHistory();
     filter.gaitBiasCross = &kf.gaitBiasCross();
@@ -5897,7 +5910,7 @@ private:
 
   void primeImuBoundaryOnSeedScan()
   {
-    const std::int64_t end_ns = fast_lio::exportStampNs(lidar_end_time);
+    const std::int64_t end_ns = Measures.lidar_end_ns;
     if (lidar_imu_boundary_.previous_end == end_ns)
       return;
     for (const auto & sample : Measures.imu) {
@@ -6367,8 +6380,7 @@ private:
         lidar_imu_boundary_.observe(rclcpp::Time(sample->header.stamp).nanoseconds());
     const auto latest_raw = newestScanImuStamp();
     kf.noteMeasurementImuStamp(latest_raw);
-    const auto support =
-      lidar_imu_boundary_.finish(steps.tStartNs, fast_lio::exportStampNs(lidar_end_time), latest_raw);
+    const auto support = lidar_imu_boundary_.finish(steps.tStartNs, Measures.lidar_end_ns, latest_raw);
     const bool credible = kf.linearStepsUntouched() && support.continuous;
     const auto total_process = fast_lio::scanProcessNoise(steps);
     const auto read_process = p_imu->scanReadingProcessNoise();
@@ -7763,14 +7775,15 @@ private:
       }
 
       /******* Publish points *******/
+      const auto & stamp = odomAftMapped.header.stamp;
       if (p.path_en)
-        publish_path(pubPath_);
+        publish_path(pubPath_, stamp);
       if (scan_pub_en)
-        publish_frame_world(pubLaserCloudFull_);
+        publish_frame_world(pubLaserCloudFull_, stamp);
       if (scan_pub_en && p.scan_body_pub_en)
-        publish_frame_body(pubLaserCloudFull_body_);
+        publish_frame_body(pubLaserCloudFull_body_, stamp);
       if (p.effect_pub_en)
-        publish_effect_world(pubLaserCloudEffect_, measurement_.effectCloud());
+        publish_effect_world(pubLaserCloudEffect_, measurement_.effectCloud(), stamp);
       // if (map_pub_en) publish_map(pubLaserCloudMap_);
 
       /*** Debug variables ***/

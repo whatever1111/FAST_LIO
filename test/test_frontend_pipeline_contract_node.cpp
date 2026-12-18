@@ -77,8 +77,10 @@
 
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 #include <pcl_conversions/pcl_conversions.h>
 #include <rclcpp/rclcpp.hpp>
@@ -99,6 +101,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <fast_lio_interfaces/msg/frontend_export_status.hpp>
 #include <fast_lio_interfaces/msg/frontend_observation.hpp>
 #include <fast_lio_interfaces/msg/reference_health.hpp>
 #include <fstream>
@@ -893,6 +896,7 @@ struct Scenario
   bool async_map = false;
   bool map_point_identity = false;
   bool pre_reference_reset = false;
+  bool check_publications = false;
   bool typed = false;             // the typed outputs on, with the fixed activation identity and repeat clock
   Cloud warm_up = Cloud::kDense;  // the cloud the warm-up scans carry: the scene the map starts from
   bool dump = false;  // the correspondence dump goes to the scenario's result directory; h_dump.v1 records its files
@@ -1446,6 +1450,41 @@ constexpr Branch kBranches[] = {
 
 bool makeDirectories(const std::string & path);
 
+// Only the publication scenario enables these outputs. Keep the asynchronous map and export status out of goldens.
+struct PublicationStamps
+{
+  std::int64_t world = -1, body = -1, effect = -1, tf = -1, path = -1, map = -1, exported = -1;
+  bool seeded = false;
+  std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions;
+
+  void subscribe(rclcpp::Node & observer)
+  {
+    const auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort();
+    using CloudMsg = sensor_msgs::msg::PointCloud2;
+    const auto cloud = [&](const char * topic, std::int64_t & stamp) {
+      subscriptions.push_back(observer.create_subscription<CloudMsg>(
+        topic, qos, [&stamp](CloudMsg::ConstSharedPtr m) { stamp = rclcpp::Time(m->header.stamp).nanoseconds(); }));
+    };
+    cloud("/cloud_registered", world);
+    cloud("/cloud_registered_body", body);
+    cloud("/cloud_effected", effect);
+    cloud("/Laser_map", map);
+    subscriptions.push_back(observer.create_subscription<tf2_msgs::msg::TFMessage>(
+      "/tf", qos, [this](tf2_msgs::msg::TFMessage::ConstSharedPtr m) {
+        for (const auto & transform : m->transforms)
+          tf = rclcpp::Time(transform.header.stamp).nanoseconds();
+      }));
+    subscriptions.push_back(
+      observer.create_subscription<nav_msgs::msg::Path>("/path", qos, [this](nav_msgs::msg::Path::ConstSharedPtr m) {
+        if (!m->poses.empty())
+          path = rclcpp::Time(m->poses.back().header.stamp).nanoseconds();
+      }));
+    using Status = fast_lio_interfaces::msg::FrontendExportStatus;
+    subscriptions.push_back(observer.create_subscription<Status>(
+      "/lio_slam/fe_export_status", qos, [this](Status::ConstSharedPtr m) { exported = m->complete_through_ns; }));
+  }
+};
+
 class PipelineRunner
 {
 public:
@@ -1505,8 +1544,10 @@ public:
         "/Odometry",
         rclcpp::QoS(rclcpp::KeepLast(50)).reliable(),
         [this](nav_msgs::msg::Odometry::ConstSharedPtr message) {
-          odom_by_ms_[msKey(rclcpp::Time(message->header.stamp).seconds())] = *message;
+          odom_by_ns_[rclcpp::Time(message->header.stamp).nanoseconds()] = *message;
         });
+      if (scenario_.check_publications)
+        stamps_.subscribe(*observer_);
       if (scenario_.typed) {
         const auto typed_qos = rclcpp::QoS(rclcpp::KeepLast(1000)).best_effort();
         frontend_sub_ = observer_->create_subscription<fast_lio_interfaces::msg::FrontendObservation>(
@@ -1525,6 +1566,9 @@ public:
       if (!spinUntil([&] {
             return imu_->get_subscription_count() == 1 && lidar_->get_subscription_count() == 1 &&
                    wheel_->get_subscription_count() == 1 &&
+                   std::all_of(stamps_.subscriptions.begin(),
+                               stamps_.subscriptions.end(),
+                               [](const auto & sub) { return sub->get_publisher_count() != 0; }) &&
                    (!scenario_.typed ||
                     (frontend_sub_->get_publisher_count() == 1 && reference_sub_->get_publisher_count() == 1));
           }))
@@ -1551,6 +1595,8 @@ public:
       error = appendTyped();
     if (error.empty() && scenario_.typed && (typed_frontend_total_ == 0 || typed_reference_total_ == 0))
       error = "the typed scenario received no FrontendObservation or no ReferenceHealth";
+    if (error.empty())
+      error = checkPublishedStamps();
     teardown();
     finish();
     return error;
@@ -1582,6 +1628,55 @@ public:
   }
 
 private:
+  std::string checkPublishedStamps()
+  {
+    std::vector<std::int64_t> ends;
+    for (const auto & r : records_) {
+      if (!r.published)
+        continue;
+      if (!r.reference_health.hasPose || r.reference_health.effectiveNs != r.end_ns || !odom_by_ns_.count(r.end_ns))
+        return "odometry or pose-bound reference differs from scan end " + std::to_string(r.end_ns);
+      ends.push_back(r.end_ns);
+    }
+    if (legacy_receipts_ != ends || odom_by_ns_.size() != ends.size())
+      return "odometry receipts differ from published scan ends";
+    if (scenario_.typed && (typed_receipts_ != ends || observed_poses_ != ends || bound_references_ != ends))
+      return "typed receipts, observations or bound references differ from published scan ends";
+    if (scenario_.check_publications) {
+      // The last slot has valid timing but too few points to publish a pose. The independent map timer must advance.
+      if (!stamps_.seeded || stamps_.path < 0 || records_.empty() || records_.back().published ||
+          records_.back().end_ns <= stamps_.exported)
+        return "missing seed, path or final unregistered scan";
+      if (!spinUntil([&] { return stamps_.map == records_.back().end_ns; }, kReceiptWaitSeconds))
+        return "map did not take the last accepted scan end";
+    }
+    return "";
+  }
+
+  std::string checkScanOutputs()
+  {
+    const auto & r = records_.back();
+    if (!r.published && !r.map_updated)
+      return "";
+    const auto end = r.end_ns;
+    if (!spinUntil([&] { return stamps_.exported == end; }, kReceiptWaitSeconds))
+      return "export checkpoint differs from scan end " + std::to_string(end);
+    if (!r.published) {
+      stamps_.seeded = true;
+      return "";
+    }
+    constexpr std::size_t kPathStride = 10;
+    const bool pathDue = legacy_receipts_.size() % kPathStride == 0;
+    if (!spinUntil(
+          [&] {
+            return stamps_.world == end && stamps_.body == end && stamps_.effect == end && stamps_.tf == end &&
+                   (!pathDue || stamps_.path == end);
+          },
+          kReceiptWaitSeconds))
+      return "cloud, TF or path pose differs from scan end " + std::to_string(end);
+    return "";
+  }
+
   std::string probeAccountingQueue()
   {
     sendLidar(scanStart(0), Cloud::kDense, false);
@@ -1931,9 +2026,10 @@ private:
     };
     fast_lio_test::afterPosePublish =
       [this](std::uint8_t encoding, std::int64_t stamp, const std::array<std::uint8_t, 32> & id) {
-        note("afterPosePublish",
-             "pose_publish encoding=" + std::to_string(encoding) + " stamp_ns=" + std::to_string(stamp) +
-               " observation_id=" + hex(id.data(), id.size()));
+        if (note("afterPosePublish",
+                 "pose_publish encoding=" + std::to_string(encoding) + " stamp_ns=" + std::to_string(stamp) +
+                   " observation_id=" + hex(id.data(), id.size())))
+          (encoding == 0 ? legacy_receipts_ : typed_receipts_).push_back(stamp);
       };
     // The worker's hook: a count, read where the scan path has joined the worker.
     fast_lio_test::beforeMapAdd = [this] {
@@ -2008,7 +2104,7 @@ private:
     const std::int64_t key = msKey(static_cast<double>(r.end_ns) * 1e-9);
     if (r.published) {
       ++counts_["published"];
-      published_ends_.push_back(key);
+      published_ends_.push_back(r.end_ns);
     }
     if (r.trust_post == fast_lio::RecoveryTrust::kPending && r.map_updated)
       ++counts_["pending_map_update"];
@@ -2226,7 +2322,7 @@ private:
       const auto * r = recordStartingAt(scanStart(p.scan), p.after_seq);
       if (r == nullptr)
         return;
-      if (r->published && odom_by_ms_.count(msKey(static_cast<double>(r->end_ns) * 1e-9)) == 0)
+      if (r->published && odom_by_ns_.count(r->end_ns) == 0)
         return;
       pending_.erase(pending_.begin());
     }
@@ -2311,8 +2407,8 @@ private:
   void appendArrivedOdometry()
   {
     for (auto it = published_ends_.begin(); it != published_ends_.end();) {
-      const auto odom = odom_by_ms_.find(*it);
-      if (odom == odom_by_ms_.end()) {
+      const auto odom = odom_by_ns_.find(*it);
+      if (odom == odom_by_ns_.end()) {
         ++it;
         continue;
       }
@@ -2342,6 +2438,12 @@ private:
   {
     if (!m.has_source_instance || m.source_instance != kFixedInstance)
       typedMismatch("a FrontendObservation without the fixed source instance");
+    if (m.has_pose) {
+      if (!m.has_observation_stamp || !m.has_effective_observation_stamp ||
+          m.observation_stamp_ns != m.effective_observation_stamp_ns)
+        typedMismatch("a pose without matching observation and effective stamps");
+      observed_poses_.push_back(m.observation_stamp_ns);
+    }
     typed_frontend_.push_back(formatFrontendObservation(m));
     ++typed_received_;
   }
@@ -2350,6 +2452,11 @@ private:
   {
     if (!m.has_source_instance || m.source_instance != kFixedInstance)
       typedMismatch("a ReferenceHealth without the fixed source instance");
+    if (m.has_pose_binding) {
+      if (!m.has_scan_end || !m.has_effective || m.scan_end_ns != m.effective_ns)
+        typedMismatch("a pose binding without matching scan end and effective stamps");
+      bound_references_.push_back(m.scan_end_ns);
+    }
     if (hex(m.producer_contract_id.data(), m.producer_contract_id.size()) != contract_id_ ||
         hex(m.config_id.data(), m.config_id.size()) != config_id_)
       typedMismatch("a ReferenceHealth whose contract or configuration ID is not the constructor's");
@@ -2423,6 +2530,8 @@ private:
       }
     }
     error = settle(false);
+    if (error.empty() && scenario_.check_publications && !records_.empty())
+      error = checkScanOutputs();
     // The one reference repeat a slot can make falls on its last scan path run: nothing is left to take there.
     if (error.empty() && scenario_.typed)
       repeat_clock_ += kRepeatClockStep;
@@ -2453,6 +2562,7 @@ private:
     clearHooks();
     reference_sub_.reset();
     frontend_sub_.reset();
+    stamps_.subscriptions.clear();
     odom_.reset();
     imu_.reset();
     lidar_.reset();
@@ -2484,9 +2594,9 @@ private:
   {
     appendArrivedOdometry();
     for (const auto key : published_ends_)
-      stream_.push_back("odom_missing end_ms=" + std::to_string(key));
+      stream_.push_back("odom_missing end_ns=" + std::to_string(key));
     std::ostringstream out;
-    out << "teardown odometry_received=" << odom_by_ms_.size();
+    out << "teardown odometry_received=" << odom_by_ns_.size();
     if (scenario_.async_map) {
       const std::uint64_t adds = map_adds_.load(std::memory_order_acquire);
       out << " map_adds=" << adds;
@@ -2532,8 +2642,10 @@ private:
   std::uint64_t typed_frontend_total_ = 0;
   std::uint64_t typed_reference_total_ = 0;
   std::string typed_error_;
-  std::map<std::int64_t, nav_msgs::msg::Odometry> odom_by_ms_;
-  std::vector<std::int64_t> published_ends_;  // ms keys of published records whose /Odometry is not in the record yet
+  PublicationStamps stamps_;
+  std::vector<std::int64_t> legacy_receipts_, typed_receipts_, observed_poses_, bound_references_;
+  std::map<std::int64_t, nav_msgs::msg::Odometry> odom_by_ns_;
+  std::vector<std::int64_t> published_ends_;  // scan ends awaiting their /Odometry in the record
   std::vector<Slot> slots_;                   // every slot run, the warm-up's included
   std::map<std::int64_t, int> slot_by_end_ms_;
   std::map<int, bool> moving_by_scan_;
@@ -2943,6 +3055,27 @@ TEST(FrontendPipelineContract, Match)
 TEST(FrontendPipelineContract, TypedMatch)
 {
   checkScenario(typedMatchScenario());
+}
+
+TEST(FrontendPipelineContract, PublishedHeadersAndExportUseTheCommittedEnd)
+{
+  Scenario s = typedMatchScenario();
+  s.name = "published_headers";
+  s.check_publications = true;
+  setParam(s, rclcpp::Parameter("mapping.extrinsic_est_en", false));  // include the seed feed
+  for (const char * name : {"publish.scan_publish_en",
+                            "publish.scan_bodyframe_pub_en",
+                            "publish.effect_map_en",
+                            "publish.path_en",
+                            "publish.map_en"})
+    setParam(s, rclcpp::Parameter(name, true));
+  setParam(s, rclcpp::Parameter("publish.map_period_sec", 1.0));
+  s.slots.clear();
+  append(s, 10, slot("registered"));
+  s.slots.push_back(slot("last_sparse", false, kGuardNatural, Cloud::kSparse));
+  const ChildRun run = runScenario(s);
+  ASSERT_TRUE(run.ok()) << run.describe();
+  EXPECT_GE(run.count("published"), 10u);
 }
 
 TEST(FrontendPipelineContract, ParkedPriorAndReset)

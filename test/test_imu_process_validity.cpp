@@ -25,6 +25,7 @@
 #include "imu_initialization_validity.hpp"
 #include "reanchor_gate.hpp"
 #include "rp_consider.hpp"
+#include "scan_time_policy.hpp"
 #include "seed_frame_covariance.hpp"
 #include "stationary_gravity_rows.hpp"
 
@@ -2089,6 +2090,7 @@ struct StartFixture
   fast_lio::PublishedFilterState filterState(const state_ikfom & state) const
   {
     fast_lio::PublishedFilterState published;
+    published.stampNs = fast_lio::exportStampNs(scanBegin);
     published.covariance = &filter.get_P();
     published.calibrationHistory = filter.calibrationHistory();
     published.gaitBiasCross = &filter.gaitBiasCross();
@@ -2133,6 +2135,16 @@ struct StartFixture
     scanBegin = still.lidar_end_time;
   }
 
+  void checkEndpoint(const fast_lio::PublishedFilterState & published)
+  {
+    const auto & steps = process.exportSubsteps();
+    ASSERT_FALSE(steps.substeps.empty());
+    std::int64_t end = steps.tStartNs;
+    for (const auto & step : steps.substeps)
+      end += step.dtNs;
+    EXPECT_EQ(end, published.stampNs);
+  }
+
   // The first scan after the window only predicts: the scene is written to the map as that scan's seed, at the
   // pose the filter has there. The seed defines the odometry frame, the filter's covariance is carried into it,
   // and the companion starts from the filter's state there.
@@ -2147,6 +2159,7 @@ struct StartFixture
     filter.change_P(inSeedFrame);
     const state_ikfom state = filter.get_x();
     const fast_lio::PublishedFilterState seeded = filterState(state);
+    checkEndpoint(seeded);
     ASSERT_TRUE(host.onSeedCommitted(
       scanSeq, *fast_lio::mapGeneration(map), scanBegin, state.pos, Eigen::Quaterniond(state.rot.coeffs()), &seeded));
     filter.restartLinearSteps();
@@ -2219,6 +2232,7 @@ struct StartFixture
     Filter::cov postTransition, postNoise;
     const auto record = filter.takeLinearSteps(postTransition, postNoise);
     sample.filter = filterState(state);
+    checkEndpoint(sample.filter);
     sample.filter.imuSteps = &process.exportSubsteps();
     sample.filter.steps.exact = record.exact;
     if (record.lidar_closed)
@@ -2232,6 +2246,26 @@ struct StartFixture
 
   double headingVariance() const { return filter.get_P()(kHeading, kHeading); }
 };
+
+TEST(ImuProcessValidity, ExportRejectsAnUnsetOrOutOfRangeStampBeforeTakingImuSteps)
+{
+  StartFixture f(1e-4, 1e-6);
+  f.initialise();
+  ASSERT_NO_FATAL_FAILURE(f.predictStill());
+  fast_lio::PublishedWitnessScan sample;
+  sample.scanSeq = f.scanSeq;
+  sample.anchor.scanTimeSec = f.scanBegin;
+  sample.anchor.currentMapGeneration = 1;
+  sample.filter.covariance = &f.filter.get_P();
+  sample.filter.imuSteps = &f.process.exportSubsteps();
+  const auto count = sample.filter.imuSteps->substeps.size();
+  ASSERT_GT(count, 0u);
+  EXPECT_THROW(f.host.onSeedCommitted(1, 1, f.scanBegin, V3D::Zero(), Eigen::Quaterniond::Identity(), &sample.filter),
+               std::logic_error);
+  sample.filter.stampNs = fast_lio::kScanEndExclusive;
+  EXPECT_THROW(f.host.afterPublished(f.measurement, sample, false), std::logic_error);
+  EXPECT_EQ(sample.filter.imuSteps->substeps.size(), count);
+}
 
 // Symmetric and positive semidefinite, to the rounding of a matrix of its size and scale.
 void expectCovariance(const StartFixture::Filter::cov & P)

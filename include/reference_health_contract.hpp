@@ -52,8 +52,7 @@ inline bool referenceEffective(bool poseBound,
   return atEnd || atInput;
 }
 
-// A pose-bound scan ends at its legacy stamp, which truncates, while its begin is the trace's rounded ns. A scan
-// shorter than that rounding could begin after it ends, so its begin is held at its end.
+// Bound the independently recorded begin by the committed endpoint of a pose-bound scan.
 inline std::int64_t referenceScanBegin(bool poseBound, std::int64_t scanBeginNs, std::int64_t scanEndNs)
 {
   return poseBound ? std::min(scanBeginNs, scanEndNs) : scanBeginNs;

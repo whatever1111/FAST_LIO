@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <limits>
 #include <vector>
@@ -29,6 +30,60 @@ TEST(ScanTime, SplitPointCloudStampPreservesOrderAcrossAnAdjacentWindowBoundary)
   EXPECT_EQ(result.end, last);
   EXPECT_LT(result.end, nextBegin);
   EXPECT_FALSE(timing(fast_lio::pointCloudStampSeconds(seconds, 1000000000), {0.0}).valid());
+}
+
+TEST(ScanTime, CommittedScanStampRoundTripsExactly)
+{
+  constexpr std::int64_t kSecond = 1'000'000'000;
+  constexpr std::int64_t kLast = std::int64_t{std::numeric_limits<std::int32_t>::max()} * kSecond + kSecond - 1;
+  // The last ROS nanosecond is an integer boundary, not a representable double sample.
+  const std::int64_t stamps[] = {0, 1, kSecond - 1, kSecond, kLast};
+  for (const auto ns : stamps) {
+    const auto parts = fast_lio::splitScanStampNs(ns);
+    EXPECT_GE(parts.sec, 0);
+    EXPECT_LT(parts.nanosec, kSecond);
+    EXPECT_EQ(parts.sec * kSecond + parts.nanosec, ns);
+  }
+
+  const auto expectStamp = [](double seconds, std::int64_t expected) {
+    std::int64_t ns = -1;
+    ASSERT_TRUE(fast_lio::scanEndStampNs(seconds, ns));
+    EXPECT_EQ(ns, expected);
+    EXPECT_EQ(ns, fast_lio::exportStampNs(seconds));
+  };
+  expectStamp(0.0, 0);
+  expectStamp(0.5e-9, 1);
+  expectStamp(0.9999999996, kSecond);
+  expectStamp(1.45, 1'450'000'000);
+  constexpr std::int64_t kBoundary = 1 << 22;
+  expectStamp(std::nextafter(double{kBoundary}, 0.0), kBoundary * kSecond);
+  expectStamp(double{kBoundary}, kBoundary * kSecond);
+  expectStamp(std::nextafter(double{kBoundary}, double{kBoundary + 1}), kBoundary * kSecond + 1);
+  expectStamp(1790000000.1, 1'790'000'000'100'000'000);
+  const auto instant = timing(1.4, {0.0});
+  const auto extended = timing(1.4, {50.0, 0.0});
+  ASSERT_TRUE(instant.valid());
+  ASSERT_TRUE(extended.valid());
+  expectStamp(instant.end, 1'400'000'000);
+  expectStamp(extended.end, 1'450'000'000);
+}
+
+TEST(ScanTime, CommittedEndRejectsUnrepresentableSeconds)
+{
+  constexpr double kLimit = 2147483648.0;
+  constexpr double kInfinity = std::numeric_limits<double>::infinity();
+  std::int64_t ns = -1;
+  ASSERT_TRUE(fast_lio::scanEndStampNs(std::nextafter(kLimit, 0.0), ns));
+  const auto before = ns;
+  for (double bad : {std::numeric_limits<double>::quiet_NaN(),
+                     kInfinity,
+                     -kInfinity,
+                     -1e-12,
+                     kLimit,
+                     std::numeric_limits<double>::max()}) {
+    EXPECT_FALSE(fast_lio::scanEndStampNs(bad, ns));
+    EXPECT_EQ(ns, before);
+  }
 }
 
 TEST(ScanTime, UsesMaximumWithoutReorderingTheEffectivePointSet)

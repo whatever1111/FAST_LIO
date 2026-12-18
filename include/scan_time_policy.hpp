@@ -9,6 +9,42 @@
 namespace fast_lio
 {
 
+/// The stamp every part of the export uses for a time of the front end's clock.
+inline std::int64_t exportStampNs(double seconds)
+{
+  constexpr double kNsPerSecond = 1e9;
+  return std::llround(seconds * kNsPerSecond);
+}
+
+constexpr std::int64_t kScanNsPerSecond = 1'000'000'000LL;
+constexpr std::int64_t kScanEndExclusive =
+  (std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1) * kScanNsPerSecond;
+
+// Keep the export's double product. Check the seconds before rounding and the ROS time range after a possible carry.
+inline bool scanEndStampNs(double seconds, std::int64_t & out) noexcept
+{
+  constexpr double kLimit = static_cast<double>(std::numeric_limits<std::int32_t>::max()) + 1.0;
+  if (!std::isfinite(seconds) || seconds < 0.0 || seconds >= kLimit)
+    return false;
+  const std::int64_t ns = exportStampNs(seconds);
+  if (ns < 0 || ns >= kScanEndExclusive)
+    return false;
+  out = ns;
+  return true;
+}
+
+struct ScanStampParts
+{
+  std::int32_t sec;
+  std::uint32_t nanosec;
+};
+
+// Precondition: a stamp accepted by scanEndStampNs, or the initial zero before the first scan.
+inline ScanStampParts splitScanStampNs(std::int64_t ns) noexcept
+{
+  return {static_cast<std::int32_t>(ns / kScanNsPerSecond), static_cast<std::uint32_t>(ns % kScanNsPerSecond)};
+}
+
 /// Convert a split PointCloud2 header directly to seconds. Rounding the whole
 /// epoch in double nanoseconds first can move a scan start by one double tick.
 inline double pointCloudStampSeconds(std::int32_t seconds, std::uint32_t nanoseconds)

@@ -73,6 +73,7 @@ struct PublishedCovarianceSteps
 struct PublishedFilterState
 {
   using Covariance = Eigen::Matrix<double, kExportFilterDim, kExportFilterDim>;
+  std::int64_t stampNs = -1;
   fe::ScanImuCompound * imuSteps = nullptr;  // the scan's prediction steps; the producer takes them over
   const Covariance * covariance = nullptr;
   const PublishedCovarianceSteps::Sensitivity * calibrationHistory = nullptr;

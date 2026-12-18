@@ -13,10 +13,11 @@
 #include <Eigen/Geometry>
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fast_lio_interfaces/fe_export_v2/imu_substep_record.hpp>
+
+#include "scan_time_policy.hpp"
 
 namespace fast_lio
 {
@@ -27,13 +28,6 @@ inline constexpr int kExportFilterDim = 23;
 inline constexpr std::array<int, 17> kExportLiveFromFilter = {
   0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
 inline constexpr int kExportUnusedLiveState = fe::kLiveDimStage2MainPose - 1;
-
-/// The stamp every part of the export uses for a time of the front end's clock.
-inline std::int64_t exportStampNs(double seconds)
-{
-  constexpr double kNsPerSecond = 1e9;
-  return std::llround(seconds * kNsPerSecond);
-}
 
 /// The companion's block of a matrix over the filter's error state. An expression is evaluated once, here: read
 /// entry by entry it would be evaluated again for each entry. A matrix is read in place.
